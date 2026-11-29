@@ -3,6 +3,7 @@ package intercept
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -113,7 +114,9 @@ type declaredInput struct {
 // therefore reads the value the tool will run, not another spelling of the key.
 func declaredFields(input []byte) declaredInput {
 	var in declaredInput
-	_ = json.Unmarshal(input, &in) // a field of another type is skipped, the others are kept
+	if err := json.Unmarshal(input, &in); err != nil {
+		slog.Debug("decode declared target fields", "err", err)
+	}
 	return in
 }
 
@@ -229,84 +232,92 @@ func (l *targetList) scan(s string) {
 		blank(m[5], m[1])
 		return found
 	})
-	each(reBracketed, func(m []int) bool {
-		a, err := netip.ParseAddr(string(b[m[2]:m[3]]))
-		if err != nil {
-			return false
-		}
-		t := Target{Kind: TargetIP, Host: a.Unmap().WithZone("").String()}
-		if m[4] >= 0 {
-			t.Port = validPort(string(b[m[4]:m[5]]))
-		}
-		l.add(t)
-		return true
-	})
-	each(reIPv6, func(m []int) bool {
-		start, end := m[0], m[1]
-		if start > 0 && isWord(b[start-1]) || end < len(b) && (isWord(b[end]) || b[end] == ':') {
-			return false
-		}
-		kind, host, ok := normalizeHost(string(b[start:end]), false)
-		// "::" alone is punctuation (a slice, a scope operator), not an address.
-		if !ok || kind == TargetDomain || host == "::" {
-			return false
-		}
-		l.add(Target{Kind: kind, Host: host})
-		return true
-	})
-	each(reIPv4, func(m []int) bool {
-		start, end := m[0], m[1]
-		if start > 0 && (isWord(b[start-1]) || b[start-1] == '.') {
-			return false
-		}
-		// The address alone, when what follows it is not a port or a prefix length.
-		addrEnd := start + bytes.IndexAny(b[start:end], "/:")
-		if addrEnd < start {
-			addrEnd = end
-		}
-		if !endsToken(b, end) {
-			end = addrEnd
-			if !endsToken(b, end) {
-				return false
-			}
-		}
-		a, err := netip.ParseAddr(string(b[start:addrEnd]))
-		if err != nil {
-			return false
-		}
-		t := Target{Kind: TargetIP, Host: a.String()}
-		if end > addrEnd {
-			switch suffix := string(b[addrEnd+1 : end]); b[addrEnd] {
-			case '/':
-				if p, err := netip.ParsePrefix(string(b[start:end])); err == nil {
-					t = Target{Kind: TargetCIDR, Host: p.Masked().String()}
-				}
-			case ':':
-				t.Port = validPort(suffix)
-			}
-		}
-		l.add(t)
-		return true
-	})
-	each(reHostPort, func(m []int) bool {
-		start, end := m[0], m[1]
-		// Not the tail of a longer word, a path or an address, and not the head of
-		// a version number (name:1.25).
-		if start > 0 && (isWord(b[start-1]) || strings.IndexByte(`.-/\`, b[start-1]) >= 0) {
-			return false
-		}
+	each(reBracketed, func(m []int) bool { return l.readBracketedIP(b, m) })
+	each(reIPv6, func(m []int) bool { return l.readIPv6(b, m) })
+	each(reIPv4, func(m []int) bool { return l.readIPv4(b, m) })
+	each(reHostPort, func(m []int) bool { return l.readHostPort(b, m) })
+}
+
+func (l *targetList) readBracketedIP(b []byte, m []int) bool {
+	a, err := netip.ParseAddr(string(b[m[2]:m[3]]))
+	if err != nil {
+		return false
+	}
+	t := Target{Kind: TargetIP, Host: a.Unmap().WithZone("").String()}
+	if m[4] >= 0 {
+		t.Port = validPort(string(b[m[4]:m[5]]))
+	}
+	l.add(t)
+	return true
+}
+
+func (l *targetList) readIPv6(b []byte, m []int) bool {
+	start, end := m[0], m[1]
+	if start > 0 && isWord(b[start-1]) || end < len(b) && (isWord(b[end]) || b[end] == ':') {
+		return false
+	}
+	kind, host, ok := normalizeHost(string(b[start:end]), false)
+	// "::" alone is punctuation (a slice, a scope operator), not an address.
+	if !ok || kind == TargetDomain || host == "::" {
+		return false
+	}
+	l.add(Target{Kind: kind, Host: host})
+	return true
+}
+
+func (l *targetList) readIPv4(b []byte, m []int) bool {
+	start, end := m[0], m[1]
+	if start > 0 && (isWord(b[start-1]) || b[start-1] == '.') {
+		return false
+	}
+	// The address alone, when what follows it is not a port or a prefix length.
+	addrEnd := start + bytes.IndexAny(b[start:end], "/:")
+	if addrEnd < start {
+		addrEnd = end
+	}
+	if !endsToken(b, end) {
+		end = addrEnd
 		if !endsToken(b, end) {
 			return false
 		}
-		host, port, _ := strings.Cut(string(b[start:end]), ":")
-		n := validPort(port)
-		_, host, ok := normalizeHost(host, false)
-		if n == 0 || !ok {
-			return false
+	}
+	a, err := netip.ParseAddr(string(b[start:addrEnd]))
+	if err != nil {
+		return false
+	}
+	t := Target{Kind: TargetIP, Host: a.String()}
+	if end > addrEnd {
+		switch suffix := string(b[addrEnd+1 : end]); b[addrEnd] {
+		case '/':
+			if p, err := netip.ParsePrefix(string(b[start:end])); err == nil {
+				t = Target{Kind: TargetCIDR, Host: p.Masked().String()}
+			}
+		case ':':
+			t.Port = validPort(suffix)
 		}
-		l.add(Target{Kind: TargetDomain, Host: host, Port: n})
-		return true
-	})
+	}
+	l.add(t)
+	return true
+}
+
+func (l *targetList) readHostPort(b []byte, m []int) bool {
+	start, end := m[0], m[1]
+	// Not the tail of a longer word, a path or an address, and not the head of
+	// a version number (name:1.25).
+	if start > 0 && (isWord(b[start-1]) || strings.IndexByte(`.-/\`, b[start-1]) >= 0) {
+		return false
+	}
+	if !endsToken(b, end) {
+		return false
+	}
+	host, port, _ := strings.Cut(string(b[start:end]), ":")
+	n := validPort(port)
+	_, host, ok := normalizeHost(host, false)
+	if n == 0 || !ok {
+		return false
+	}
+	l.add(Target{Kind: TargetDomain, Host: host, Port: n})
+	return true
 }
 
 // endsToken reports whether the token that ends before b[i] really ends there:

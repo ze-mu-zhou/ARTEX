@@ -16,7 +16,7 @@ func TestLLMContextSummaryEndpointAuthAndAggregation(t *testing.T) {
 	s, request := ingestServer(t)
 
 	// Unauthenticated request -> 401.
-	rNoAuth := httptest.NewRequest(http.MethodGet, "/api/llm/context/summary", nil)
+	rNoAuth := httptest.NewRequest(http.MethodGet, "/api/llm/context/summary", http.NoBody)
 	wNoAuth := httptest.NewRecorder()
 	s.Handler().ServeHTTP(wNoAuth, rNoAuth)
 	if wNoAuth.Code != http.StatusUnauthorized {

@@ -38,6 +38,7 @@ func compressBody(t *testing.T, newWriter func(io.Writer) io.WriteCloser, data [
 }
 
 func gzipBody(t *testing.T, data []byte) []byte {
+	t.Helper()
 	return compressBody(t, func(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) }, data)
 }
 

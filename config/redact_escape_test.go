@@ -10,7 +10,7 @@ func TestRedactEscapedAndMalformedPasswords(t *testing.T) {
 		{"escaped quote", `password="pa\"ss" host=localhost`, `password=**** host=localhost`},
 		{"unterminated quoted password", `password='pa ss dbname=d`, `password=****`},
 		{"trailing escape", `password=pa\`, `password=****`},
-		{"multiple passwords", `password='one\'suffix' password=two\ suffix host=h`, `password=**** password=**** host=h`},
+		{"multiple passwords", `password='one\'suffix' password=two\ suffix host=h`, `password=**** password=**** host=h`}, //nolint:dupword // Two redacted password tokens in test fixture.
 		{"opaque URL", `postgres:user:secret@host`, `postgres:[redacted]`},
 		{"opaque URL query", `postgresql:user:secret@host?password=more`, `postgresql:[redacted]`},
 		{"malformed url bad percent escape", `postgres://artex:p%ssSecret@db:5432/artex`, `postgres://[redacted]`},

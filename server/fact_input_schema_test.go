@@ -7,8 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 func TestRecordFactInputSchemaUpgrade(t *testing.T) {
@@ -27,7 +28,7 @@ func TestRecordFactInputSchemaUpgrade(t *testing.T) {
 	if err != nil || old == nil {
 		t.Fatal("missing record_fact", err)
 	}
-	bindings, _ := json.Marshal(old.Agents)
+	bindings := mustJSON(old.Agents)
 	t.Cleanup(func() { pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled) })
 	legacy := map[string]any{
 		"type": "object", "required": []string{"summary"},
@@ -39,7 +40,7 @@ func TestRecordFactInputSchemaUpgrade(t *testing.T) {
 			"facts":      map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 		},
 	}
-	raw, _ := json.Marshal(legacy)
+	raw := mustJSON(legacy)
 	if err := pg.UpdateTool("record_fact", "operator tool", raw, bindings, old.Enabled); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestRecordFactInputSchemaUpgrade(t *testing.T) {
 	if !found {
 		t.Fatal("record_fact not resolved")
 	}
-	s.seedFactInputSchema()
+	s.seedFactInputSchema(t.Context())
 	repaired, err := pg.GetTool("record_fact")
 	if err != nil || repaired == nil {
 		t.Fatal(err)
@@ -102,7 +103,7 @@ func TestRecordFactInputSchemaUpgrade(t *testing.T) {
 	if err := pg.QueryRow("SELECT updated_at FROM tools WHERE key='record_fact'").Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	s.seedFactInputSchema()
+	s.seedFactInputSchema(t.Context())
 	if err := pg.QueryRow("SELECT updated_at FROM tools WHERE key='record_fact'").Scan(&after); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +115,7 @@ func TestRecordFactInputSchemaUpgrade(t *testing.T) {
 // recordFactLegacySchema is the stored record_fact schema of the earlier
 // contract: fact fields at the top level beside facts[], with the texts that
 // referred to the top level, plus an operator annotation on an item field.
-func recordFactLegacySchema(t *testing.T) (string, map[string]string) {
+func recordFactLegacySchema(t *testing.T) string {
 	t.Helper()
 	_, legacyFacts, legacyItems := agent.RecordFactLegacyDescriptions()
 	item := map[string]any{"type": "object", "required": []string{"summary"}, "additionalProperties": false, "properties": map[string]any{
@@ -131,8 +132,8 @@ func recordFactLegacySchema(t *testing.T) (string, map[string]string) {
 		"source":    map[string]any{"type": "string", "enum": []string{"inference"}},
 		"facts":     map[string]any{"type": "array", "minItems": 1, "description": legacyFacts[0], "items": item},
 	}}
-	raw, _ := json.Marshal(schema)
-	return string(raw), legacyItems
+	raw := mustJSON(schema)
+	return string(raw)
 }
 
 func recordFactSeed(t *testing.T) agent.ToolSeed {
@@ -161,8 +162,8 @@ func TestRefreshRecordFactContract(t *testing.T) {
 	defer m.Close()
 	s := &Server{m: m}
 	seed := recordFactSeed(t)
-	seedSchema, _ := json.Marshal(seed.Schema)
-	seedAgents, _ := json.Marshal(seed.Agents)
+	seedSchema := mustJSON(seed.Schema)
+	seedAgents := mustJSON(seed.Agents)
 	restore := func() {
 		_ = m.pg.UpsertToolForce("record_fact", seed.Desc, seedSchema, seedAgents)
 		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key='tool_schema_refresh_record_fact_facts_only'`)
@@ -170,7 +171,7 @@ func TestRefreshRecordFactContract(t *testing.T) {
 	defer restore()
 
 	legacyTool, _, legacyItems := agent.RecordFactLegacyDescriptions()
-	legacySchema, _ := recordFactLegacySchema(t)
+	legacySchema := recordFactLegacySchema(t)
 	run := func(desc string) {
 		t.Helper()
 		if err := m.pg.UpsertToolForce("record_fact", desc, json.RawMessage(legacySchema), seedAgents); err != nil {
@@ -179,9 +180,9 @@ func TestRefreshRecordFactContract(t *testing.T) {
 		if _, err := m.pg.Exec(`DELETE FROM settings WHERE key='tool_schema_refresh_record_fact_facts_only'`); err != nil {
 			t.Fatal(err)
 		}
-		s.seedFactInputSchema()
-		s.seedFactSourceSchema()
-		s.refreshRecordFactContract()
+		s.seedFactInputSchema(t.Context())
+		s.seedFactSourceSchema(t.Context())
+		s.refreshRecordFactContract(t.Context())
 	}
 	for _, desc := range legacyTool {
 		run(desc)
@@ -223,9 +224,9 @@ func TestRefreshRecordFactContract(t *testing.T) {
 		// Second start: nothing changes.
 		var updated1, updated2 string
 		_ = m.pg.QueryRow(`SELECT updated_at::text FROM tools WHERE key='record_fact'`).Scan(&updated1)
-		s.seedFactInputSchema()
-		s.seedFactSourceSchema()
-		s.refreshRecordFactContract()
+		s.seedFactInputSchema(t.Context())
+		s.seedFactSourceSchema(t.Context())
+		s.refreshRecordFactContract(t.Context())
 		_ = m.pg.QueryRow(`SELECT updated_at::text FROM tools WHERE key='record_fact'`).Scan(&updated2)
 		if updated1 != updated2 {
 			t.Fatal("second start rewrote the row")
@@ -254,10 +255,10 @@ func TestFix410RefreshFlagNotSetOnFailure(t *testing.T) {
 	s := &Server{m: m}
 	const flag = "tool_schema_refresh_record_fact_facts_only"
 	seed := recordFactSeed(t)
-	seedSchema, _ := json.Marshal(seed.Schema)
-	seedAgents, _ := json.Marshal(seed.Agents)
+	seedSchema := mustJSON(seed.Schema)
+	seedAgents := mustJSON(seed.Agents)
 	legacyTool, _, _ := agent.RecordFactLegacyDescriptions()
-	legacySchema, _ := recordFactLegacySchema(t)
+	legacySchema := recordFactLegacySchema(t)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := m.pg.Exec(query, args...); err != nil {
@@ -275,9 +276,9 @@ func TestFix410RefreshFlagNotSetOnFailure(t *testing.T) {
 'BEGIN RAISE EXCEPTION ''fix410: simulated transient failure''; END'`)
 
 	start := func() {
-		s.seedFactInputSchema()
-		s.seedFactSourceSchema()
-		s.refreshRecordFactContract()
+		s.seedFactInputSchema(t.Context())
+		s.seedFactSourceSchema(t.Context())
+		s.refreshRecordFactContract(t.Context())
 	}
 	for _, tc := range []struct {
 		name        string

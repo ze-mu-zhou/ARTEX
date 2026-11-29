@@ -32,11 +32,13 @@ func echoHandler(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Echo", "yes")
-	_ = json.NewEncoder(w).Encode(echoed{
+	if err := json.NewEncoder(w).Encode(echoed{
 		Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Custom: r.Header.Get("X-Custom"),
 		Connection: r.Header.Get("Connection"), ContentLength: r.ContentLength, Body: string(b), Host: r.Host,
 		XHop: r.Header.Get("X-Hop"), ProxyAuth: r.Header.Get("Proxy-Authorization"),
-	})
+	}); err != nil {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // replayBody returns the JSON body of a replayed echo response.
@@ -98,7 +100,7 @@ func TestReplayThroughProxy(t *testing.T) {
 				t.Fatalf("headers %+v lack X-Echo: yes", res.Headers)
 			}
 			got := replayBody(t, res)
-			if got.Method != "PATCH" || got.Path != "/edited/path" || got.Query != "q=1&r=two" || got.Custom != "edited" || got.Body != "edited body" {
+			if got.Method != http.MethodPatch || got.Path != "/edited/path" || got.Query != "q=1&r=two" || got.Custom != "edited" || got.Body != "edited body" {
 				t.Fatalf("target received %+v", got)
 			}
 			waitFor(t, "replayed exchange recorded", func() bool { return recordedExchanges(t, tr, "PATCH", target) == 1 })

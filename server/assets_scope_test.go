@@ -45,11 +45,11 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 
 	stamp := time.Now().UnixNano()
 	name := fmt.Sprintf("HTTP Strict Company %d", stamp)
-	companyID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(name, "", []db.ScopeInput{
+	companyID, scopeResult, err := m.pg.Companies().CreateCompanyWithScope(name, "", []db.ScopeInput{
 		{Kind: "domain", Value: fmt.Sprintf("existing-%d.example", stamp)},
 	}, "test")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("create company: %d scope rules added, validation errors %v: %v", scopeResult.Added, scopeResult.ValidationErrors, err)
 	}
 	defer func() { _ = m.pg.Companies().DeleteCompany(companyID) }()
 
@@ -199,7 +199,7 @@ func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
 	defer m.Close()
 	s := &Server{m: m}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/assets?dsl=(", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/assets?dsl=(", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.listAssets(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -209,7 +209,7 @@ func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
 	}
-	req = httptest.NewRequest(http.MethodGet, "/api/assets?type=root_domain", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/assets?type=root_domain", http.NoBody)
 	rec = httptest.NewRecorder()
 	s.listAssets(rec, req)
 	if rec.Code != http.StatusInternalServerError {
@@ -247,7 +247,7 @@ func TestDeleteCompanyRejectsBadJSONAndReportsMissing(t *testing.T) {
 		}
 	}
 
-	req := httptest.NewRequest(http.MethodDelete, "/api/companies/999999999", nil)
+	req := httptest.NewRequest(http.MethodDelete, "/api/companies/999999999", http.NoBody)
 	req.SetPathValue("id", "999999999")
 	rec := httptest.NewRecorder()
 	s.deleteCompany(rec, req)
@@ -298,7 +298,7 @@ func TestListAssetsCompanyFilterSurvivesDSLOr(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer m.pg.Exec(`DELETE FROM companies WHERE id = ANY($1::bigint[])`, []int64{companyA, companyB}) //nolint:errcheck
+	defer m.pg.Exec(`DELETE FROM companies WHERE id = ANY($1::bigint[])`, []int64{companyA, companyB})
 	for _, a := range []struct {
 		company int64
 		id      *int64
@@ -309,7 +309,7 @@ func TestListAssetsCompanyFilterSurvivesDSLOr(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer m.pg.Exec(`DELETE FROM assets WHERE id = ANY($1::bigint[])`, []int64{assetA, assetB}) //nolint:errcheck
+	defer m.pg.Exec(`DELETE FROM assets WHERE id = ANY($1::bigint[])`, []int64{assetA, assetB})
 
 	cases := []struct {
 		name string
@@ -322,7 +322,7 @@ func TestListAssetsCompanyFilterSurvivesDSLOr(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			target := fmt.Sprintf("/api/assets?company_id=%d&dsl=%s", companyA, url.QueryEscape(tc.dsl))
 			rec := httptest.NewRecorder()
-			s.listAssets(rec, httptest.NewRequest(http.MethodGet, target, nil))
+			s.listAssets(rec, httptest.NewRequest(http.MethodGet, target, http.NoBody))
 			if rec.Code == http.StatusBadRequest {
 				return // rejected outright: nothing escaped
 			}
@@ -356,28 +356,34 @@ func TestListTasksFiltersByCompany(t *testing.T) {
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 
 	stamp := time.Now().UnixNano()
-	var companies []int64
-	for _, name := range []string{"List Tasks A", "List Tasks B"} {
+	companies := make([]int64, 0, 2)
+	createCompany := func(name string) int64 {
 		id, _, err := m.pg.Companies().UpsertCompany(fmt.Sprintf("%s %d", name, stamp), "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = m.pg.Companies().DeleteCompany(id) }()
-		companies = append(companies, id)
+		t.Cleanup(func() { _ = m.pg.Companies().DeleteCompany(id) })
+		return id
 	}
-	var taskIDs []string
-	for i, company := range companies {
+	for _, name := range []string{"List Tasks A", "List Tasks B"} {
+		companies = append(companies, createCompany(name))
+	}
+	taskIDs := make([]string, 0, len(companies))
+	createTask := func(i int, company int64) string {
 		task, err := m.CreateTaskWithOptions(fmt.Sprintf("list tasks company %d", i), "goal", db.TaskCreateOptions{
 			CompanyIDs: []int64{company},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
-		taskIDs = append(taskIDs, task.ID)
+		t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+		return task.ID
+	}
+	for i, company := range companies {
+		taskIDs = append(taskIDs, createTask(i, company))
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -386,7 +392,7 @@ func TestListTasksFiltersByCompany(t *testing.T) {
 	list := func(query string) []string {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		s.listTasks(rec, httptest.NewRequest(http.MethodGet, "/api/tasks"+query, nil))
+		s.listTasks(rec, httptest.NewRequest(http.MethodGet, "/api/tasks"+query, http.NoBody))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: status=%d body=%s", query, rec.Code, rec.Body.String())
 		}
@@ -396,7 +402,7 @@ func TestListTasksFiltersByCompany(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		ids := []string{}
+		ids := make([]string, 0, len(resp.Tasks))
 		for _, task := range resp.Tasks {
 			ids = append(ids, task.ID)
 		}

@@ -39,6 +39,8 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 				out.Usage.MergeEcho(ev.Usage)
 			case llm.SEMessageStop:
 				complete = true
+			case llm.SEThinkingDelta, llm.SEThinkingSignature, llm.SEToolInputJSON, llm.SEToolUseSignature, llm.SERedactedThinking:
+				// These events do not contribute to the summary.
 			}
 			if update != nil {
 				update(out)

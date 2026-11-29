@@ -42,7 +42,7 @@ func TestInterceptFilterHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	do := func(path string, auth bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := httptest.NewRequest(http.MethodGet, path, http.NoBody)
 		if auth {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"iter"
 	"os"
@@ -11,9 +10,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // sessionProbe is a provider that answers every call with one text turn and
@@ -227,7 +227,7 @@ func newSessionFixture(t *testing.T) sessionFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(payload)
+	raw := marshalTestJSON(t, payload)
 	return sessionFixture{expID: expID, intentID: intentID, ts: ts, intent: &db.Node{ID: intentID, Payload: raw}}
 }
 

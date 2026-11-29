@@ -54,7 +54,7 @@ func (s *Server) chatBridgeDTO(kind string, b *db.ChatBridge) chatBridgeDTO {
 		return out
 	}
 	var cfg map[string]any
-	_ = json.Unmarshal(b.Config, &cfg)
+	logIgnoredErr("decode chat bridge configuration", json.Unmarshal(b.Config, &cfg))
 	out.Configured = true
 	out.Enabled = b.Enabled
 	out.Config = chatbridge.MaskConfig(kind, cfg)
@@ -119,7 +119,10 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
 	allowed, users := []string{}, []string{}
 	enabled, share := false, false
 	if stored != nil {
-		_ = json.Unmarshal(stored.Config, &storedCfg)
+		if err := json.Unmarshal(stored.Config, &storedCfg); err != nil {
+			writeErr(w, 500, "invalid stored chat bridge configuration")
+			return
+		}
 		allowed, users = stored.AllowedChats, stored.AllowedUsers
 		enabled, share = stored.Enabled, stored.ShareText
 	}
@@ -198,7 +201,10 @@ func (s *Server) chatBridgeTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cfg map[string]any
-	_ = json.Unmarshal(b.Config, &cfg)
+	if err := json.Unmarshal(b.Config, &cfg); err != nil {
+		writeErr(w, 500, "invalid stored chat bridge configuration")
+		return
+	}
 	if err := tr.Validate(cfg); err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -215,7 +221,7 @@ func (s *Server) chatBridgeTest(w http.ResponseWriter, r *http.Request) {
 
 func cfgHas(cfg map[string]any, keys []string) bool {
 	for _, k := range keys {
-		if s, _ := cfg[k].(string); strings.TrimSpace(s) != "" {
+		if s, ok := cfg[k].(string); ok && strings.TrimSpace(s) != "" {
 			return true
 		}
 	}

@@ -10,14 +10,15 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -155,7 +156,7 @@ func renderPlannerTodos(items []actool.Todo, env dataEnvelope) string {
 		if mark == "" {
 			mark = "☐"
 		}
-		list.WriteString(fmt.Sprintf("  %s %s\n", mark, it.Content))
+		fmt.Fprintf(&list, "  %s %s\n", mark, it.Content)
 	}
 	return "\n\n[Your planning todos (kept across wake-ups, written by you last round)]:\n" +
 		env.wrap("planner_todos", strings.TrimRight(list.String(), "\n")) +
@@ -261,9 +262,9 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 		switch ev.Kind {
 		case "goal":
 			if len(ev.Goals) == 1 {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a goal: %s — a new goal to be met; please add exploration directions accordingly (if no corresponding intent exists yet).", ev.Goals[0]))
+				fmt.Fprintf(&b, "\n- The human (main agent) added a goal: %s — a new goal to be met; please add exploration directions accordingly (if no corresponding intent exists yet).", ev.Goals[0])
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d goals: %s — all are new goals to be met; please add exploration directions for each goal that has no corresponding intent yet.", len(ev.Goals), strings.Join(ev.Goals, "; ")))
+				fmt.Fprintf(&b, "\n- The human (main agent) added %d goals: %s — all are new goals to be met; please add exploration directions for each goal that has no corresponding intent yet.", len(ev.Goals), strings.Join(ev.Goals, "; "))
 			}
 		case "hint":
 			label, text := "", strings.Join(ev.Hints, "; ")
@@ -273,30 +274,30 @@ func renderTriggers(evs []TriggerEvent, env dataEnvelope, look triggerLookup) st
 				text = "\n" + env.wrap("hints", text) + "\n"
 			}
 			if len(ev.Hints) == 1 {
-				b.WriteString(fmt.Sprintf("\n- %s%s added a strategic hint: %s — already attached to the exploration graph; please adjust/add exploration directions accordingly (if no corresponding intent exists yet).", label, hintAuthor(ev.HintOrigin), text))
+				fmt.Fprintf(&b, "\n- %s%s added a strategic hint: %s — already attached to the exploration graph; please adjust/add exploration directions accordingly (if no corresponding intent exists yet).", label, hintAuthor(ev.HintOrigin), text)
 			} else {
-				b.WriteString(fmt.Sprintf("\n- %s%s added %d strategic hints: %s — all are attached to the exploration graph; please adjust/add exploration directions accordingly, one by one.", label, hintAuthor(ev.HintOrigin), len(ev.Hints), text))
+				fmt.Fprintf(&b, "\n- %s%s added %d strategic hints: %s — all are attached to the exploration graph; please adjust/add exploration directions accordingly, one by one.", label, hintAuthor(ev.HintOrigin), len(ev.Hints), text)
 			}
 		case "goal_deleted":
-			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail))
+			fmt.Fprintf(&b, "\n- The human deleted this goal: %s — the goal has been removed; re-judge the remaining goals/directions accordingly (no need to dispatch intents for it anymore).", ev.Detail)
 		case "goal_edited":
-			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal))
+			fmt.Fprintf(&b, "\n- The human edited a goal, from \"%s\" to \"%s\" — please adjust exploration directions to the new goal (stop dispatching the old directions if they no longer apply).", ev.OldGoal, ev.NewGoal)
 		case "finding":
-			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d reported a finding:\n%s\n%s", ev.IntentID,
-				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("finding", ev.Detail)))
+			fmt.Fprintf(&b, "\n- The worker of intent #%d reported a finding:\n%s\n%s", ev.IntentID,
+				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("finding", ev.Detail))
 		case "cancelled":
 			// For the intent content prefer the Summary captured at deletion time (after a real delete the node no longer exists, so intentSummary can't find it).
 			sm := ev.Summary
 			if sm == "" {
 				sm = look.intentSummary(ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.\n%s", ev.IntentID, ev.Detail,
-				env.wrap("intent_summary", sm)))
+			fmt.Fprintf(&b, "\n- Intent #%d was deleted by the user; the deletion reason: %s. The intent has been deleted (no longer executed); please re-plan accordingly.\n%s", ev.IntentID, ev.Detail,
+				env.wrap("intent_summary", sm))
 		default: // "done"
-			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d finished; output conclusion:\n%s\n%s", ev.IntentID,
-				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("worker_output", look.workerOutput(ev.IntentID))))
+			fmt.Fprintf(&b, "\n- The worker of intent #%d finished; output conclusion:\n%s\n%s", ev.IntentID,
+				env.wrap("intent_summary", look.intentSummary(ev.IntentID)), env.wrap("worker_output", look.workerOutput(ev.IntentID)))
 			if fids := look.factIDs(ev.IntentID); fids != "" {
-				b.WriteString(fmt.Sprintf("; new fact ids produced by this intent: %s ", fids))
+				fmt.Fprintf(&b, "; new fact ids produced by this intent: %s ", fids)
 			}
 		}
 	}
@@ -364,8 +365,8 @@ func workerOutput(ts *db.ExplorationStore, id int64) string {
 	if pick == nil {
 		return "(this work has no output yet)"
 	}
-	out, _ := ts.ActivityDetail(pick.ID)
-	if out == "" {
+	out, err := ts.ActivityDetail(pick.ID)
+	if err != nil || out == "" {
 		out = pick.Summary
 	}
 	return truncOutput(out, 800)
@@ -520,15 +521,6 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	return body + untrustedDataRules + artifactSpec(workDir) + noiseProfileBlock()
 }
 
-// Plan runs one planning round. emit, if non-nil, receives the planner's execution
-// steps (so users can see how it reads the situation and judges goals — the
-// planner is the intent generator and was previously a black box). Returns whether
-// the planner judged the goal met.
-// triggers carries the concrete change(s) that fired this round — worker(s) done
-// and/or finding(s) reported (may be several — the engine debounces a burst; empty
-// for time/heartbeat wakes). They are spelled out at the top of the prompt so the
-// planner looks first at the actual change (which intent, its output/finding).
-// hooks (the task's target-only Guard) sees every tool call; may be nil.
 // ErrPlannerEmptyContext reports that Planner.Plan was called without usable
 // planning context (missing exploration store, or both task goal and goal nodes
 // are empty).
@@ -553,6 +545,15 @@ func hasNonEmptyGoalNodes(ts *db.ExplorationStore) bool {
 	return false
 }
 
+// Plan runs one planning round. emit, if non-nil, receives the planner's execution
+// steps (so users can see how it reads the situation and judges goals — the
+// planner is the intent generator and was previously a black box). Returns whether
+// the planner judged the goal met.
+// triggers carries the concrete change(s) that fired this round — worker(s) done
+// and/or finding(s) reported (may be several — the engine debounces a burst; empty
+// for time/heartbeat wakes). They are spelled out at the top of the prompt so the
+// planner looks first at the actual change (which intent, its output/finding).
+// hooks (the task's target-only Guard) sees every tool call; may be nil.
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, hooks harness.HookRunner, emit func(db.Activity)) (met bool, reason string, err error) {
 	if ts == nil {
 		msg := fmt.Sprintf("task %d: refusing to plan on empty context (exploration store is nil)", taskID)
@@ -562,7 +563,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 		return false, "", fmt.Errorf("%w: exploration store is nil", ErrPlannerEmptyContext)
 	}
-	rootDesc, rootGoal, _ := ts.Root()
+	rootDesc, rootGoal, rootErr := ts.Root()
+	logIgnoredErr("read exploration root in planner", rootErr)
 	effectiveGoal := strings.TrimSpace(goal)
 	if effectiveGoal == "" {
 		effectiveGoal = strings.TrimSpace(rootGoal)
@@ -597,8 +599,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetCoverageEnabled(coverageOn(as, taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
-	if origin, _ := ts.OriginFactID(); origin > 0 {
+	if origin, err := ts.OriginFactID(); err == nil && origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
+	} else {
+		logIgnoredErr("read origin fact id in planner", err)
 	}
 	// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
@@ -628,7 +632,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	situational += plannerBudgetBlock(ctx)
 	// Coverage ledger (coverage-only): compact line each round; capped gap list on a
 	// wrap-up round. Its agent-reported gap lines are framed with this message's env.
-	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
+	budgetRound := budgetRoundFrom(ctx)
 	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
 	// The main run directory <workDir>/tasks/<taskID>/main; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
@@ -726,7 +730,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// enters wrap-up in place (on the live ctx), so a stuck single round no longer
 	// bypasses wrap-up — no external hard-ctx backstop needed. ctx carries only
 	// pause / kill / shutdown.
-	_, _, err = captureRun(ctx, opts, input,
+	err = captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)

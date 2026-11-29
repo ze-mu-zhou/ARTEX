@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -37,7 +38,7 @@ type TrafficRewriteRule struct {
 
 const trafficRewriteRuleCols = `id, name, enabled, phase, priority, matchers::text, actions::text, note, created_at, updated_at`
 
-func scanTrafficRewriteRule(row interface{ Scan(...any) error }) (TrafficRewriteRule, error) {
+func scanTrafficRewriteRule(row rowScanner) (TrafficRewriteRule, error) {
 	var r TrafficRewriteRule
 	var matchers, actions string
 	err := row.Scan(&r.ID, &r.Name, &r.Enabled, &r.Phase, &r.Priority, &matchers, &actions, &r.Note, &r.CreatedAt, &r.UpdatedAt)
@@ -62,11 +63,11 @@ func sealTrafficRewriteRule(r TrafficRewriteRule) (matchers, actions string, err
 // ListTrafficRewriteRules returns every rule in execution order: priority
 // ascending, then id ascending.
 func (d *DB) ListTrafficRewriteRules() ([]TrafficRewriteRule, error) {
-	rows, err := d.Query(`SELECT ` + trafficRewriteRuleCols + ` FROM traffic_rewrite_rules ORDER BY priority, id`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+trafficRewriteRuleCols+` FROM traffic_rewrite_rules ORDER BY priority, id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []TrafficRewriteRule
 	for rows.Next() {
 		r, err := scanTrafficRewriteRule(rows)
@@ -80,18 +81,18 @@ func (d *DB) ListTrafficRewriteRules() ([]TrafficRewriteRule, error) {
 
 // GetTrafficRewriteRule returns one rule, sql.ErrNoRows when it does not exist.
 func (d *DB) GetTrafficRewriteRule(id int64) (TrafficRewriteRule, error) {
-	return scanTrafficRewriteRule(d.QueryRow(`SELECT `+trafficRewriteRuleCols+` FROM traffic_rewrite_rules WHERE id=$1`, id))
+	return scanTrafficRewriteRule(d.QueryRowContext(context.Background(), `SELECT `+trafficRewriteRuleCols+` FROM traffic_rewrite_rules WHERE id=$1`, id))
 }
 
 // trafficRewriteTx runs fn with the table locked against concurrent writers, so
 // the limit counts and the row fn reads cannot change before it commits.
-func (d *DB) trafficRewriteTx(fn func(tx *sql.Tx) error) error {
-	tx, err := d.Begin()
+func (d *DB) trafficRewriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-	if _, err := tx.Exec(`LOCK TABLE traffic_rewrite_rules IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE traffic_rewrite_rules IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 		return err
 	}
 	if err := fn(tx); err != nil {
@@ -102,9 +103,9 @@ func (d *DB) trafficRewriteTx(fn func(tx *sql.Tx) error) error {
 
 // trafficRewriteEnabledRoom fails when enabling rule id (0: a new rule) would
 // exceed the limit of enabled rules.
-func trafficRewriteEnabledRoom(tx *sql.Tx, id int64) error {
+func trafficRewriteEnabledRoom(ctx context.Context, tx *sql.Tx, id int64) error {
 	var n int
-	if err := tx.QueryRow(`SELECT count(*) FROM traffic_rewrite_rules WHERE enabled AND id<>$1`, id).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM traffic_rewrite_rules WHERE enabled AND id<>$1`, id).Scan(&n); err != nil {
 		return err
 	}
 	if n >= MaxEnabledTrafficRewriteRules {
@@ -116,24 +117,25 @@ func trafficRewriteEnabledRoom(tx *sql.Tx, id int64) error {
 // CreateTrafficRewriteRule inserts a rule. It fails with
 // ErrTrafficRewriteRuleLimit or ErrTrafficRewriteEnabledLimit at a limit.
 func (d *DB) CreateTrafficRewriteRule(r TrafficRewriteRule) (out TrafficRewriteRule, err error) {
+	ctx := context.Background()
 	matchers, actions, err := sealTrafficRewriteRule(r)
 	if err != nil {
 		return out, err
 	}
-	err = d.trafficRewriteTx(func(tx *sql.Tx) error {
+	err = d.trafficRewriteTx(ctx, func(tx *sql.Tx) error {
 		var n int
-		if err := tx.QueryRow(`SELECT count(*) FROM traffic_rewrite_rules`).Scan(&n); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM traffic_rewrite_rules`).Scan(&n); err != nil {
 			return err
 		}
 		if n >= MaxTrafficRewriteRules {
 			return ErrTrafficRewriteRuleLimit
 		}
 		if r.Enabled {
-			if err := trafficRewriteEnabledRoom(tx, 0); err != nil {
+			if err := trafficRewriteEnabledRoom(ctx, tx, 0); err != nil {
 				return err
 			}
 		}
-		out, err = scanTrafficRewriteRule(tx.QueryRow(`
+		out, err = scanTrafficRewriteRule(tx.QueryRowContext(ctx, `
 INSERT INTO traffic_rewrite_rules(name, enabled, phase, priority, matchers, actions, note)
 VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)
 RETURNING `+trafficRewriteRuleCols, r.Name, r.Enabled, r.Phase, r.Priority, matchers, actions, r.Note))
@@ -147,8 +149,9 @@ RETURNING `+trafficRewriteRuleCols, r.Name, r.Enabled, r.Phase, r.Priority, matc
 // keep a stored value the caller did not send; its error aborts the update and
 // is returned as is. sql.ErrNoRows when the rule does not exist.
 func (d *DB) UpdateTrafficRewriteRule(id int64, edit func(stored TrafficRewriteRule) (TrafficRewriteRule, error)) (out TrafficRewriteRule, err error) {
-	err = d.trafficRewriteTx(func(tx *sql.Tx) error {
-		stored, err := scanTrafficRewriteRule(tx.QueryRow(`SELECT `+trafficRewriteRuleCols+` FROM traffic_rewrite_rules WHERE id=$1`, id))
+	ctx := context.Background()
+	err = d.trafficRewriteTx(ctx, func(tx *sql.Tx) error {
+		stored, err := scanTrafficRewriteRule(tx.QueryRowContext(ctx, `SELECT `+trafficRewriteRuleCols+` FROM traffic_rewrite_rules WHERE id=$1`, id))
 		if err != nil {
 			return err
 		}
@@ -157,7 +160,7 @@ func (d *DB) UpdateTrafficRewriteRule(id int64, edit func(stored TrafficRewriteR
 			return err
 		}
 		if next.Enabled && !stored.Enabled {
-			if err := trafficRewriteEnabledRoom(tx, id); err != nil {
+			if err := trafficRewriteEnabledRoom(ctx, tx, id); err != nil {
 				return err
 			}
 		}
@@ -165,7 +168,7 @@ func (d *DB) UpdateTrafficRewriteRule(id int64, edit func(stored TrafficRewriteR
 		if err != nil {
 			return err
 		}
-		out, err = scanTrafficRewriteRule(tx.QueryRow(`
+		out, err = scanTrafficRewriteRule(tx.QueryRowContext(ctx, `
 UPDATE traffic_rewrite_rules
    SET name=$2, enabled=$3, phase=$4, priority=$5, matchers=$6::jsonb, actions=$7::jsonb, note=$8
  WHERE id=$1
@@ -178,26 +181,31 @@ RETURNING `+trafficRewriteRuleCols, id, next.Name, next.Enabled, next.Phase, nex
 // ToggleTrafficRewriteRule sets the enabled state of a rule. sql.ErrNoRows when
 // it does not exist, ErrTrafficRewriteEnabledLimit at the limit.
 func (d *DB) ToggleTrafficRewriteRule(id int64, enabled bool) error {
-	return d.trafficRewriteTx(func(tx *sql.Tx) error {
+	ctx := context.Background()
+	return d.trafficRewriteTx(ctx, func(tx *sql.Tx) error {
 		if enabled {
-			if err := trafficRewriteEnabledRoom(tx, id); err != nil {
+			if err := trafficRewriteEnabledRoom(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		return oneRow(tx.Exec(`UPDATE traffic_rewrite_rules SET enabled=$2 WHERE id=$1`, id, enabled))
+		return oneRow(tx.ExecContext(ctx, `UPDATE traffic_rewrite_rules SET enabled=$2 WHERE id=$1`, id, enabled))
 	})
 }
 
 // DeleteTrafficRewriteRule removes a rule, sql.ErrNoRows when it does not exist.
 func (d *DB) DeleteTrafficRewriteRule(id int64) error {
-	return oneRow(d.Exec(`DELETE FROM traffic_rewrite_rules WHERE id=$1`, id))
+	return oneRow(d.ExecContext(context.Background(), `DELETE FROM traffic_rewrite_rules WHERE id=$1`, id))
 }
 
 func oneRow(res sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return sql.ErrNoRows
 	}
 	return nil

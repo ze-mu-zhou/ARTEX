@@ -59,7 +59,7 @@ func TestRedirectToUnpinnedHostNotFollowed(t *testing.T) {
 	}
 
 	approveAll(t, d, ic, scope)
-	if resp, err := gatedFetch(ctx, start.URL+"/start"); err != nil || resp.StatusCode != 200 || finalHits.Load() != 1 {
+	if status, err := gatedFetch(ctx, start.URL+"/start"); err != nil || status != 200 || finalHits.Load() != 1 {
 		t.Fatalf("after the approval: %v, final hits %d", err, finalHits.Load())
 	}
 	if res.total() != 0 {

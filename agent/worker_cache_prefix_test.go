@@ -1,21 +1,24 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmrec"
 )
 
 type captureReqProvider struct {
@@ -83,7 +86,7 @@ func TestAssembleWorkerSystemFlagOffAndOnByteExact(t *testing.T) {
 			s2, d2 := buildTail("/data/tasks/1/i20", "probe billing", "beta.example")
 
 			// Legacy baseline (equivalent to flag off).
-			legacySys1, legacyBound1 := deferredSystem(workerSystem("127.0.0.1:8788", tc.caCert, "/data", "/data/tasks/1/i10")+strings.TrimPrefix(d1, workerArtifactSpec("/data/tasks/1/i10")+noiseProfileBlock()), def)
+			legacySys1, legacyBound1 := deferredSystem(workerSystem("127.0.0.1:8788", tc.caCert, "/data/tasks/1/i10")+strings.TrimPrefix(d1, workerArtifactSpec("/data/tasks/1/i10")+noiseProfileBlock()), def)
 			offSys1, offBound1 := assembleWorkerSystem(s1, d1, def, false)
 			if offBound1 != legacyBound1 || !slices.Equal(offSys1, legacySys1) {
 				t.Fatalf("flag off diverged from legacy: got (%d, len=%d) want (%d, len=%d)", offBound1, len(offSys1), legacyBound1, len(legacySys1))
@@ -175,8 +178,8 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw1, _ := json.Marshal(p1Map)
-	raw2, _ := json.Marshal(p2Map)
+	raw1 := marshalTestJSON(t, p1Map)
+	raw2 := marshalTestJSON(t, p2Map)
 	intent1 := &db.Node{ID: i1ID, Payload: raw1}
 	intent2 := &db.Node{ID: i2ID, Payload: raw2}
 
@@ -237,8 +240,8 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		t.Fatalf("flag on dynamic suffix should differ between sibling workers")
 	}
 
-	runDir1 := filepath.Join(workDir, "tasks", fmt.Sprint(task.ID), fmt.Sprintf("i%d", intent1.ID))
-	runDir2 := filepath.Join(workDir, "tasks", fmt.Sprint(task.ID), fmt.Sprintf("i%d", intent2.ID))
+	runDir1 := filepath.Join(workDir, "tasks", strconv.FormatInt(task.ID, 10), fmt.Sprintf("i%d", intent1.ID))
+	runDir2 := filepath.Join(workDir, "tasks", strconv.FormatInt(task.ID, 10), fmt.Sprintf("i%d", intent2.ID))
 	for _, pair := range []struct {
 		name   string
 		req    llm.CompletionRequest
@@ -262,7 +265,7 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		if strings.Contains(pair.req.System[0], pair.domain) || strings.Contains(pair.req.System[1], pair.domain) {
 			t.Errorf("%s system prompt unexpectedly contains target asset domain %q", pair.name, pair.domain)
 		}
-		rawMsgs, _ := json.Marshal(pair.req.Messages)
+		rawMsgs := marshalTestJSON(t, pair.req.Messages)
 		userMsg := string(rawMsgs)
 		if !strings.Contains(userMsg, pair.domain) || !strings.Contains(userMsg, "field=intent_assets]]") {
 			t.Errorf("%s launch user message missing framed intent_assets for %q", pair.name, pair.domain)
@@ -288,9 +291,9 @@ func TestWorkerExecuteCachePrefixEndToEnd(t *testing.T) {
 		t.Fatalf("lessons block missing from dynamic segment")
 	}
 
-	toolsOffJSON, _ := json.Marshal(req1Off.Tools)
-	toolsOnJSON, _ := json.Marshal(req1On.Tools)
-	if string(toolsOnJSON) != string(toolsOffJSON) {
+	toolsOffJSON := marshalTestJSON(t, req1Off.Tools)
+	toolsOnJSON := marshalTestJSON(t, req1On.Tools)
+	if !bytes.Equal(toolsOnJSON, toolsOffJSON) {
 		t.Fatalf("tools changed under ARTEX_CACHE_PREFIX=1")
 	}
 

@@ -35,12 +35,12 @@ func TestS3RoundTripAndIntegrity(t *testing.T) {
 					mu.Lock()
 					defer mu.Unlock()
 					q := r.URL.Query()
-					if (r.Method == "PUT" && !q.Has("partNumber")) || (r.Method == "POST" && q.Has("uploads")) {
+					if (r.Method == http.MethodPut && !q.Has("partNumber")) || (r.Method == http.MethodPost && q.Has("uploads")) {
 						if r.Header.Get("X-Amz-Server-Side-Encryption") != sse || r.Header.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id") != kms {
 							t.Error("upload did not explicitly request the configured encryption")
 						}
 					}
-					if r.Method == "HEAD" {
+					if r.Method == http.MethodHead {
 						if r.Header.Get("X-Amz-Server-Side-Encryption") != "" {
 							t.Error("encryption write header leaked into HEAD")
 						}
@@ -51,34 +51,34 @@ func TestS3RoundTripAndIntegrity(t *testing.T) {
 					}
 					w.Header().Set("ETag", `"test-etag"`)
 					switch {
-					case r.Method == "POST" && q.Has("uploads"):
+					case r.Method == http.MethodPost && q.Has("uploads"):
 						multipart = true
 						fmt.Fprint(w, `<InitiateMultipartUploadResult><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>`)
-					case r.Method == "PUT" && q.Has("partNumber"):
+					case r.Method == http.MethodPut && q.Has("partNumber"):
 						n, _ := strconv.Atoi(q.Get("partNumber"))
 						parts[n], _ = io.ReadAll(r.Body)
-					case r.Method == "POST" && q.Has("uploadId"):
+					case r.Method == http.MethodPost && q.Has("uploadId"):
 						for i := 1; i <= len(parts); i++ {
 							object = append(object, parts[i]...)
 						}
 						fmt.Fprint(w, `<CompleteMultipartUploadResult><ETag>test-etag</ETag></CompleteMultipartUploadResult>`)
-					case r.Method == "PUT":
+					case r.Method == http.MethodPut:
 						object, _ = io.ReadAll(r.Body)
-					case r.Method == "HEAD":
+					case r.Method == http.MethodHead:
 						w.Header().Set("Content-Length", strconv.Itoa(len(object)))
-					case r.Method == "GET":
+					case r.Method == http.MethodGet:
 						data := object
 						if corrupt {
 							data = bytes.Clone(object)
 							data[0] ^= 0xff
 						}
 						serveArchiveRange(t, w, r, data)
-					case r.Method == "DELETE":
+					case r.Method == http.MethodDelete:
 						object = nil
-						w.WriteHeader(204)
+						w.WriteHeader(http.StatusNoContent)
 					default:
 						t.Errorf("unexpected request %s %s", r.Method, r.URL)
-						w.WriteHeader(400)
+						w.WriteHeader(http.StatusBadRequest)
 					}
 				}))
 				defer srv.Close()
@@ -91,7 +91,7 @@ func TestS3RoundTripAndIntegrity(t *testing.T) {
 				checksum := hex.EncodeToString(h[:])
 				root := t.TempDir()
 				source := filepath.Join(root, "source")
-				if err := os.WriteFile(source, data, 0600); err != nil {
+				if err := os.WriteFile(source, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
 				uri := store.URI(1, 2, checksum)
@@ -159,7 +159,7 @@ func TestS3ReadbackRetriesInterruptedRange(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("ETag", `"test-etag"`)
-		if r.Method == "HEAD" {
+		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			return
 		}
@@ -211,7 +211,7 @@ func TestS3ReadbackRejectsInvalidRangesAndExhaustedRetries(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				w.Header().Set("ETag", `"test-etag"`)
-				if r.Method == "HEAD" {
+				if r.Method == http.MethodHead {
 					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 					return
 				}
@@ -268,7 +268,7 @@ func TestS3ReadbackPropagatesOutputFailure(t *testing.T) {
 	data := []byte("test archive")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"test-etag"`)
-		if r.Method == "HEAD" {
+		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			return
 		}
@@ -292,7 +292,7 @@ func TestS3ReadbackStopsOnCancellation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"test-etag"`)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		if r.Method == "HEAD" {
+		if r.Method == http.MethodHead {
 			return
 		}
 		gets <- struct{}{}
@@ -338,11 +338,11 @@ func TestS3UploadRejectsUnconfirmedEncryption(t *testing.T) {
 			data := []byte("private archive")
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method {
-				case "PUT":
+				case http.MethodPut:
 					_, _ = io.Copy(io.Discard, r.Body)
-				case "DELETE":
-					w.WriteHeader(204)
-				case "HEAD":
+				case http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
+				case http.MethodHead:
 					w.Header().Set("ETag", `"test-etag"`)
 					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 					if mode != "missing" {
@@ -350,7 +350,7 @@ func TestS3UploadRejectsUnconfirmedEncryption(t *testing.T) {
 					}
 				default:
 					t.Errorf("content must not be accepted before encryption confirmation: %s", r.Method)
-					w.WriteHeader(400)
+					w.WriteHeader(http.StatusBadRequest)
 				}
 			}))
 			defer srv.Close()
@@ -363,7 +363,7 @@ func TestS3UploadRejectsUnconfirmedEncryption(t *testing.T) {
 				t.Fatal(err)
 			}
 			filename := filepath.Join(t.TempDir(), "source")
-			if err := os.WriteFile(filename, data, 0600); err != nil {
+			if err := os.WriteFile(filename, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			sum := sha256.Sum256(data)
@@ -383,20 +383,20 @@ func TestS3MultipartFailureAbortsUpload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch {
-		case r.Method == "POST" && q.Has("uploads"):
+		case r.Method == http.MethodPost && q.Has("uploads"):
 			if r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" {
 				t.Error("multipart encryption missing")
 			}
 			fmt.Fprint(w, `<InitiateMultipartUploadResult><UploadId>failed-upload</UploadId></InitiateMultipartUploadResult>`)
-		case r.Method == "PUT" && q.Has("partNumber"):
+		case r.Method == http.MethodPut && q.Has("partNumber"):
 			_, _ = io.Copy(io.Discard, r.Body)
-			w.WriteHeader(403)
-		case r.Method == "DELETE" && q.Get("uploadId") == "failed-upload":
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == http.MethodDelete && q.Get("uploadId") == "failed-upload":
 			aborted.Store(true)
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected failed-upload request: %s", r.Method)
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer srv.Close()
@@ -405,7 +405,7 @@ func TestS3MultipartFailureAbortsUpload(t *testing.T) {
 	checksum := sha256.Sum256(data)
 	sum := hex.EncodeToString(checksum[:])
 	filename := filepath.Join(t.TempDir(), "source")
-	if err := os.WriteFile(filename, data, 0600); err != nil {
+	if err := os.WriteFile(filename, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Upload(context.Background(), store.URI(1, 2, sum), filename, sum); err == nil {

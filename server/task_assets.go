@@ -34,8 +34,7 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 		Scope         companyScopeInputs `json:"scope"`
 	}
 	if err := decode(w, r, &request); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
 		} else {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -43,7 +42,10 @@ func (s *Server) attachTaskAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.SourceSummary = strings.TrimSpace(request.SourceSummary)
-	taskID, _ := parseTaskID(task.ID)
+	taskID, ok := storedTaskID(w, task.ID)
+	if !ok {
+		return
+	}
 	if request.Scope != nil && len(request.AssetIDs) > 0 {
 		writeErr(w, http.StatusBadRequest, "scope and asset_ids cannot be submitted together")
 		return
@@ -78,7 +80,10 @@ func (s *Server) detachTaskAsset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad asset id")
 		return
 	}
-	taskID, _ := parseTaskID(task.ID)
+	taskID, ok := storedTaskID(w, task.ID)
+	if !ok {
+		return
+	}
 	detached, err := s.m.Assets().DetachAssetFromTask(taskID, assetID)
 	if err != nil {
 		writeTaskAssetError(w, err)
@@ -98,7 +103,10 @@ func (s *Server) taskIntentAssets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	taskID, _ := parseTaskID(task.ID)
+	taskID, ok := storedTaskID(w, task.ID)
+	if !ok {
+		return
+	}
 	assets, err := s.m.Assets().IntentAssets(taskID)
 	if err != nil {
 		writeTaskAssetError(w, err)

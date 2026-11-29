@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -11,8 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -199,6 +198,7 @@ type HARExportMeta struct {
 // traffic never passes through capture rewrite rules and never gains
 // exchange_rewrites rows.
 func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult, error) {
+	ctx := context.Background()
 	if t == nil {
 		return HARImportResult{}, errors.New("traffic store is not available")
 	}
@@ -218,22 +218,13 @@ func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult,
 	}
 
 	var res HARImportResult
-	addErr := func(idx int, rawURL, reason string) {
-		if len(res.Errors) < maxHARImportErrors {
-			res.Errors = append(res.Errors, HARImportError{
-				Index:  idx,
-				URL:    redactURLUserinfo(rawURL),
-				Reason: reason,
-			})
-		}
-	}
 
 	var totalBytes int64
 	for i, entry := range doc.Log.Entries {
 		parsed, err := parseHAREntry(entry)
 		if err != nil {
 			res.Failed++
-			addErr(i, entry.Request.URL, err.Error())
+			res.addError(i, entry.Request.URL, err.Error())
 			continue
 		}
 		entryBytes := int64(len(parsed.reqBody) + len(parsed.respBody))
@@ -241,14 +232,14 @@ func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult,
 			remaining := len(doc.Log.Entries) - i
 			res.Truncated = true
 			res.Skipped += remaining
-			addErr(i, entry.Request.URL, fmt.Sprintf("decoded body byte cap (%d bytes) reached; %d remaining entries skipped", opts.MaxTotalBytes, remaining))
+			res.addError(i, entry.Request.URL, fmt.Sprintf("decoded body byte cap (%d bytes) reached; %d remaining entries skipped", opts.MaxTotalBytes, remaining))
 			break
 		}
 
-		inserted, err := t.insertHARExchange(parsed)
+		inserted, err := t.insertHARExchange(ctx, parsed)
 		if err != nil {
 			res.Failed++
-			addErr(i, entry.Request.URL, err.Error())
+			res.addError(i, entry.Request.URL, err.Error())
 			continue
 		}
 		if !inserted {
@@ -261,6 +252,16 @@ func (t *Traffic) ImportHAR(raw []byte, opts HARImportOptions) (HARImportResult,
 	return res, nil
 }
 
+func (res *HARImportResult) addError(idx int, rawURL, reason string) {
+	if len(res.Errors) < maxHARImportErrors {
+		res.Errors = append(res.Errors, HARImportError{
+			Index:  idx,
+			URL:    redactURLUserinfo(rawURL),
+			Reason: reason,
+		})
+	}
+}
+
 func decodeHARDocument(raw []byte) (HAR, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return HAR{}, fmt.Errorf("%w: empty HAR document", ErrInvalidHAR)
@@ -268,7 +269,7 @@ func decodeHARDocument(raw []byte) (HAR, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var doc HAR
 	if err := dec.Decode(&doc); err != nil {
-		return HAR{}, fmt.Errorf("%w: malformed JSON: %v", ErrInvalidHAR, err)
+		return HAR{}, fmt.Errorf("%w: malformed JSON: %w", ErrInvalidHAR, err)
 	}
 	// Reject trailing non-whitespace tokens after the root object.
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
@@ -303,24 +304,15 @@ type parsedHARExchange struct {
 }
 
 func parseHAREntry(entry HAREntry) (parsedHARExchange, error) {
-	tsStr := strings.TrimSpace(entry.StartedDateTime)
-	if tsStr == "" {
-		return parsedHARExchange{}, errors.New("missing startedDateTime")
-	}
-	parsedTS, err := time.Parse(time.RFC3339Nano, tsStr)
+	ts, err := parseHARTimestamp(entry.StartedDateTime)
 	if err != nil {
-		return parsedHARExchange{}, fmt.Errorf("invalid startedDateTime %q", entry.StartedDateTime)
+		return parsedHARExchange{}, err
 	}
-	ts := parsedTS.UTC().Unix()
 
-	rawURL := strings.TrimSpace(entry.Request.URL)
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return parsedHARExchange{}, fmt.Errorf("invalid request url %q", redactURLUserinfo(entry.Request.URL))
+	u, err := parseHARRequestURL(entry.Request.URL)
+	if err != nil {
+		return parsedHARExchange{}, err
 	}
-	// Strip URL userinfo (user:pass@) before storing, indexing, or exporting,
-	// matching the asset store.
-	u.User = nil
 
 	method := strings.ToUpper(strings.TrimSpace(entry.Request.Method))
 	if method == "" || !validHeaderName(method) {
@@ -330,49 +322,33 @@ func parseHAREntry(entry HAREntry) (parsedHARExchange, error) {
 		return parsedHARExchange{}, fmt.Errorf("invalid response status %d", entry.Response.Status)
 	}
 
-	reqHeaderText, reqCT, hasReqCookie, err := formatHARHeaders(entry.Request.Headers, "Cookie")
+	ex, err := importHARBodies(entry, method, u)
 	if err != nil {
-		return parsedHARExchange{}, fmt.Errorf("invalid request headers: %w", err)
+		return parsedHARExchange{}, err
 	}
-	if !hasReqCookie && len(entry.Request.Cookies) > 0 {
-		cookieHeader, err := formatHARRequestCookies(entry.Request.Cookies)
-		if err != nil {
-			return parsedHARExchange{}, fmt.Errorf("invalid request cookies: %w", err)
-		}
-		reqHeaderText += cookieHeader
+	canonicalURL := u.String()
+	id := harExchangeID(ts, method, canonicalURL, entry.Response.Status, ex.reqBody, ex.respBody)
+	if preserved := strings.TrimSpace(entry.ArtexExchangeID); validArtexExchangeID(preserved) {
+		id = preserved
+	}
+	ex.id, ex.ts, ex.host = id, ts, u.Hostname()
+	ex.method, ex.urlTemplate, ex.rawURL, ex.status = method, db.TemplatePath(u.EscapedPath()), canonicalURL, entry.Response.Status
+	return ex, nil
+}
+
+func importHARBodies(entry HAREntry, method string, u *url.URL) (parsedHARExchange, error) {
+	reqHeaderText, reqCT, err := importHARHeaders(entry.Request.Headers, entry.Request.Cookies, true)
+	if err != nil {
+		return parsedHARExchange{}, err
+	}
+	respHeaderText, respHeaderCT, err := importHARHeaders(entry.Response.Headers, entry.Response.Cookies, false)
+	if err != nil {
+		return parsedHARExchange{}, err
 	}
 
-	respHeaderText, respHeaderCT, hasRespSetCookie, err := formatHARHeaders(entry.Response.Headers, "Set-Cookie")
+	reqBody, reqCT, err := importHARPostData(entry.Request.PostData, reqCT)
 	if err != nil {
-		return parsedHARExchange{}, fmt.Errorf("invalid response headers: %w", err)
-	}
-	if !hasRespSetCookie && len(entry.Response.Cookies) > 0 {
-		setCookies, err := formatHARResponseCookies(entry.Response.Cookies)
-		if err != nil {
-			return parsedHARExchange{}, fmt.Errorf("invalid response cookies: %w", err)
-		}
-		respHeaderText += setCookies
-	}
-
-	var reqBody []byte
-	if entry.Request.PostData != nil {
-		if entry.Request.PostData.Text != "" || len(entry.Request.PostData.Params) == 0 {
-			reqBody, err = decodeHARBody(entry.Request.PostData.Text, entry.Request.PostData.Encoding)
-			if err != nil {
-				return parsedHARExchange{}, fmt.Errorf("invalid request postData: %w", err)
-			}
-			if reqCT == "" {
-				reqCT = strings.TrimSpace(entry.Request.PostData.MimeType)
-			}
-		} else {
-			reqBody = encodeHARFormParams(entry.Request.PostData.Params)
-			if reqCT == "" {
-				reqCT = strings.TrimSpace(entry.Request.PostData.MimeType)
-				if reqCT == "" {
-					reqCT = "application/x-www-form-urlencoded"
-				}
-			}
-		}
+		return parsedHARExchange{}, err
 	}
 	respBody, err := decodeHARBody(entry.Response.Content.Text, entry.Response.Content.Encoding)
 	if err != nil {
@@ -396,27 +372,72 @@ func parseHAREntry(entry HAREntry) (parsedHARExchange, error) {
 	if statusText != "" {
 		respHead = fmt.Sprintf("%s %d %s\n%s", respProto, entry.Response.Status, statusText, respHeaderText)
 	}
+	return parsedHARExchange{reqCT: reqCT, respCT: respCT, reqHead: reqHead, reqBody: reqBody, respHead: respHead, respBody: respBody}, nil
+}
 
-	canonicalURL := u.String()
-	id := harExchangeID(ts, method, canonicalURL, entry.Response.Status, reqBody, respBody)
-	if preserved := strings.TrimSpace(entry.ArtexExchangeID); validArtexExchangeID(preserved) {
-		id = preserved
+func parseHARTimestamp(value string) (int64, error) {
+	tsStr := strings.TrimSpace(value)
+	if tsStr == "" {
+		return 0, errors.New("missing startedDateTime")
 	}
-	return parsedHARExchange{
-		id:          id,
-		ts:          ts,
-		host:        u.Hostname(),
-		method:      method,
-		urlTemplate: db.TemplatePath(u.EscapedPath()),
-		rawURL:      canonicalURL,
-		status:      entry.Response.Status,
-		reqCT:       reqCT,
-		respCT:      respCT,
-		reqHead:     reqHead,
-		reqBody:     reqBody,
-		respHead:    respHead,
-		respBody:    respBody,
-	}, nil
+	parsedTS, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		return 0, fmt.Errorf("invalid startedDateTime %q", value)
+	}
+	return parsedTS.UTC().Unix(), nil
+}
+
+func parseHARRequestURL(value string) (*url.URL, error) {
+	rawURL := strings.TrimSpace(value)
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, fmt.Errorf("invalid request url %q", redactURLUserinfo(value))
+	}
+	// Strip URL userinfo (user:pass@) before storing, indexing, or exporting,
+	// matching the asset store.
+	u.User = nil
+	return u, nil
+}
+
+func importHARHeaders(headers []HARHeader, cookies []HARCookie, request bool) (string, string, error) {
+	side, header := "response", "Set-Cookie"
+	formatCookies := formatHARResponseCookies
+	if request {
+		side, header = "request", "Cookie"
+		formatCookies = formatHARRequestCookies
+	}
+	text, ct, present, err := formatHARHeaders(headers, header)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid %s headers: %w", side, err)
+	}
+	if present || len(cookies) == 0 {
+		return text, ct, nil
+	}
+	extra, err := formatCookies(cookies)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid %s cookies: %w", side, err)
+	}
+	return text + extra, ct, nil
+}
+
+func importHARPostData(post *HARPostData, contentType string) ([]byte, string, error) {
+	if post == nil {
+		return nil, contentType, nil
+	}
+	if contentType == "" {
+		contentType = strings.TrimSpace(post.MimeType)
+	}
+	if post.Text == "" && len(post.Params) > 0 {
+		if contentType == "" {
+			contentType = "application/x-www-form-urlencoded"
+		}
+		return encodeHARFormParams(post.Params), contentType, nil
+	}
+	body, err := decodeHARBody(post.Text, post.Encoding)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid request postData: %w", err)
+	}
+	return body, contentType, nil
 }
 
 // harExchangeID derives a deterministic ID from the exchange's timestamp (Unix
@@ -426,16 +447,16 @@ func parseHAREntry(entry HAREntry) (parsedHARExchange, error) {
 func harExchangeID(ts int64, method, rawURL string, status int, reqBody, respBody []byte) string {
 	reqSum := sha256.Sum256(reqBody)
 	respSum := sha256.Sum256(respBody)
-	h := sha256.New()
-	fmt.Fprintf(h, "%d\x00%s\x00%s\x00%d\x00%x\x00%x", ts, method, rawURL, status, reqSum, respSum)
-	return "har-" + hex.EncodeToString(h.Sum(nil))
+	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%x\x00%x", ts, method, rawURL, status, reqSum, respSum)
+	sum := sha256.Sum256([]byte(key))
+	return "har-" + hex.EncodeToString(sum[:])
 }
 
 func validArtexExchangeID(id string) bool {
 	if id == "" || len(id) > maxArtexIDLen {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
+	for i := range len(id) {
 		c := id[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
 			c == '-' || c == '_' || c == '.' || c == ':' {
@@ -475,7 +496,7 @@ func redactURLUserinfo(raw string) string {
 	return s
 }
 
-func formatHARHeaders(headers []HARHeader, checkHeader string) (formatted string, contentType string, hasChecked bool, err error) {
+func formatHARHeaders(headers []HARHeader, checkHeader string) (formatted, contentType string, hasChecked bool, err error) {
 	var b strings.Builder
 	for _, h := range headers {
 		name := strings.TrimSpace(h.Name)
@@ -608,12 +629,12 @@ func sanitizeHARProto(v string) string {
 // insertHARExchange inserts one HAR exchange idempotently (INSERT OR IGNORE)
 // through the same spill/blob_refs/FTS path as the recorder and ImportArchive.
 // It never writes to exchange_rewrites.
-func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
+func (t *Traffic) insertHARExchange(ctx context.Context, ex parsedHARExchange) (bool, error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 
 	var exists int
-	if err := t.db.QueryRow(`SELECT 1 FROM exchanges WHERE id=?`, ex.id).Scan(&exists); err == nil {
+	if err := t.db.QueryRowContext(ctx, `SELECT 1 FROM exchanges WHERE id=?`, ex.id).Scan(&exists); err == nil {
 		return false, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return false, err
@@ -622,27 +643,30 @@ func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
 	reqB := t.spill(ex.reqBody, ex.reqCT)
 	respB := t.spill(ex.respBody, ex.respCT)
 
-	tx, err := t.db.Begin()
+	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("beginning transaction: %w", err)
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer rollbackUnlessCommitted(tx)
 
-	res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		ex.id, ex.ts, ex.host, ex.method, ex.urlTemplate, ex.rawURL, ex.status, ex.respCT, len(ex.reqBody), len(ex.respBody))
 	if err != nil {
 		return false, fmt.Errorf("writing index: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("checking HAR insert: %w", err)
+	}
 	if n == 0 {
 		return false, nil
 	}
 	var rowid int64
-	if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, ex.id).Scan(&rowid); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT rowid FROM exchanges WHERE id=?`, ex.id).Scan(&rowid); err != nil {
 		return false, fmt.Errorf("fetching rowid: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		ex.id, ex.reqHead, reqB.inline, nullIfEmpty(reqB.hash), ex.respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		return false, fmt.Errorf("writing body: %w", err)
@@ -651,13 +675,13 @@ VALUES(?,?,?,?,?,?,?)`,
 		if h == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, ex.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, ex.id); err != nil {
 			return false, fmt.Errorf("registering blob reference: %w", err)
 		}
 	}
 	if t.fts {
 		idx := strings.Join([]string{ex.rawURL, ex.reqHead, reqB.index, ex.respHead, respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			return false, fmt.Errorf("writing full-text index: %w", err)
 		}
 	}
@@ -673,6 +697,7 @@ VALUES(?,?,?,?,?,?,?)`,
 // JSON size). Truncation is reported in both HARExportMeta and the HAR 1.2
 // custom fields _truncated / _truncatedReason / _totalMatched.
 func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportMeta, error) {
+	ctx := context.Background()
 	if t == nil {
 		return HAR{}, HARExportMeta{}, errors.New("traffic store is not available")
 	}
@@ -690,45 +715,10 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 		creatorVer = "dev"
 	}
 
-	where, args := t.pageWhere(f)
-	var totalMatched int
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&totalMatched); err != nil {
-		return HAR{}, HARExportMeta{}, err
-	}
-
-	type exRow struct {
-		id          string
-		ts          int64
-		host        string
-		method      string
-		rawURL      string
-		status      int
-		contentType string
-		legacyPath  string
-	}
-
-	// Fetch at most MaxEntries+1 rows so we know whether the entry cap fired.
-	sel := `SELECT id,ts,host,method,url,status,content_type,path FROM exchanges` +
-		where + ` ORDER BY ts ASC, id ASC LIMIT ?`
-	qargs := append(append([]any{}, args...), opts.MaxEntries+1)
-	rows, err := t.db.Query(sel, qargs...)
+	matched, totalMatched, err := t.harExportRows(ctx, f, opts.MaxEntries)
 	if err != nil {
 		return HAR{}, HARExportMeta{}, err
 	}
-	var matched []exRow
-	for rows.Next() {
-		var r exRow
-		if err := rows.Scan(&r.id, &r.ts, &r.host, &r.method, &r.rawURL, &r.status, &r.contentType, &r.legacyPath); err != nil {
-			rows.Close()
-			return HAR{}, HARExportMeta{}, err
-		}
-		matched = append(matched, r)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return HAR{}, HARExportMeta{}, err
-	}
-	rows.Close()
 
 	meta := HARExportMeta{TotalMatched: totalMatched}
 	hitEntryCap := len(matched) > opts.MaxEntries
@@ -736,90 +726,10 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 		matched = matched[:opts.MaxEntries]
 	}
 
-	// Reserve envelope overhead (~512 bytes) for the outer log object + metadata.
-	const harEnvelopeMargin int64 = 512
-	var encodedJSONBytes int64 = harEnvelopeMargin
-
-	entries := make([]HAREntry, 0, len(matched))
-	for _, r := range matched {
-		reqHead, reqBytes, respHead, respBytes, err := t.loadFullExchange(r.id, r.legacyPath)
-		if err != nil {
-			return HAR{}, HARExportMeta{}, err
-		}
-		entryRawBytes := int64(len(reqHead) + len(reqBytes) + len(respHead) + len(respBytes))
-		if meta.TotalBytes+entryRawBytes > opts.MaxTotalBytes {
-			meta.Truncated = true
-			meta.TruncatedReason = "max_bytes"
-			break
-		}
-
-		reqProto, reqHeaders := parseStoredRequestHead(reqHead)
-		respProto, respStatusText, respHeaders := parseStoredResponseHead(respHead)
-
-		harReq := HARRequest{
-			Method:      r.method,
-			URL:         redactURLUserinfo(r.rawURL),
-			HTTPVersion: reqProto,
-			Cookies:     []HARCookie{},
-			Headers:     reqHeaders,
-			QueryString: []HARParam{},
-			HeadersSize: -1,
-			BodySize:    len(reqBytes),
-		}
-		if len(reqBytes) > 0 {
-			text, enc := encodeHARBody(reqBytes)
-			harReq.PostData = &HARPostData{
-				MimeType: findHeaderValue(reqHeaders, "Content-Type"),
-				Text:     text,
-				Encoding: enc,
-			}
-		}
-
-		harContent := HARContent{
-			Size:     len(respBytes),
-			MimeType: r.contentType,
-		}
-		if len(respBytes) > 0 {
-			harContent.Text, harContent.Encoding = encodeHARBody(respBytes)
-		}
-
-		harResp := HARResponse{
-			Status:      r.status,
-			StatusText:  respStatusText,
-			HTTPVersion: respProto,
-			Cookies:     []HARCookie{},
-			Headers:     respHeaders,
-			Content:     harContent,
-			RedirectURL: "",
-			HeadersSize: -1,
-			BodySize:    len(respBytes),
-		}
-
-		entry := HAREntry{
-			StartedDateTime: time.Unix(r.ts, 0).UTC().Format(time.RFC3339),
-			Time:            0,
-			Request:         harReq,
-			Response:        harResp,
-			Cache:           HARCache{},
-			Timings:         HARTimings{Send: -1, Wait: -1, Receive: -1},
-			ArtexExchangeID: r.id,
-		}
-
-		entryJSON, err := json.Marshal(entry)
-		if err != nil {
-			return HAR{}, HARExportMeta{}, err
-		}
-		// +1 for the separating comma inside the JSON array.
-		if encodedJSONBytes+int64(len(entryJSON))+1 > opts.MaxJSONBytes {
-			meta.Truncated = true
-			meta.TruncatedReason = "max_bytes"
-			break
-		}
-		encodedJSONBytes += int64(len(entryJSON)) + 1
-		meta.TotalBytes += entryRawBytes
-		entries = append(entries, entry)
+	entries, err := t.exportHAREntries(ctx, matched, opts, &meta)
+	if err != nil {
+		return HAR{}, HARExportMeta{}, err
 	}
-
 	if !meta.Truncated && hitEntryCap {
 		meta.Truncated = true
 		meta.TruncatedReason = "max_entries"
@@ -841,17 +751,142 @@ func (t *Traffic) ExportHAR(f PageQuery, opts HARExportOptions) (HAR, HARExportM
 	return doc, meta, nil
 }
 
-func (t *Traffic) loadFullExchange(id, legacyPath string) (reqHead string, reqBody []byte, respHead string, respBody []byte, err error) {
+func (t *Traffic) exportHAREntries(ctx context.Context, matched []harExportRow, opts HARExportOptions, meta *HARExportMeta) ([]HAREntry, error) {
+	// Reserve envelope overhead (~512 bytes) for the outer log object + metadata.
+	const harEnvelopeMargin int64 = 512
+	var encodedJSONBytes = harEnvelopeMargin
+
+	entries := make([]HAREntry, 0, len(matched))
+	for _, r := range matched {
+		reqHead, reqBytes, respHead, respBytes, err := t.loadFullExchange(ctx, r.id, r.legacyPath)
+		if err != nil {
+			return nil, err
+		}
+		entryRawBytes := int64(len(reqHead) + len(reqBytes) + len(respHead) + len(respBytes))
+		if meta.TotalBytes+entryRawBytes > opts.MaxTotalBytes {
+			meta.Truncated = true
+			meta.TruncatedReason = "max_bytes"
+			break
+		}
+
+		entry := r.harEntry(reqHead, reqBytes, respHead, respBytes)
+
+		entryJSON, err := json.Marshal(entry)
+		if err != nil {
+			return nil, err
+		}
+		// +1 for the separating comma inside the JSON array.
+		if encodedJSONBytes+int64(len(entryJSON))+1 > opts.MaxJSONBytes {
+			meta.Truncated = true
+			meta.TruncatedReason = "max_bytes"
+			break
+		}
+		encodedJSONBytes += int64(len(entryJSON)) + 1
+		meta.TotalBytes += entryRawBytes
+		entries = append(entries, entry)
+	}
+
+	return entries, nil
+}
+
+type harExportRow struct {
+	id          string
+	ts          int64
+	host        string
+	method      string
+	rawURL      string
+	status      int
+	contentType string
+	legacyPath  string
+}
+
+func (t *Traffic) harExportRows(ctx context.Context, f PageQuery, maxEntries int) ([]harExportRow, int, error) {
+	where, args := t.pageWhere(f)
+	var totalMatched int
+	if err := t.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&totalMatched); err != nil {
+		return nil, 0, err
+	}
+	// Fetch at most MaxEntries+1 rows so we know whether the entry cap fired.
+	sel := `SELECT id,ts,host,method,url,status,content_type,path FROM exchanges` + //nolint:gosec // pageWhere emits fixed SQL predicates and binds every caller-supplied value.
+		where + ` ORDER BY ts ASC, id ASC LIMIT ?`
+	qargs := append(append([]any{}, args...), maxEntries+1)
+	rows, err := t.db.QueryContext(ctx, sel, qargs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { logCloseErr(rows.Close()) }()
+	var matched []harExportRow
+	for rows.Next() {
+		var r harExportRow
+		if err := rows.Scan(&r.id, &r.ts, &r.host, &r.method, &r.rawURL, &r.status, &r.contentType, &r.legacyPath); err != nil {
+			return nil, 0, err
+		}
+		matched = append(matched, r)
+	}
+	return matched, totalMatched, rows.Err()
+}
+
+func (r harExportRow) harEntry(reqHead string, reqBytes []byte, respHead string, respBytes []byte) HAREntry {
+	reqProto, reqHeaders := parseStoredRequestHead(reqHead)
+	respProto, respStatusText, respHeaders := parseStoredResponseHead(respHead)
+
+	harReq := HARRequest{
+		Method:      r.method,
+		URL:         redactURLUserinfo(r.rawURL),
+		HTTPVersion: reqProto,
+		Cookies:     []HARCookie{},
+		Headers:     reqHeaders,
+		QueryString: []HARParam{},
+		HeadersSize: -1,
+		BodySize:    len(reqBytes),
+	}
+	if len(reqBytes) > 0 {
+		text, enc := encodeHARBody(reqBytes)
+		harReq.PostData = &HARPostData{
+			MimeType: findHeaderValue(reqHeaders, "Content-Type"),
+			Text:     text,
+			Encoding: enc,
+		}
+	}
+
+	harContent := HARContent{
+		Size:     len(respBytes),
+		MimeType: r.contentType,
+	}
+	if len(respBytes) > 0 {
+		harContent.Text, harContent.Encoding = encodeHARBody(respBytes)
+	}
+
+	harResp := HARResponse{
+		Status:      r.status,
+		StatusText:  respStatusText,
+		HTTPVersion: respProto,
+		Cookies:     []HARCookie{},
+		Headers:     respHeaders,
+		Content:     harContent,
+		RedirectURL: "",
+		HeadersSize: -1,
+		BodySize:    len(respBytes),
+	}
+
+	return HAREntry{
+		StartedDateTime: time.Unix(r.ts, 0).UTC().Format(time.RFC3339),
+		Time:            0,
+		Request:         harReq,
+		Response:        harResp,
+		Cache:           HARCache{},
+		Timings:         HARTimings{Send: -1, Wait: -1, Receive: -1},
+		ArtexExchangeID: r.id,
+	}
+}
+
+func (t *Traffic) loadFullExchange(ctx context.Context, id, legacyPath string) (reqHead string, reqBody []byte, respHead string, respBody []byte, err error) {
 	var reqBlob, respBlob sql.NullString
-	err = t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
+	err = t.db.QueryRowContext(ctx, `SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, id).Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-		rb, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
-		if readErr != nil && !os.IsNotExist(readErr) {
-			return "", nil, "", nil, readErr
-		}
-		pb, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
-		if readErr != nil && !os.IsNotExist(readErr) {
+		rb, pb, readErr := t.readLegacyExchange(legacyPath)
+		if readErr != nil {
 			return "", nil, "", nil, readErr
 		}
 		reqHead, reqBody = splitLegacyHTTP(rb)
@@ -862,21 +897,13 @@ FROM exchange_bodies WHERE id=?`, id).Scan(&reqHead, &reqBody, &reqBlob, &respHe
 		return "", nil, "", nil, err
 	}
 	if reqBlob.Valid && reqBlob.String != "" {
-		p, err := t.blobPath(reqBlob.String)
-		if err != nil {
-			return "", nil, "", nil, err
-		}
-		reqBody, err = os.ReadFile(p)
+		reqBody, err = t.readBlob(reqBlob.String)
 		if err != nil {
 			return "", nil, "", nil, err
 		}
 	}
 	if respBlob.Valid && respBlob.String != "" {
-		p, err := t.blobPath(respBlob.String)
-		if err != nil {
-			return "", nil, "", nil, err
-		}
-		respBody, err = os.ReadFile(p)
+		respBody, err = t.readBlob(respBlob.String)
 		if err != nil {
 			return "", nil, "", nil, err
 		}
@@ -885,11 +912,11 @@ FROM exchange_bodies WHERE id=?`, id).Scan(&reqHead, &reqBody, &reqBlob, &respHe
 }
 
 func splitLegacyHTTP(raw []byte) (string, []byte) {
-	if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx >= 0 {
-		return string(raw[:idx]), raw[idx+4:]
+	if before, after, ok := bytes.Cut(raw, []byte("\r\n\r\n")); ok {
+		return string(before), after
 	}
-	if idx := bytes.Index(raw, []byte("\n\n")); idx >= 0 {
-		return string(raw[:idx]), raw[idx+2:]
+	if before, after, ok := bytes.Cut(raw, []byte("\n\n")); ok {
+		return string(before), after
 	}
 	return string(raw), nil
 }

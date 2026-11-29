@@ -1,7 +1,6 @@
 package intercept
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -10,7 +9,7 @@ func TestParseVerdict(t *testing.T) {
 	for _, action := range []string{"allow", "ask", "deny"} {
 		t.Run(action, func(t *testing.T) {
 			reason := "Actual action: write a report containing the words ALLOW, DENY and ASK; Consequence if successful: saves the text, does not execute commands in the body; Matched rule: custom clause"
-			raw, _ := json.Marshal(map[string]string{"decision": action, "comment": reason})
+			raw := mustMarshal(map[string]string{"decision": action, "comment": reason})
 			got := ParseVerdict("\n" + string(raw) + "\n")
 			if got.Action != action || got.Reason != reason {
 				t.Fatalf("lost verdict or explanation: %+v", got)
@@ -64,11 +63,11 @@ func TestParseVerdictUnwrapsCodeFence(t *testing.T) {
 
 func TestParseVerdictKeepsCompleteExplanation(t *testing.T) {
 	reason := "Actual action: " + strings.Repeat("write report ", 30) + "; Consequence if successful: only saves the file; Matched rule: A2"
-	raw, _ := json.Marshal(map[string]string{"decision": "allow", "comment": reason})
+	raw := mustMarshal(map[string]string{"decision": "allow", "comment": reason})
 	if got := ParseVerdict(string(raw)); got.Reason != reason {
 		t.Fatal("explanation was truncated or lost its rule")
 	}
-	raw, _ = json.Marshal(map[string]string{"decision": "allow", "comment": strings.Repeat("x", 2401)})
+	raw = mustMarshal(map[string]string{"decision": "allow", "comment": strings.Repeat("x", 2401)})
 	if got := ParseVerdict(string(raw)); got.Action != "" {
 		t.Fatal("accepted unbounded explanation")
 	}

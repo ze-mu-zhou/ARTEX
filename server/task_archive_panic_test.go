@@ -74,10 +74,10 @@ func TestReview318ArchiveWorkerSurvivesUploadPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(m.dir, "tasks", task.ID, "workspace", "large.bin")
-	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, source, 0600); err != nil {
+	if err := os.WriteFile(file, source, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	job, err := m.pg.QueueTaskArchive(id)

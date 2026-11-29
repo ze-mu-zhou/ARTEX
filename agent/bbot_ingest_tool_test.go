@@ -34,7 +34,7 @@ func TestReadBbotJSONLLineCap(t *testing.T) {
 	if oversized != 1 || res.Skipped != 1 {
 		t.Fatalf("oversized=%d skipped=%d, want 1 and 1", oversized, res.Skipped)
 	}
-	var hosts []string
+	hosts := make([]string, 0, len(res.InScope)+len(res.Intel))
 	for _, ev := range append(append([]bbotEvent{}, res.InScope...), res.Intel...) {
 		hosts = append(hosts, ev.Host)
 	}

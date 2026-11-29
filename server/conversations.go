@@ -29,8 +29,7 @@ const (
 func decodeConversationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxConversationRequestBytes)
 	if err := decode(w, r, value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
 		} else {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -49,6 +48,7 @@ func decodeConversationRequest(w http.ResponseWriter, r *http.Request, value any
 
 type conversationListItem struct {
 	*db.Conversation
+
 	Running bool `json:"running"`
 }
 
@@ -251,7 +251,7 @@ func (s *Server) cancelConversation(id int64) {
 	cancel := s.chatCancel[busyKey]
 	s.chatMu.Unlock()
 	if cancel != nil {
-		cancel(agent.AbortChatStoppedByUser)
+		cancel(agent.ErrAbortChatStoppedByUser)
 	}
 }
 
@@ -331,7 +331,7 @@ func (s *Server) pgConversationMessages(w http.ResponseWriter, r *http.Request) 
 	// poll and the post-send fetch. Capped so a huge limit cannot materialise the
 	// whole transcript in one response.
 	if sv := q.Get("since"); sv != "" {
-		since, _ := strconv.ParseInt(sv, 10, 64)
+		since := optionalInt64(sv)
 		items, cursor, err := pg.ConvActivityList(c.ID, since, 1000)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -344,7 +344,7 @@ func (s *Server) pgConversationMessages(w http.ResponseWriter, r *http.Request) 
 	// History page (reverse pagination): no ?since → the latest page; ?before=N →
 	// the page of older steps ending before id N. hasMore lets the client stop
 	// loading earlier history once the top of the thread is reached.
-	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	before := optionalInt64(q.Get("before"))
 	items, hasMore, err := pg.ConvActivityPage(c.ID, before, convMessageLimit(q.Get("limit"), 200, 200))
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -405,7 +405,7 @@ func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "idle"}) // nothing running
 		return
 	}
-	cancel(agent.AbortChatStoppedByUser)
+	cancel(agent.ErrAbortChatStoppedByUser)
 	writeJSON(w, 200, map[string]any{"status": "stopping"})
 }
 
@@ -472,9 +472,9 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		if title == "" {
 			title = "Message with attachments"
 		}
-		_ = pg.RenameConversation(c.ID, title)
+		logIgnoredErr("set conversation title", pg.RenameConversation(c.ID, title))
 	}
-	_ = pg.TouchConversation(c.ID)
+	logIgnoredErr("update conversation timestamp", pg.TouchConversation(c.ID))
 
 	// Append the uploaded files' ABSOLUTE paths so the ChatAgent opens them with its
 	// Read/Bash tools. baseDir = the agent's per-session CWD (<workDir>/sessions/
@@ -522,7 +522,7 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
 	defer func() {
-		cancel(agent.AbortChatTurnFinished)
+		cancel(agent.ErrAbortChatTurnFinished)
 		s.chatMu.Lock()
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
@@ -596,13 +596,14 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if _, err := ca.Chat(gctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
 		finishReason = err.Error()
 		if ctx.Err() == nil {
-			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+			_, saveErr := pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
 				Summary: "(error: " + err.Error() + ")", Detail: err.Error()})
+			logIgnoredErr("record conversation error", saveErr)
 		}
 	} else {
 		finishStatus, finishReason = "completed", ""
 	}
-	_ = pg.TouchConversation(c.ID)
+	logIgnoredErr("update conversation timestamp", pg.TouchConversation(c.ID))
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing policy (see the
@@ -869,13 +870,13 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).
-func firstLine(s string, max int) string {
+func firstLine(s string, limit int) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
 		s = s[:i]
 	}
-	if len([]rune(s)) > max {
-		s = string([]rune(s)[:max]) + "…"
+	if len([]rune(s)) > limit {
+		s = string([]rune(s)[:limit]) + "…"
 	}
 	return s
 }

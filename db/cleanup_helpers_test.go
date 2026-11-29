@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -31,4 +32,13 @@ func cleanupProfile(t *testing.T, d *DB, id int64) {
 	if err := d.DeleteProfile(id); !errors.Is(err, ErrLLMProfileNotFound) {
 		cleanupErr(t, fmt.Sprintf("profile %d", id), err)
 	}
+}
+
+func mustMarshalJSON(tb testing.TB, value any) []byte {
+	tb.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		tb.Fatalf("marshal %T: %v", value, err)
+	}
+	return data
 }

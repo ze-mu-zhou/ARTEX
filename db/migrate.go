@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 );
 `
 
-var migrationNameRE = regexp.MustCompile(`^([0-9]{4})_[a-z0-9_]+\.sql$`)
+var migrationNameRE = regexp.MustCompile(`^(\d{4})_[a-z0-9_]+\.sql$`)
 
 type migration struct {
 	version  int
@@ -73,7 +73,10 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 		if m == nil {
 			return nil, fmt.Errorf("migration file %s: name must be NNNN_slug.sql", e.Name())
 		}
-		version, _ := strconv.Atoi(m[1])
+		version, err := strconv.Atoi(m[1])
+		if err != nil {
+			return nil, fmt.Errorf("migration %s version: %w", e.Name(), err)
+		}
 		if version == 0 {
 			return nil, fmt.Errorf("migration file %s: version must be > 0", e.Name())
 		}
@@ -111,30 +114,44 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
-	type appliedRow struct{ name, checksum string }
 	applied := map[int]appliedRow{}
 	rows, err := conn.QueryContext(ctx, `SELECT version, COALESCE(name,''), COALESCE(checksum,'') FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		return fmt.Errorf("read schema_migrations: %w", err)
 	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var appliedVersions []int
 	for rows.Next() {
 		var v int
 		var r appliedRow
 		if err := rows.Scan(&v, &r.name, &r.checksum); err != nil {
-			rows.Close()
 			return fmt.Errorf("read schema_migrations: %w", err)
 		}
 		applied[v] = r
 		appliedVersions = append(appliedVersions, v)
 	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
-	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read schema_migrations: %w", err)
 	}
 
+	if err := validateMigrationHistory(migrations, appliedVersions, applied); err != nil {
+		return err
+	}
+
+	for _, m := range migrations {
+		if _, done := applied[m.version]; done {
+			continue
+		}
+		if err := applyMigration(ctx, conn, m); err != nil {
+			return fmt.Errorf("migration %04d (%s): %w", m.version, m.name, err)
+		}
+	}
+	return nil
+}
+
+type appliedRow struct{ name, checksum string }
+
+func validateMigrationHistory(migrations []migration, appliedVersions []int, applied map[int]appliedRow) error {
 	byVersion := map[int]migration{}
 	for _, m := range migrations {
 		byVersion[m.version] = m
@@ -164,15 +181,6 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 			}
 		}
 	}
-
-	for _, m := range migrations {
-		if _, done := applied[m.version]; done {
-			continue
-		}
-		if err := applyMigration(ctx, conn, m); err != nil {
-			return fmt.Errorf("migration %04d (%s): %w", m.version, m.name, err)
-		}
-	}
 	return nil
 }
 
@@ -181,7 +189,7 @@ func applyMigration(ctx context.Context, conn *sql.Conn, m migration) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	defer rollbackTx(tx)
 	// No args: pgx sends it over the simple protocol, which allows several statements.
 	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 		return err
@@ -202,15 +210,16 @@ func (d *DB) execEmbeddedMigration(name string) error {
 	if err != nil {
 		return err
 	}
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer rollbackTx(tx)
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(string(content)); err != nil {
+	if _, err := tx.ExecContext(ctx, string(content)); err != nil {
 		return err
 	}
 	return tx.Commit()

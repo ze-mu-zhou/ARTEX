@@ -92,7 +92,8 @@ func (s *Server) bridgeTasks(ctx context.Context, req chatbridge.Request) string
 	if err != nil {
 		log.Printf("%s task list metrics: %v", chatBridgeLogTag(req.Kind), err)
 	}
-	selected, _ := s.m.PG().ChatBridgeTask(ctx, req.Kind, req.ChatID)
+	selected, err := s.m.PG().ChatBridgeTask(ctx, req.Kind, req.ChatID)
+	logIgnoredErr("read selected chat task", err)
 	share := s.bridgeShareText(ctx, req.Kind)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Tasks (%d", min(len(list), chatBridgeListLimit))
@@ -125,7 +126,10 @@ func (s *Server) bridgeTask(ctx context.Context, req chatbridge.Request) string 
 	if t == nil {
 		return reply
 	}
-	id, _ := strconv.ParseInt(t.ID, 10, 64)
+	id, err := parseTaskID(t.ID)
+	if err != nil {
+		return "Could not select task #" + t.ID + ". Try again."
+	}
 	if err := s.m.PG().SetChatBridgeTask(ctx, req.Kind, req.ChatID, req.ChatType, id); err != nil {
 		log.Printf("%s select task %s in chat %s: %v", chatBridgeLogTag(req.Kind), t.ID, req.ChatID, err)
 		return "Could not select task #" + t.ID + ". Try again."
@@ -280,9 +284,9 @@ func (s *Server) bridgeRelayAnswer(req chatbridge.Request, taskID, answer string
 // excerpt.
 func bridgeTurnEndReason(err error) string {
 	switch {
-	case errors.Is(err, agent.AbortChatPausedWithTask):
+	case errors.Is(err, agent.ErrAbortChatPausedWithTask):
 		return "the task was paused"
-	case errors.Is(err, agent.AbortChatStoppedByUser):
+	case errors.Is(err, agent.ErrAbortChatStoppedByUser):
 		return "the turn was stopped in ARTEX"
 	case errors.Is(err, context.Canceled):
 		return "the turn was cancelled"

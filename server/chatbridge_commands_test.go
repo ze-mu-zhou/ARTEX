@@ -231,7 +231,7 @@ func TestChatBridgeRelayAnswer(t *testing.T) {
 
 	// A turn that ended without an answer gets a fixed reason, not the error.
 	fake.sent = nil
-	s.bridgeRelayAnswer(req, task.ID, "", agent.AbortChatPausedWithTask)
+	s.bridgeRelayAnswer(req, task.ID, "", agent.ErrAbortChatPausedWithTask)
 	if got := fake.sent["100"]; len(got) != 1 || !strings.Contains(got[0], "the task was paused") {
 		t.Fatalf("paused relay = %q", got)
 	}

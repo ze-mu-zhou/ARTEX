@@ -56,7 +56,7 @@ func Compile(phase, source string) (*Program, error) {
 	if phase != "request" && phase != "response" {
 		return nil, fmt.Errorf("invalid hook phase %q", phase)
 	}
-	if len(source) == 0 || len(source) > MaxSourceBytes {
+	if source == "" || len(source) > MaxSourceBytes {
 		return nil, fmt.Errorf("hook source length must be 1..%d bytes", MaxSourceBytes)
 	}
 	file, err := parser.ParseFile(token.NewFileSet(), "hook.go", source, 0)
@@ -71,57 +71,14 @@ func Compile(phase, source string) (*Program, error) {
 		phase: phase, imports: map[string]string{},
 		funcs: map[string]*ast.FuncDecl{}, consts: map[string]any{},
 	}
-	for _, imp := range file.Imports {
-		path := strings.Trim(imp.Path.Value, `"`)
-		if !AllowedImports[path] {
-			return nil, fmt.Errorf("forbidden import %q", path)
-		}
-		alias := path[strings.LastIndexByte(path, '/')+1:]
-		if imp.Name != nil {
-			if imp.Name.Name == "." || imp.Name.Name == "_" {
-				return nil, fmt.Errorf("dot/blank import %q is not allowed", path)
-			}
-			alias = imp.Name.Name
-		}
-		prog.imports[alias] = path
+	if err := prog.validateImports(file.Imports); err != nil {
+		return nil, err
 	}
-
 	for _, decl := range file.Decls {
-		switch d := decl.(type) {
-		case *ast.GenDecl:
-			switch d.Tok {
-			case token.IMPORT:
-			case token.CONST:
-				if err := collectConsts(d, prog.consts); err != nil {
-					return nil, err
-				}
-			case token.VAR:
-				return nil, errors.New("package-level variables are forbidden (hooks must be stateless)")
-			case token.TYPE:
-				return nil, errors.New("custom package-level types are not supported in hooks")
-			default:
-				return nil, fmt.Errorf("unsupported declaration %s", d.Tok)
-			}
-		case *ast.FuncDecl:
-			if d.Recv != nil {
-				return nil, errors.New("custom receiver methods are not supported in hooks")
-			}
-			name := d.Name.Name
-			if name == "init" {
-				return nil, errors.New("init() is forbidden in hooks")
-			}
-			if _, dup := prog.funcs[name]; dup || d.Body == nil {
-				return nil, fmt.Errorf("invalid or duplicate function %q", name)
-			}
-			if err := validateBlock(d.Body); err != nil {
-				return nil, fmt.Errorf("function %s: %w", name, err)
-			}
-			prog.funcs[name] = d
-		default:
-			return nil, fmt.Errorf("unsupported top-level declaration %T", decl)
+		if err := prog.validateDecl(decl); err != nil {
+			return nil, err
 		}
 	}
-
 	entryName, wantParams := "OnRequest", 1
 	if phase == "response" {
 		entryName, wantParams = "OnResponse", 2
@@ -135,6 +92,62 @@ func Compile(phase, source string) (*Program, error) {
 	}
 	prog.entry = entry
 	return prog, nil
+}
+
+func (p *Program) validateImports(imports []*ast.ImportSpec) error {
+	for _, imp := range imports {
+		path := strings.Trim(imp.Path.Value, `"`)
+		if !AllowedImports[path] {
+			return fmt.Errorf("forbidden import %q", path)
+		}
+		alias := path[strings.LastIndexByte(path, '/')+1:]
+		if imp.Name != nil {
+			if imp.Name.Name == "." || imp.Name.Name == "_" {
+				return fmt.Errorf("dot/blank import %q is not allowed", path)
+			}
+			alias = imp.Name.Name
+		}
+		p.imports[alias] = path
+	}
+
+	return nil
+}
+
+func (p *Program) validateDecl(decl ast.Decl) error {
+	switch d := decl.(type) {
+	case *ast.GenDecl:
+		switch d.Tok { //nolint:exhaustive // Only the supported Go tokens are evaluated here.
+		case token.IMPORT:
+		case token.CONST:
+			if err := collectConsts(d, p.consts); err != nil {
+				return err
+			}
+		case token.VAR:
+			return errors.New("package-level variables are forbidden (hooks must be stateless)")
+		case token.TYPE:
+			return errors.New("custom package-level types are not supported in hooks")
+		default:
+			return fmt.Errorf("unsupported declaration %s", d.Tok)
+		}
+	case *ast.FuncDecl:
+		if d.Recv != nil {
+			return errors.New("custom receiver methods are not supported in hooks")
+		}
+		name := d.Name.Name
+		if name == "init" {
+			return errors.New("init() is forbidden in hooks")
+		}
+		if _, dup := p.funcs[name]; dup || d.Body == nil {
+			return fmt.Errorf("invalid or duplicate function %q", name)
+		}
+		if err := validateBlock(d.Body); err != nil {
+			return fmt.Errorf("function %s: %w", name, err)
+		}
+		p.funcs[name] = d
+	default:
+		return fmt.Errorf("unsupported top-level declaration %T", decl)
+	}
+	return nil
 }
 
 func countFields(fl *ast.FieldList) int {

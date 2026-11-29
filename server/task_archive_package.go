@@ -12,12 +12,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -52,8 +54,8 @@ type taskArchiveFileStage struct {
 }
 
 type restoredArchivePath struct {
-	Source      string
-	Destination string
+	Source      string `json:"Source"`
+	Destination string `json:"Destination"`
 }
 
 type taskArchiveRestoreFiles struct {
@@ -62,22 +64,25 @@ type taskArchiveRestoreFiles struct {
 	done      bool
 }
 
-func writeArchiveJournal(path string, value any) error {
+func writeArchiveJournal(dir, name string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, archiveFileMode)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(root, "archive directory")
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, archiveFileMode)
 	if err != nil {
 		return err
 	}
 	if _, err := file.Write(raw); err != nil {
-		_ = file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
+		return errors.Join(err, file.Close())
 	}
 	return file.Close()
 }
@@ -93,8 +98,7 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
 	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
-	journalPath := filepath.Join(root, "journal.json")
-	if raw, err := os.ReadFile(journalPath); err == nil {
+	if raw, err := readFileInRoot(root, "journal.json"); err == nil {
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
 		}
@@ -106,7 +110,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			return nil, err
 		}
 		if err := stage.applyMoves(); err != nil {
-			_ = stage.rollback()
+			logIgnoredErr("roll back archive file moves", stage.rollback())
 			return nil, err
 		}
 		return stage, nil
@@ -149,12 +153,12 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
 	stage.journal.Moves = targets
-	if err := writeArchiveJournal(journalPath, stage.journal); err != nil {
-		_ = stage.rollback()
+	if err := writeArchiveJournal(root, "journal.json", stage.journal); err != nil {
+		logIgnoredErr("roll back archive file moves", stage.rollback())
 		return nil, err
 	}
 	if err := stage.applyMoves(); err != nil {
-		_ = stage.rollback()
+		logIgnoredErr("roll back archive file moves", stage.rollback())
 		return nil, err
 	}
 	return stage, nil
@@ -204,8 +208,7 @@ func (s *taskArchiveFileStage) rollback() error {
 // Keep the journal until the caller has also cleaned temporary packages.
 func (s *taskArchiveFileStage) rollbackFiles() error {
 	var errs []error
-	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
-		move := s.journal.Moves[i]
+	for _, move := range slices.Backward(s.journal.Moves) {
 		staged := filepath.Join(s.payload, move.Relative)
 		if _, err := os.Lstat(staged); os.IsNotExist(err) {
 			continue
@@ -220,7 +223,7 @@ func (s *taskArchiveFileStage) rollbackFiles() error {
 			errs = append(errs, err)
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(move.Source), 0o755); err != nil {
+		if err := ensureTaskFileParent(move.Source); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -287,28 +290,28 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	}
 	stage.moves = sources
 	journal := archiveRestoreJournal{ArchiveID: archiveID, TaskID: numericTaskID, Moves: sources}
-	if err := writeArchiveJournal(filepath.Join(extractedDir, "restore-journal.json"), journal); err != nil {
+	if err := writeArchiveJournal(extractedDir, "restore-journal.json", journal); err != nil {
 		return nil, err
 	}
 	for _, move := range sources {
-		if err := os.MkdirAll(filepath.Dir(move.Destination), 0o755); err != nil {
-			_ = stage.rollback()
+		if err := ensureTaskFileParent(move.Destination); err != nil {
+			logIgnoredErr("roll back archive file moves", stage.rollback())
 			return nil, err
 		}
 		if err := os.Rename(move.Source, move.Destination); err != nil {
-			_ = stage.rollback()
+			logIgnoredErr("roll back archive file moves", stage.rollback())
 			return nil, err
 		}
 	}
 	if hasWorkspace {
 		if err := shareRestoredTaskDir(priv, taskDir); err != nil {
-			_ = stage.rollback()
+			logIgnoredErr("roll back archive file moves", stage.rollback())
 			return nil, fmt.Errorf("restore the run directory ownership of %s: %w", taskDir, err)
 		}
 	}
 	if hasSpill {
 		if err := shareRestoredSpillDir(priv, spillDir); err != nil {
-			_ = stage.rollback()
+			logIgnoredErr("roll back archive file moves", stage.rollback())
 			return nil, fmt.Errorf("restore the spill directory ownership of %s: %w", spillDir, err)
 		}
 	}
@@ -320,8 +323,7 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 		return nil
 	}
 	var errs []error
-	for i := len(s.moves) - 1; i >= 0; i-- {
-		move := s.moves[i]
+	for _, move := range slices.Backward(s.moves) {
 		if _, err := os.Lstat(move.Destination); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
@@ -374,7 +376,7 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		root := filepath.Join(parent, entry.Name())
-		raw, err := os.ReadFile(filepath.Join(root, "restore-journal.json"))
+		raw, err := readFileInRoot(parent, filepath.Join(entry.Name(), "restore-journal.json"))
 		if os.IsNotExist(err) {
 			// Extraction was interrupted before any destination rename.
 			if err := os.RemoveAll(root); err != nil {
@@ -441,7 +443,7 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		root := filepath.Join(parent, entry.Name())
-		raw, err := os.ReadFile(filepath.Join(root, "journal.json"))
+		raw, err := readFileInRoot(parent, filepath.Join(entry.Name(), "journal.json"))
 		if os.IsNotExist(err) {
 			// Either staging died between creating the directory tree and writing the
 			// journal — no rename had run, so payload holds nothing — or commit/rollback
@@ -578,11 +580,16 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
 	}
-	if err = os.MkdirAll(filepath.Dir(path), archiveDirMode); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), archiveDirMode); err != nil {
 		return 0, 0, "", err
 	}
-	manifestFile, err := os.OpenFile(
-		filepath.Join(payloadDir, "manifest.json"),
+	payload, err := os.OpenRoot(payloadDir)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer closeQuietly(payload, "payload directory")
+	manifestFile, err := payload.OpenFile(
+		"manifest.json",
 		os.O_CREATE|os.O_TRUNC|os.O_WRONLY,
 		archiveFileMode,
 	)
@@ -597,17 +604,28 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err := errors.Join(encodeErr, syncErr, manifestFile.Close()); err != nil {
 		return 0, 0, "", err
 	}
-	temporary := path + ".partial"
-	_ = os.Remove(temporary)
-	file, err := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
+	packages, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer closeQuietly(packages, "package directory")
+	name := filepath.Base(path)
+	temporary := name + ".partial"
+	if err := packages.Remove(temporary); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, 0, "", err
+	}
+	file, err := packages.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
 	if err != nil {
 		return 0, 0, "", err
 	}
 	committed := false
+	closed := false
 	defer func() {
-		_ = file.Close()
+		if !closed {
+			closeQuietly(file, "partial archive")
+		}
 		if !committed {
-			_ = os.Remove(temporary)
+			logIgnoredErr("remove partial archive", packages.Remove(temporary))
 		}
 	}()
 	hasher := sha256.New()
@@ -657,7 +675,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			return nil
 		}
 		originalSize += info.Size()
-		input, err := os.Open(current)
+		input, err := payload.Open(relative)
 		if err != nil {
 			return err
 		}
@@ -666,13 +684,10 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		return errors.Join(copyErr, closeErr)
 	})
 	if walkErr != nil {
-		_ = tarWriter.Close()
-		_ = encoder.Close()
-		return 0, 0, "", walkErr
+		return 0, 0, "", errors.Join(walkErr, tarWriter.Close(), encoder.Close())
 	}
 	if err := tarWriter.Close(); err != nil {
-		_ = encoder.Close()
-		return 0, 0, "", err
+		return 0, 0, "", errors.Join(err, encoder.Close())
 	}
 	if err := encoder.Close(); err != nil {
 		return 0, 0, "", err
@@ -680,31 +695,32 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err := file.Sync(); err != nil {
 		return 0, 0, "", err
 	}
+	closed = true
 	if err := file.Close(); err != nil {
 		return 0, 0, "", err
 	}
-	stat, err := os.Stat(temporary)
+	stat, err := packages.Stat(temporary)
 	if err != nil {
 		return 0, 0, "", err
 	}
 	compressedSize = stat.Size()
 	checksum = hex.EncodeToString(hasher.Sum(nil))
-	if err := os.Rename(temporary, path); err != nil {
-		return 0, 0, "", err
-	}
-	if err := os.Chmod(path, archiveFileMode); err != nil {
+	if err := packages.Rename(temporary, name); err != nil {
 		return 0, 0, "", err
 	}
 	committed = true
+	if err := packages.Chmod(name, archiveFileMode); err != nil {
+		return 0, 0, "", err
+	}
 	return originalSize, compressedSize, checksum, nil
 }
 
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {
-	file, err := os.Open(path)
+	file, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer closeQuietly(file, "archive file")
 	if expectedSHA != "" {
 		hasher := sha256.New()
 		if _, err := io.Copy(hasher, file); err != nil {
@@ -726,6 +742,11 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 	if err := os.MkdirAll(destination, archiveDirMode); err != nil {
 		return err
 	}
+	root, err := os.OpenRoot(destination)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(root, "archive directory")
 	var entries int
 	var total int64
 	for {
@@ -737,28 +758,24 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			return err
 		}
 		entries++
-		if entries > maxArchiveFiles || header.Size < 0 || total+header.Size > maxArchiveBytes {
+		if entries > maxArchiveFiles || header.Size < 0 || header.Size > maxArchiveBytes-total {
 			return errors.New("task archive exceeds extraction safety limits")
 		}
 		total += header.Size
 		clean := filepath.Clean(filepath.FromSlash(header.Name))
-		if clean == "." || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		if clean == "." || !filepath.IsLocal(clean) {
 			return fmt.Errorf("unsafe task archive path %q", header.Name)
-		}
-		target := filepath.Join(destination, clean)
-		if relative, err := filepath.Rel(destination, target); err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("unsafe task archive target %q", header.Name)
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, archiveDirMode); err != nil {
+			if err := root.MkdirAll(clean, archiveDirMode); err != nil {
 				return err
 			}
-		case tar.TypeReg, tar.TypeRegA:
-			if err := os.MkdirAll(filepath.Dir(target), archiveDirMode); err != nil {
+		case tar.TypeReg:
+			if err := root.MkdirAll(filepath.Dir(clean), archiveDirMode); err != nil {
 				return err
 			}
-			output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(header.Mode)&0o777)
+			output, err := root.OpenFile(clean, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(header.Mode&0o777))
 			if err != nil {
 				return err
 			}

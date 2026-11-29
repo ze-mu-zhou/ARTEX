@@ -26,7 +26,7 @@ func TestCustomToolExecDestinationGuard(t *testing.T) {
 	const secret = "Bearer guard-plain-0001"
 	schema := `{"type":"object","properties":{"q":{"type":"string"}}}`
 	body := func(kind, url, hdr string) string {
-		e, _ := json.Marshal(map[string]any{"method": "GET", "url": url, "headers": map[string]string{"Authorization": hdr}})
+		e := mustJSON(map[string]any{"method": "GET", "url": url, "headers": map[string]string{"Authorization": hdr}})
 		return `{"key":"t_secguard","kind":"` + kind + `","enabled":true,"schema":` + schema + `,"exec":` + string(e) + `}`
 	}
 	storedExec := func() (url, auth string) {
@@ -67,7 +67,7 @@ func TestCustomToolExecDestinationGuard(t *testing.T) {
 	}
 
 	// 3. Test endpoint, masked header, changed url: refused, no request sent.
-	e, _ := json.Marshal(map[string]any{"method": "GET", "url": moved, "headers": map[string]string{"Authorization": "__masked__"}})
+	e := mustJSON(map[string]any{"method": "GET", "url": moved, "headers": map[string]string{"Authorization": "__masked__"}})
 	if resp := request("POST", "/api/tools/custom/test", `{"key":"t_secguard","kind":"http","exec":`+string(e)+`}`); resp.Code != 400 {
 		t.Fatalf("test endpoint with a changed url must be refused, got HTTP %d %s", resp.Code, resp.Body.String())
 	}
@@ -107,7 +107,7 @@ func TestCustomToolExecMasking(t *testing.T) {
 	secrets := []string{"hdr-plain-0001", "body-plain-0002", "proxy-plain-0003"}
 	schema := `{"type":"object","properties":{"q":{"type":"string"}}}`
 	execOf := func(hdr, body, proxy string) string {
-		e, _ := json.Marshal(map[string]any{"method": "POST", "url": echo.URL,
+		e := mustJSON(map[string]any{"method": "POST", "url": echo.URL,
 			"headers": map[string]string{"Authorization": hdr, "X-Empty": ""}, "body": body, "proxy": proxy})
 		return string(e)
 	}
@@ -144,7 +144,7 @@ func TestCustomToolExecMasking(t *testing.T) {
 		Tools []struct {
 			Key  string          `json:"key"`
 			Exec json.RawMessage `json:"exec"`
-		}
+		} `json:"tools"`
 	}
 	_ = json.Unmarshal(resp.Body.Bytes(), &list)
 	var masked json.RawMessage

@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -126,10 +128,10 @@ func normalizeCoverageEntry(e CoverageEntry) (CoverageEntry, error) {
 	e.Surface, e.RiskArea = NormalizeCoverageField(e.Surface), normRiskArea(e.RiskArea)
 	e.Evidence, e.Reason = NormalizeCoverageField(e.Evidence), NormalizeCoverageField(e.Reason)
 	if e.Surface == "" || e.RiskArea == "" {
-		return e, fmt.Errorf("task, surface and risk_area are required")
+		return e, errors.New("task, surface and risk_area are required")
 	}
 	if !ValidCoverageOutcome(e.Outcome) {
-		return e, fmt.Errorf("outcome must be one of reported, no_issue_found, ruled_out, not_applicable, needs_follow_up")
+		return e, errors.New("outcome must be one of reported, no_issue_found, ruled_out, not_applicable, needs_follow_up")
 	}
 	for _, f := range []struct {
 		name, v string
@@ -148,24 +150,25 @@ func normalizeCoverageEntry(e CoverageEntry) (CoverageEntry, error) {
 // checked here (normalizeCoverageEntry), whatever the caller.
 func (s *AssetStore) RecordCoverage(taskID int64, e CoverageEntry) error {
 	if taskID <= 0 {
-		return fmt.Errorf("task, surface and risk_area are required")
+		return errors.New("task, surface and risk_area are required")
 	}
 	e, err := normalizeCoverageEntry(e)
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.Begin()
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer rollbackTx(tx)
 	// Serialise the writers of one task so the row cap holds under concurrency.
-	if _, err := tx.Exec(`SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE`, taskID); err != nil {
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE`, taskID); err != nil {
 		return err
 	}
 	var exists bool
 	var current int
-	if err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM coverage_ledger WHERE task_id=$1 AND surface=$2 AND risk_area=$3),
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM coverage_ledger WHERE task_id=$1 AND surface=$2 AND risk_area=$3),
   (SELECT COUNT(*) FROM coverage_ledger WHERE task_id=$1)`, taskID, e.Surface, e.RiskArea).Scan(&exists, &current); err != nil {
 		return err
 	}
@@ -173,11 +176,11 @@ func (s *AssetStore) RecordCoverage(taskID int64, e CoverageEntry) error {
 		return fmt.Errorf("coverage ledger full for this task (max %d entries): update an existing surface and risk_area instead", MaxCoverageRowsPerTask)
 	}
 	args := []any{taskID, e.Surface, e.RiskArea, e.Outcome, e.Evidence, e.Reason, e.Worker, nullID(e.IntentID)}
-	if _, err := tx.Exec(`INSERT INTO coverage_ledger_history(task_id, surface, risk_area, outcome, evidence, reason, worker, intent_id)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO coverage_ledger_history(task_id, surface, risk_area, outcome, evidence, reason, worker, intent_id)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, args...); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO coverage_ledger(task_id, surface, risk_area, outcome, evidence, reason, worker, intent_id)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO coverage_ledger(task_id, surface, risk_area, outcome, evidence, reason, worker, intent_id)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 ON CONFLICT (task_id, surface, risk_area) DO UPDATE SET outcome=EXCLUDED.outcome, evidence=EXCLUDED.evidence,
   reason=EXCLUDED.reason, worker=EXCLUDED.worker, intent_id=EXCLUDED.intent_id, updated_at=now()`, args...); err != nil {
@@ -196,7 +199,7 @@ func nullID(id int64) any {
 // CoverageEntryCount returns the number of current ledger rows of a task.
 func (s *AssetStore) CoverageEntryCount(taskID int64) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM coverage_ledger WHERE task_id=$1`, taskID).Scan(&n)
+	err := s.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM coverage_ledger WHERE task_id=$1`, taskID).Scan(&n)
 	return n, err
 }
 
@@ -204,12 +207,13 @@ func (s *AssetStore) CoverageEntryCount(taskID int64) (int, error) {
 // classes (goal vulnclass), the findings per class and the task's end state.
 func (s *AssetStore) CoverageLedger(taskID int64) (*CoverageLedger, error) {
 	var entries []CoverageEntry
-	rows, err := s.db.Query(`SELECT surface, risk_area, outcome, evidence, reason, worker, COALESCE(intent_id,0), updated_at
+	ctx := context.Background()
+	rows, err := s.db.QueryContext(ctx, `SELECT surface, risk_area, outcome, evidence, reason, worker, COALESCE(intent_id,0), updated_at
 FROM coverage_ledger WHERE task_id=$1 ORDER BY risk_area, surface`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var e CoverageEntry
 		if err := rows.Scan(&e.Surface, &e.RiskArea, &e.Outcome, &e.Evidence, &e.Reason, &e.Worker, &e.IntentID, &e.UpdatedAt); err != nil {
@@ -227,11 +231,11 @@ WHERE t.id=$1 AND n.kind='goal' AND COALESCE(btrim(n.payload->>'vulnclass'),'')<
 		return nil, err
 	}
 	byClass := map[string]int{}
-	frows, err := s.db.Query(`SELECT lower(btrim(vulnclass)), COUNT(*) FROM findings WHERE task_id=$1 AND btrim(vulnclass)<>'' GROUP BY 1`, taskID)
+	frows, err := s.db.QueryContext(ctx, `SELECT lower(btrim(vulnclass)), COUNT(*) FROM findings WHERE task_id=$1 AND btrim(vulnclass)<>'' GROUP BY 1`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer frows.Close()
+	defer func() { logCloseErr("query rows", frows.Close()) }()
 	for frows.Next() {
 		var c string
 		var n int
@@ -247,7 +251,7 @@ WHERE t.id=$1 AND n.kind='goal' AND COALESCE(btrim(n.payload->>'vulnclass'),'')<
 	var paused, budget, pastDeadline bool
 	// end_reason is per run (cleared when a revive moves the task back to running),
 	// so a budget wrap-up of an earlier run never marks a later one.
-	if err := s.db.QueryRow(`SELECT t.status, COALESCE(t.paused,false), t.end_reason=$2,
+	if err := s.db.QueryRowContext(ctx, `SELECT t.status, COALESCE(t.paused,false), t.end_reason=$2,
   COALESCE(t.deadline_at IS NOT NULL AND t.completed_at IS NOT NULL AND t.completed_at >= t.deadline_at, false)
 FROM tasks t WHERE t.id=$1`, taskID, EndReasonBudget).Scan(&status, &paused, &budget, &pastDeadline); err != nil {
 		return nil, err
@@ -258,11 +262,11 @@ FROM tasks t WHERE t.id=$1`, taskID, EndReasonBudget).Scan(&status, &paused, &bu
 }
 
 func (s *AssetStore) scanStrings(out *[]string, q string, args ...any) error {
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.db.QueryContext(context.Background(), q, args...)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var v string
 		if err := rows.Scan(&v); err != nil {

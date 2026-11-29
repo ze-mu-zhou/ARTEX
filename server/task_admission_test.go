@@ -280,7 +280,7 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 
 	// Release the only slot and promote the revived task. The test server uses a
 	// cancelled root context so no real Agent call races these state assertions.
-	s.engine.Pause(holder.ID, agent.AbortPausedByUser)
+	s.engine.Pause(holder.ID, agent.ErrAbortPausedByUser)
 	if err := m.ApplyTaskPause(holder.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 	if err := m.SetTaskPaused(task.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	s.engine.Pause(task.ID, agent.AbortPausedByUser)
+	s.engine.Pause(task.ID, agent.ErrAbortPausedByUser)
 
 	first, err := s.applyTaskControl(task, "resume")
 	if err != nil || !first.Queued || task.QueuedAt == 0 {
@@ -380,7 +380,7 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 	if err := m.EnqueueTask(older.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	s.engine.Pause(older.ID, agent.AbortPausedByOrchestrator)
+	s.engine.Pause(older.ID, agent.ErrAbortPausedByOrchestrator)
 
 	queued, err := s.admitTask(incoming, "resume")
 	if err != nil {
@@ -423,7 +423,7 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 	if err := m.EnqueueTask(ready.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	s.engine.Pause(ready.ID, agent.AbortPausedByOrchestrator)
+	s.engine.Pause(ready.ID, agent.ErrAbortPausedByOrchestrator)
 
 	s.reconcileConcurrency()
 	if !unavailable.Queued || !s.engine.IsPaused(unavailable.ID) {
@@ -464,7 +464,7 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 	if err := m.EnqueueTask(waiting.ID, "resume"); err != nil {
 		t.Fatal(err)
 	}
-	s.engine.Pause(waiting.ID, agent.AbortPausedByOrchestrator)
+	s.engine.Pause(waiting.ID, agent.ErrAbortPausedByOrchestrator)
 
 	// Model a manual chain edit that makes the task's next-call resolution
 	// unavailable while its old provider is still serving the current call.
@@ -518,9 +518,9 @@ func TestRerunAdmissionFailureRestoresIntentState(t *testing.T) {
 	}
 
 	s := newAdmissionTestServer(m, nil)
-	req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/intents/1/rerun", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/1/intents/1/rerun", http.NoBody)
 	req.SetPathValue("id", task.ID)
-	req.SetPathValue("iid", fmt.Sprintf("%d", intentID))
+	req.SetPathValue("iid", strconv.FormatInt(intentID, 10))
 	rec := httptest.NewRecorder()
 	s.rerunIntent(rec, req)
 	if rec.Code != http.StatusInternalServerError {
@@ -664,7 +664,7 @@ func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
 	}
 
 	s := &Server{m: m}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/1/llm/resolution", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/1/llm/resolution", http.NoBody)
 	req.SetPathValue("id", task.ID)
 	rec := httptest.NewRecorder()
 	s.taskLLMResolutionHandler(rec, req)
@@ -675,7 +675,7 @@ func TestTaskLLMResolutionReportsDatabaseFailure(t *testing.T) {
 
 func TestTokenStatsWithoutTaskReturnsStableShape(t *testing.T) {
 	s := &Server{m: &Manager{tasks: map[string]*Task{}}}
-	req := httptest.NewRequest(http.MethodGet, "/api/exploration/tokens?task=missing", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/exploration/tokens?task=missing", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.tokenStats(rec, req)
 	if rec.Code != http.StatusOK {
@@ -765,7 +765,6 @@ func TestBatchControlLimitCountsDeduplicatedIDs(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unique task ids status=%d body=%s", rec.Code, rec.Body.String())
 	}
-
 }
 
 func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {

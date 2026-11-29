@@ -1,19 +1,20 @@
 package sidequestion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"iter"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/llmpool"
 )
 
 type fakeProvider struct {
@@ -52,19 +53,19 @@ func TestCheckpointDeepCopyAndBoundaries(t *testing.T) {
 	if len(snapshots) != 2 || snapshots[1].Request.Messages[len(snapshots[1].Request.Messages)-1].Text() != "finished" {
 		t.Fatalf("checkpoints: %+v", snapshots)
 	}
-	before, _ := json.Marshal(snapshots)
+	before := mustJSON(t, snapshots)
 	req.System[0] = "mutated"
 	*req.Temperature = 2
 	req.Stop[0] = "bad"
 	req.Messages[2].Content[1].Input[2] = 'X'
 	req.Messages[3].Content[0].Content[0].Text = "mutated"
 	req.Tools[0].InputSchema["properties"].(map[string]any)["url"].(map[string]any)["type"] = "number"
-	after, _ := json.Marshal(snapshots)
-	if string(before) != string(after) {
+	after := mustJSON(t, snapshots)
+	if !bytes.Equal(before, after) {
 		t.Fatal("published checkpoint aliases structured input")
 	}
 	// Auxiliary/compaction calls lack the model-attempt marker.
-	_, _, _, _ = p.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("summary request")}})
+	p.Complete(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("summary request")}})
 	if len(snapshots) != 2 {
 		t.Fatal("auxiliary completion replaced snapshot")
 	}
@@ -127,8 +128,8 @@ func TestSnapshotExcludesPartialStreamAndSelectsPoolMember(t *testing.T) {
 func TestBuildRequestCompactionToolPairingAndBudget(t *testing.T) {
 	s := Snapshot{Request: fixture(), Model: Model{WindowTokens: 100000}}
 	s.Request.Messages = append(s.Request.Messages, llm.BoundaryMessage(llm.BoundaryMeta{Trigger: "auto"}), llm.UserText("compressed summary"), s.Request.Messages[3])
-	history := []Exchange{}
-	for i := 0; i < 25; i++ {
+	history := make([]Exchange, 0, 25)
+	for range 25 {
 		history = append(history, Exchange{Question: strings.Repeat("q", 100), Answer: "answer", Status: "completed"})
 	}
 	r, err := BuildRequest(s, history, "current question")
@@ -214,9 +215,8 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 			defer stopMain()
 			sideCtx, stopSide := context.WithCancel(t.Context())
 			defer stopSide()
-			var mu sync.Mutex
 			bound := Bind(p, Model{Model: "blocking"})
-			mainCtx, deps := Attach(WithPublisher(mainCtx, func(Snapshot) { mu.Lock(); mu.Unlock() }), Parent{ConversationID: 3}, harness.QueryDeps{}, bound)
+			mainCtx, deps := Attach(WithPublisher(mainCtx, func(Snapshot) {}), Parent{ConversationID: 3}, harness.QueryDeps{}, bound)
 			mainDone, sideDone := make(chan struct{}), make(chan Answer, 1)
 			go func() {
 				defer close(mainDone)
@@ -224,7 +224,7 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 				}
 			}()
 			go func() { a, _ := (SideQuestionService{bound}).Answer(sideCtx, fixture(), true, nil); sideDone <- a }()
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				select {
 				case <-started:
 				case <-time.After(time.Second):

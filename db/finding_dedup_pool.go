@@ -1,7 +1,7 @@
 package db
 
 import (
-	"encoding/json"
+	"context"
 	"strings"
 )
 
@@ -48,11 +48,11 @@ func (s *ExplorationStore) FindingsSharingAssets(assetIDs []int64, excludeTask i
 	      JOIN exploration_nodes n ON n.id = f.node_id
 	      WHERE f.task_id <> $1 AND (` + strings.Join(ors, " OR ") + `)
 	      ORDER BY f.id DESC LIMIT $` + itoa(int64(len(args)))
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.db.QueryContext(context.Background(), q, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []*Node
 	for rows.Next() {
 		var n Node
@@ -101,14 +101,14 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 	if len(args) == 0 {
 		return out, nil
 	}
-	rows, err := s.db.Query(
+	rows, err := s.db.QueryContext(context.Background(),
 		`SELECT id, COALESCE(asset_ids, '[]'::jsonb), COALESCE(status, 'pending') FROM findings WHERE id IN (`+strings.Join(placeholders, ",")+`)`,
 		args...,
 	)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var id int64
 		var rawAssets []byte
@@ -117,7 +117,7 @@ func (s *ExplorationStore) FindingDedupMetadata(findingIDs []int64) (map[int64]F
 			return nil, err
 		}
 		var aids []int64
-		_ = json.Unmarshal(rawAssets, &aids)
+		decodeOptionalJSON(rawAssets, &aids, "finding asset IDs")
 		out[id] = FindingDedupMeta{AssetIDs: aids, Status: status}
 	}
 	return out, rows.Err()

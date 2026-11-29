@@ -135,7 +135,7 @@ VALUES('1-0002',1,'ws.example.com','GET','/ws','wss://ws.example.com/ws',101,'we
 		return p
 	}
 	seqs := func(p page) []int64 {
-		out := []int64{}
+		out := make([]int64, 0, len(p.Items))
 		for _, it := range p.Items {
 			out = append(out, it.Seq)
 		}

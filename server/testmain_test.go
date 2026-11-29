@@ -6,14 +6,19 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
 // server test suite so cross-package DELETE cleanup races with db/agent
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
 	// The executor tests (execpriv_root_linux_test.go) start this binary as the bash
 	// shim and as the MCP drop shim, the way cmd/artex's main does.
 	RunExecShimIfRequested(os.Args)
@@ -30,12 +35,7 @@ func TestMain(m *testing.M) {
 		log.Fatalf("test temp directory: %v", err)
 	}
 	os.Setenv("TMPDIR", tmp)
-	// run removes the temp directory on every exit path: os.Exit runs no defer.
-	run := func() int {
-		code := m.Run()
-		os.RemoveAll(tmp)
-		return code
-	}
+	defer os.RemoveAll(tmp)
 	// Own database per package (#80): with separate databases, packages stop
 	// contending on shared tables and the advisory lock below stops
 	// serializing go test ./... across packages.
@@ -48,18 +48,21 @@ func TestMain(m *testing.M) {
 	}
 	dsn, _, err := db.DSN()
 	if err != nil {
-		os.Exit(run())
+		return m.Run()
 	}
 	conn, err := sql.Open("pgx", dsn)
-	if err != nil || conn.Ping() != nil {
-		os.Exit(run())
+	if err != nil {
+		return m.Run()
 	}
 	defer conn.Close()
-	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(run())
+	if conn.Ping() != nil {
+		return m.Run()
 	}
-	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
-	os.Exit(run())
+	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+		return m.Run()
+	}
+	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`)
+	return m.Run()
 }
 
 // skipWithoutDSN skips the test when neither ARTEX_PG_DSN nor a config file

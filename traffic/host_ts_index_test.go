@@ -6,11 +6,11 @@ import (
 	"testing"
 )
 
-func queryPlan(t testing.TB, tr *Traffic, q string, args ...any) string {
-	t.Helper()
+func queryPlan(tb testing.TB, tr *Traffic, q string, args ...any) string {
+	tb.Helper()
 	rows, err := tr.db.Query("EXPLAIN QUERY PLAN "+q, args...)
 	if err != nil {
-		t.Fatalf("explain: %v", err)
+		tb.Fatalf("explain: %v", err)
 	}
 	defer rows.Close()
 	var plan []string
@@ -18,9 +18,12 @@ func queryPlan(t testing.TB, tr *Traffic, q string, args ...any) string {
 		var id, parent, unused int
 		var detail string
 		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatalf("scan plan: %v", err)
+			tb.Fatalf("scan plan: %v", err)
 		}
 		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		tb.Fatal(err)
 	}
 	return strings.Join(plan, "\n")
 }
@@ -48,7 +51,7 @@ func BenchmarkHostSearch(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	for i := 0; i < 50000; i++ {
+	for i := range 50000 {
 		host := "big.example"
 		if i%10 == 0 {
 			host = fmt.Sprintf("h%d.example", i%200)
@@ -63,7 +66,7 @@ VALUES (?,?,?,'GET','/','http://x/',200,'text/html',0,0,'/')`, fmt.Sprintf("benc
 	}
 	b.Run("search", func(b *testing.B) {
 		for b.Loop() {
-			if _, err := tr.query("big.example", "", "", 0, 3); err != nil {
+			if _, err := tr.query(b.Context(), "big.example", "", "", 0, 3); err != nil {
 				b.Fatal(err)
 			}
 		}

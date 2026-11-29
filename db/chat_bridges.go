@@ -36,7 +36,7 @@ var ErrChatBridgeNotFound = errors.New("chat bridge not configured")
 
 const chatBridgeCols = `id, kind, enabled, config, allowed_chats, allowed_users, share_text, poll_offset, config_version, created_at, updated_at`
 
-func scanChatBridge(sc interface{ Scan(...any) error }) (*ChatBridge, error) {
+func scanChatBridge(sc rowScanner) (*ChatBridge, error) {
 	var b ChatBridge
 	var cfg, allowed, users string
 	if err := sc.Scan(&b.ID, &b.Kind, &b.Enabled, &cfg, &allowed, &users, &b.ShareText, &b.PollOffset, &b.ConfigVersion, &b.CreatedAt, &b.UpdatedAt); err != nil {
@@ -120,8 +120,8 @@ WHERE kind=$1 AND config_version=$2 AND poll_offset < $3`, kind, version, offset
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ChatBridgeTask returns the task a chat selected with /task, or "" when it

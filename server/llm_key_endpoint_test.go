@@ -35,11 +35,12 @@ func TestSameLLMEndpoint(t *testing.T) {
 
 // keyRecorder is a fake Anthropic endpoint that records the x-api-key it receives.
 func keyRecorder(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Value) {
+	t.Helper()
 	var hits atomic.Int32
 	var key atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		key.Store(r.Header.Get("x-api-key"))
+		key.Store(r.Header.Get("X-Api-Key"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"m","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1},"data":[]}`))
 	}))
@@ -49,7 +50,7 @@ func keyRecorder(t *testing.T) (*httptest.Server, *atomic.Int32, *atomic.Value) 
 
 func postJSON(t *testing.T, h http.HandlerFunc, path string, body map[string]any) map[string]any {
 	t.Helper()
-	b, _ := json.Marshal(body)
+	b := mustJSON(body)
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -96,7 +97,7 @@ func TestLLMTestValidatesUserAgent(t *testing.T) {
 	t.Cleanup(fake.Close)
 	s := &Server{}
 	post := func(ua string) *httptest.ResponseRecorder {
-		b, _ := json.Marshal(map[string]any{
+		b := mustJSON(map[string]any{
 			"provider": "anthropic", "model": "m", "base_url": fake.URL, "api_key": "k", "streaming": false, "user_agent": ua,
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(b))

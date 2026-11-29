@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -82,13 +83,18 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create jwt key dir: %w", err)
 	}
+	root, err := os.OpenRoot(keyDir)
+	if err != nil {
+		return nil, fmt.Errorf("open jwt key dir: %w", err)
+	}
+	defer closeQuietly(root, "JWT key directory")
 	path := filepath.Join(keyDir, jwtKeyFilename)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		if err := migrateJWTKey(path, dataDir); err != nil {
+	if _, err := root.Stat(jwtKeyFilename); os.IsNotExist(err) {
+		if err := migrateJWTKey(root, dataDir); err != nil {
 			return nil, err
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := root.ReadFile(jwtKeyFilename)
 	if err == nil {
 		key := strings.TrimSpace(string(data))
 		if len(key) < 32 {
@@ -107,7 +113,7 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 		}
 		buf[i] = keyChars[n.Int64()]
 	}
-	if err := writeNewJWTKey(path, buf); err != nil {
+	if err := writeNewJWTKey(root, buf); err != nil {
 		return nil, fmt.Errorf("write jwt key: %w", err)
 	}
 	log.Printf("[auth] new JWT key written to %s", path)
@@ -116,15 +122,14 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 
 // migrateJWTKey copies the first legacy key found (dataDir, then BaseDir) to dst
 // and removes the old file. Candidates equal to dst are skipped.
-func migrateJWTKey(dst, dataDir string) error {
-	for _, src := range []string{
-		filepath.Join(dataDir, jwtKeyFilename),
-		filepath.Join(jwtLegacyBaseDir(), jwtKeyFilename),
-	} {
+func migrateJWTKey(root *os.Root, dataDir string) error {
+	dst := filepath.Join(root.Name(), jwtKeyFilename)
+	for _, dir := range []string{dataDir, jwtLegacyBaseDir()} {
+		src := filepath.Join(dir, jwtKeyFilename)
 		if samePath(src, dst) {
 			continue
 		}
-		data, err := os.ReadFile(src)
+		data, err := readFileInRoot(filepath.Dir(src), jwtKeyFilename)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -132,7 +137,7 @@ func migrateJWTKey(dst, dataDir string) error {
 			log.Printf("[auth] cannot read legacy JWT key %s: %v", src, err)
 			continue
 		}
-		if err := writeNewJWTKey(dst, data); err != nil {
+		if err := writeNewJWTKey(root, data); err != nil {
 			return fmt.Errorf("migrate jwt key from %s: %w", src, err)
 		}
 		if err := os.Remove(src); err != nil {
@@ -144,19 +149,19 @@ func migrateJWTKey(dst, dataDir string) error {
 	return nil
 }
 
-// writeNewJWTKey creates path with mode 0600, failing if it already exists.
-func writeNewJWTKey(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// writeNewJWTKey creates the signing key with mode 0600, failing if it already exists.
+func writeNewJWTKey(root *os.Root, data []byte) error {
+	f, err := root.OpenFile(jwtKeyFilename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		_ = os.Remove(path)
+		closeQuietly(f, "incomplete JWT key")
+		logIgnoredErr("remove incomplete JWT key", root.Remove(jwtKeyFilename))
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
+		logIgnoredErr("remove incomplete JWT key", root.Remove(jwtKeyFilename))
 		return err
 	}
 	return nil
@@ -176,8 +181,8 @@ func samePath(a, b string) bool {
 // Two changes in the same second get different versions, so a cutoff based on
 // the issued-at second cannot leave the older token valid.
 type sessionClaims struct {
-	Pwd int64 `json:"pwd"`
-	jwt.RegisteredClaims
+	Pwd                  int64 `json:"pwd"`
+	jwt.RegisteredClaims       //nolint:embeddedstructfieldcheck // Preserve signed claim ordering.
 }
 
 // signJWT issues a 7-day HS256 token for user ARTEX at password version 0.
@@ -204,7 +209,7 @@ func verifyJWT(tokenStr string, key []byte, version int64) bool {
 	claims := &sessionClaims{}
 	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
+			return nil, errors.New("unexpected signing method")
 		}
 		return key, nil
 	})
@@ -253,7 +258,7 @@ func jwtSubject(tokenStr string, key []byte) string {
 	var claims jwt.RegisteredClaims
 	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
+			return nil, errors.New("unexpected signing method")
 		}
 		return key, nil
 	})
@@ -450,7 +455,10 @@ func (s *Server) initSetupToken() {
 	s.setupMu.Lock()
 	s.setupToken = token
 	s.setupMu.Unlock()
-	fmt.Fprintln(setupTokenOut, time.Now().Format("2006/01/02 15:04:05"), "[auth] no admin password is set. Setup token for the /setup page:", token)
+	if _, err := fmt.Fprintln(setupTokenOut, time.Now().Format("2006/01/02 15:04:05"), "[auth] no admin password is set. Setup token for the /setup page:", token); err != nil {
+		log.Print("[auth] failed to write setup token to the server console")
+		return
+	}
 	log.Printf("[auth] no admin password is set. The setup token for the /setup page was printed on the server console (stderr); it is not kept in this log")
 }
 

@@ -6,13 +6,15 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"github.com/Autumn-27/norma/skill"
+	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
-	"github.com/Autumn-27/norma/skill"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // mcpUntrustedNote is appended to every MCP tool description: a one-line
@@ -264,8 +266,12 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.
 	for _, s := range agent.BuiltinToolSeeds() {
-		schema, _ := json.Marshal(s.Schema)
-		agents, _ := json.Marshal(s.Agents)
+		schema, err := json.Marshal(s.Schema)
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", s.Key, err)
+			continue
+		}
+		agents := encodeJSON(s.Agents)
 		if err := pg.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
 			log.Printf("[tools] seed %s failed: %v", s.Key, err)
 		}
@@ -274,9 +280,13 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// Default binding = worker (preserves prior behavior). Their runtime availability
 	// is still gated by the global capture switch (hostTools() returns them only when
 	// capture is on), so an off-capture binding simply never surfaces the tool.
-	trafficAgents, _ := json.Marshal([]string{"worker"})
+	trafficAgents := json.RawMessage(`["worker"]`)
 	for _, t := range traffic.SeedToolMetas() {
-		schema, _ := json.Marshal(t.InputSchema())
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", t.Name(), err)
+			continue
+		}
 		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {
 			log.Printf("[tools] seed %s failed: %v", t.Name(), err)
 		}
@@ -374,12 +384,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 }
 
 func contains(ss []string, v string) bool {
-	for _, s := range ss {
-		if s == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ss, v)
 }
 
 // buildDomainReg builds a name→CoreTool registry from a server-level ToolSet

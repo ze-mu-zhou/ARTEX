@@ -75,6 +75,9 @@ func streamExchanges(t *testing.T, tr *Traffic, contentLike string) []streamExch
 		}
 		out = append(out, e)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	return out
 }
 
@@ -142,7 +145,12 @@ func TestWebSocketMessagesRecorded(t *testing.T) {
 	tr, _, proxyURL := startProxy(t)
 	srv := echoWSServer(t)
 	target := "wss://" + strings.TrimPrefix(localhostURL(srv.URL), "https://") + "/ws?room=1"
-	c, _, err := wsDialer(t, tr, proxyURL).Dial(target, nil)
+	c, hs, err := wsDialer(t, tr, proxyURL).Dial(target, nil)
+	if hs != nil {
+		if closeErr := hs.Body.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +230,7 @@ func TestSSEEventsRecorded(t *testing.T) {
 	tr, _, proxyURL := startProxy(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 		fl := w.(http.Flusher)
 		for _, ev := range []string{
 			"retry: 1500\nid: 1\nevent: greet\ndata: hello\ndata: world\n\n",
@@ -311,7 +319,7 @@ func onlyExchange(t *testing.T, tr *Traffic) string {
 	return exs[0].id
 }
 
-func metaCounts(t *testing.T, m StreamMessage) (msgs, bytes int64) {
+func metaCounts(t *testing.T, m StreamMessage) (msgs, droppedBytes int64) {
 	t.Helper()
 	var v struct {
 		DroppedMessages int64 `json:"dropped_messages"`
@@ -345,7 +353,7 @@ func TestStreamPayloadTruncatedToLimit(t *testing.T) {
 
 func TestStreamMessageLimitStoresOneMetaRow(t *testing.T) {
 	tr, s, f := unitStream(t, "count.test")
-	for i := 0; i < maxStreamMessages+5; i++ {
+	for i := range maxStreamMessages + 5 {
 		addWS(f, i%2 == 0, websocket.TextMessage, []byte("m"))
 	}
 	s.WebSocketMessage(f)
@@ -382,7 +390,7 @@ func TestStreamByteLimitStoresOneMetaRow(t *testing.T) {
 	}
 	kept := int(maxStreamBytes / cost)
 	n := kept + 1
-	for i := 0; i < n; i++ {
+	for range n {
 		addWS(f, false, websocket.BinaryMessage, chunk)
 	}
 	s.WebSocketMessage(f)
@@ -464,7 +472,12 @@ func TestWebSocketFinalMessageOnClose(t *testing.T) {
 		_ = c.Close()
 	}))
 	t.Cleanup(srv.Close)
-	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	c, hs, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	if hs != nil {
+		if closeErr := hs.Body.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +531,12 @@ func TestDeleteHostRemovesStreamMessagesAndBlobs(t *testing.T) {
 func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
 	tr, _, proxyURL := startProxy(t)
 	srv := echoWSServer(t)
-	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	c, hs, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	if hs != nil {
+		if closeErr := hs.Body.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +550,7 @@ func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
 	if err := tr.DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		msg := fmt.Sprintf("after-%d", i)
 		if err := c.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
 			t.Fatalf("write %s: %v", msg, err)
@@ -557,7 +575,7 @@ func TestWebSocketConcurrentDirections(t *testing.T) {
 		}
 		defer c.Close()
 		go func() {
-			for i := 0; i < n; i++ {
+			for i := range n {
 				if c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("s-%d", i))) != nil {
 					return
 				}
@@ -571,22 +589,25 @@ func TestWebSocketConcurrentDirections(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	c, hs, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	if hs != nil {
+		if closeErr := hs.Body.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < n; i++ {
+	wg.Go(func() {
+		for i := range n {
 			if err := c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("c-%d", i))); err != nil {
 				t.Errorf("write: %v", err)
 				return
 			}
 		}
-	}()
-	for i := 0; i < n; i++ {
+	})
+	for i := range n {
 		if _, _, err := c.ReadMessage(); err != nil {
 			t.Fatalf("read %d: %v", i, err)
 		}

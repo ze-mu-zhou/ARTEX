@@ -47,7 +47,7 @@ func TestSkillVisibilityOffIsNotResurrectedBySeed(t *testing.T) {
 		id    int64
 		names []string
 	}
-	var states []agentState
+	states := make([]agentState, 0, 3)
 	for _, key := range []string{"auto", "pentest", "worker"} {
 		ag, err := d.GetAgentByKey(key)
 		if err != nil || ag == nil {
@@ -77,7 +77,7 @@ func TestSkillVisibilityOffIsNotResurrectedBySeed(t *testing.T) {
 	if err := d.ToggleSkillVisibility(worker.ID, skill, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.seedBuiltinSkillVisibility(); err != nil {
+	if err := d.seedBuiltinSkillVisibility(t.Context()); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	if names, _ := d.AgentSkillNames(worker.ID); !slices.Contains(names, skill) {
@@ -101,7 +101,7 @@ func TestSkillVisibilityOffIsNotResurrectedBySeed(t *testing.T) {
 	}
 
 	// ...and the next startup must respect it.
-	if err := d.seedBuiltinSkillVisibility(); err != nil {
+	if err := d.seedBuiltinSkillVisibility(t.Context()); err != nil {
 		t.Fatalf("seed after toggle-off: %v", err)
 	}
 	if names, _ := d.AgentSkillNames(worker.ID); slices.Contains(names, skill) {
@@ -116,7 +116,7 @@ func TestSkillVisibilityOffIsNotResurrectedBySeed(t *testing.T) {
 	if err := d.SetAgentSkillVisibility(worker.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.seedBuiltinSkillVisibility(); err != nil {
+	if err := d.seedBuiltinSkillVisibility(t.Context()); err != nil {
 		t.Fatalf("seed after clear: %v", err)
 	}
 	if names, _ := d.AgentSkillNames(worker.ID); len(names) != 0 {
@@ -134,7 +134,7 @@ func TestSkillVisibilityOffIsNotResurrectedBySeed(t *testing.T) {
 	if exists, _ := skillRowState(t, d, worker.ID, skill); exists {
 		t.Fatalf("DeleteSkillVisibility left a %s row behind", skill)
 	}
-	if err := d.seedBuiltinSkillVisibility(); err != nil {
+	if err := d.seedBuiltinSkillVisibility(t.Context()); err != nil {
 		t.Fatalf("seed after skill delete: %v", err)
 	}
 	if names, _ := d.AgentSkillNames(worker.ID); !slices.Contains(names, skill) {

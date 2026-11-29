@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"iter"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type syntheticTelemetryProvider struct {
@@ -252,14 +254,16 @@ func TestContextTelemetryFlagOffAndOnPostgres(t *testing.T) {
 	recOff := Wrap(syntheticTelemetryProvider{usage: wantUsage}, pg, "claude-test", "prof-a", "", "", func() bool { return false })
 	ctxOff := transcript.WithSessionID(WithTaskID(context.Background(), taskOff), "exp1-worker-i1")
 	var streamText string
+	var streamTextSb255 strings.Builder
 	for ev, err := range recOff.Stream(ctxOff, req) {
 		if err != nil {
 			t.Fatal(err)
 		}
 		if ev.Type == llm.SETextDelta {
-			streamText += ev.Text
+			streamTextSb255.WriteString(ev.Text)
 		}
 	}
+	streamText += streamTextSb255.String()
 	if streamText != "ok" {
 		t.Fatalf("flag-off stream text = %q, want ok", streamText)
 	}

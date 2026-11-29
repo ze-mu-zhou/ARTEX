@@ -76,8 +76,8 @@ func decodeRewriteRule(row db.TrafficRewriteRule) (rewrite.Rule, error) {
 }
 
 func encodeRewriteRule(r rewrite.Rule) db.TrafficRewriteRule {
-	matchers, _ := json.Marshal(r.Matchers)
-	actions, _ := json.Marshal(r.Actions)
+	matchers := encodeJSON(r.Matchers)
+	actions := encodeJSON(r.Actions)
 	return db.TrafficRewriteRule{Name: r.Name, Enabled: r.Enabled, Phase: string(r.Phase), Priority: r.Priority, Matchers: matchers, Actions: actions, Note: r.Note}
 }
 
@@ -189,7 +189,7 @@ func rewriteWriteErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func rewriteInvalid(err error) error { return fmt.Errorf("%w: %v", errRewriteInvalid, err) }
+func rewriteInvalid(err error) error { return fmt.Errorf("%w: %w", errRewriteInvalid, err) }
 
 func (s *Server) rewriteListRules(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)

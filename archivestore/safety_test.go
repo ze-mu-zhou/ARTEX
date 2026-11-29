@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -17,12 +18,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func archiveSource(t *testing.T, data []byte) (string, string) {
 	t.Helper()
 	filename := filepath.Join(t.TempDir(), "source")
-	if err := os.WriteFile(filename, data, 0600); err != nil {
+	if err := os.WriteFile(filename, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(data)
@@ -39,11 +42,11 @@ func TestS3VerificationFailureCleansUploadedVersion(t *testing.T) {
 			var present, deleted atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method {
-				case "PUT":
+				case http.MethodPut:
 					_, _ = io.Copy(io.Discard, r.Body)
 					present.Store(true)
 					w.Header().Set("X-Amz-Version-Id", "uploaded-version")
-				case "HEAD":
+				case http.MethodHead:
 					w.Header().Set("ETag", `"test-etag"`)
 					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 					w.Header().Set("X-Amz-Server-Side-Encryption", "aws:kms")
@@ -55,24 +58,24 @@ func TestS3VerificationFailureCleansUploadedVersion(t *testing.T) {
 					if failure == "cancelled" {
 						cancel()
 					}
-				case "GET":
+				case http.MethodGet:
 					corrupt := bytes.Clone(data)
 					corrupt[0] ^= 0xff
 					serveArchiveRange(t, w, r, corrupt)
-				case "DELETE":
+				case http.MethodDelete:
 					if r.URL.Query().Get("versionId") != "uploaded-version" {
 						t.Error("cleanup did not target uploaded version")
 					}
 					deleted.Store(true)
 					if failure == "delete-denied" {
-						w.WriteHeader(403)
+						w.WriteHeader(http.StatusForbidden)
 						return
 					}
 					present.Store(false)
-					w.WriteHeader(204)
+					w.WriteHeader(http.StatusNoContent)
 				default:
 					t.Errorf("unexpected request %s", r.Method)
-					w.WriteHeader(400)
+					w.WriteHeader(http.StatusBadRequest)
 				}
 			}))
 			defer srv.Close()
@@ -113,22 +116,22 @@ func TestS3CancelledMultipartAbortsWithFreshContext(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
 				switch {
-				case r.Method == "POST" && q.Has("uploads"):
+				case r.Method == http.MethodPost && q.Has("uploads"):
 					fmt.Fprint(w, `<InitiateMultipartUploadResult><UploadId>cancelled-upload</UploadId></InitiateMultipartUploadResult>`)
-				case r.Method == "PUT" && q.Has("partNumber"):
+				case r.Method == http.MethodPut && q.Has("partNumber"):
 					cancel()
 					_, _ = io.Copy(io.Discard, r.Body)
-					w.WriteHeader(403)
-				case r.Method == "DELETE" && q.Get("uploadId") == "cancelled-upload":
+					w.WriteHeader(http.StatusForbidden)
+				case r.Method == http.MethodDelete && q.Get("uploadId") == "cancelled-upload":
 					aborted.Store(true)
 					if denyAbort {
-						w.WriteHeader(403)
+						w.WriteHeader(http.StatusForbidden)
 					} else {
-						w.WriteHeader(204)
+						w.WriteHeader(http.StatusNoContent)
 					}
 				default:
 					t.Errorf("unexpected request %s", r.Method)
-					w.WriteHeader(400)
+					w.WriteHeader(http.StatusBadRequest)
 				}
 			}))
 			defer srv.Close()
@@ -151,7 +154,7 @@ func TestS3CancelledMultipartAbortsWithFreshContext(t *testing.T) {
 
 func TestS3SignedRequestsNeverFollowRedirects(t *testing.T) {
 	var reached atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached.Add(1); w.WriteHeader(204) }))
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached.Add(1); w.WriteHeader(http.StatusNoContent) }))
 	defer target.Close()
 	for _, status := range []int{301, 302, 303, 307, 308} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
@@ -178,13 +181,13 @@ func TestS3SignedRequestsNeverFollowRedirects(t *testing.T) {
 }
 
 func TestS3CustomCABundleForBothCredentialModes(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	defer srv.Close()
 	for _, explicit := range []bool{false, true} {
 		t.Run(strconv.FormatBool(explicit), func(t *testing.T) {
 			isolateAWSCredentials(t)
 			ca := filepath.Join(t.TempDir(), "ca.pem")
-			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("AWS_CA_BUNDLE", ca)
@@ -227,5 +230,64 @@ func TestS3RangeRetriesHaveOneWireAttemptEach(t *testing.T) {
 				t.Fatalf("wire requests=%d want=%d", got, want)
 			}
 		})
+	}
+}
+
+type archiveHTTPFunc func(*http.Request) (*http.Response, error)
+
+func (f archiveHTTPFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
+
+// S3 requires the completion manifest to pair each part number with the ETag
+// returned for that part, in ascending order even when uploads run concurrently.
+func TestMultipartCompletionManifest(t *testing.T) {
+	store := testRangeStore(t, "https://archive.invalid")
+	opts := store.client.Options()
+	opts.HTTPClient = archiveHTTPFunc(func(r *http.Request) (*http.Response, error) {
+		w := httptest.NewRecorder()
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			fmt.Fprint(w, "<InitiateMultipartUploadResult><UploadId>test</UploadId></InitiateMultipartUploadResult>")
+		case r.Method == http.MethodPut && q.Get("uploadId") == "test":
+			n := q.Get("partNumber")
+			w.Header().Set("ETag", "part-"+n)
+			w.Header().Set("X-Amz-Checksum-Crc32", "AAAAAA==")
+		case r.Method == http.MethodPost && q.Get("uploadId") == "test":
+			var manifest struct {
+				Part []struct {
+					PartNumber    int    `xml:"PartNumber"`
+					ETag          string `xml:"ETag"`
+					ChecksumCRC32 string `xml:"ChecksumCRC32"`
+				} `xml:"Part"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&manifest); err != nil {
+				return nil, err
+			}
+			if len(manifest.Part) != 3 {
+				t.Errorf("got %d parts, want 3", len(manifest.Part))
+			}
+			for i, p := range manifest.Part {
+				if p.PartNumber != i+1 || p.ETag != fmt.Sprintf("part-%d", i+1) || p.ChecksumCRC32 != "AAAAAA==" {
+					t.Errorf("manifest part %d = %+v", i+1, p)
+				}
+			}
+			w.Header().Set("X-Amz-Version-Id", "v3")
+			fmt.Fprint(w, "<CompleteMultipartUploadResult><ETag>whole</ETag></CompleteMultipartUploadResult>")
+		default:
+			t.Errorf("unexpected S3 request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		return w.Result(), nil
+	})
+	store.client = s3.New(opts)
+	source, checksum := archiveSource(t, make([]byte, (16<<20)+1))
+	f, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	version, err := store.uploadFile(t.Context(), "archive", f, (16<<20)+1, checksum)
+	if err != nil || version == nil || *version != "v3" {
+		t.Fatalf("unexpected multipart version %v, error %v", version, err)
 	}
 }

@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Task credential tools (#3): a per-task record of test accounts. User-declared
@@ -33,7 +34,7 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 				Note     string `json:"note"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf("invalid input: " + err.Error()), nil
+				return toolFailure("invalid input: " + err.Error())
 			}
 			if t.ts == nil {
 				return actool.Errorf("save_task_credential is not enabled: task store is not initialized"), nil
@@ -43,7 +44,7 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 				var err error
 				taskID, err = t.ts.TaskID()
 				if err != nil || taskID <= 0 {
-					return actool.Errorf("save_task_credential is only available inside a task"), nil
+					return toolFailure("save_task_credential is only available inside a task")
 				}
 				t.taskID = taskID
 			}
@@ -52,7 +53,7 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 				Source: "agent", Note: a.Note,
 			})
 			if err != nil {
-				return actool.Errorf("save_task_credential failed: " + err.Error()), nil
+				return toolFailure("save_task_credential failed: " + err.Error())
 			}
 			return jsonResult(map[string]any{
 				"id": c.ID, "domain": c.Domain, "username": c.Username, "source": c.Source,
@@ -74,13 +75,13 @@ func (t *ToolSet) listTaskCredentials() actool.CoreTool {
 				var err error
 				taskID, err = t.ts.TaskID()
 				if err != nil || taskID <= 0 {
-					return actool.Errorf("list_task_credentials is only available inside a task"), nil
+					return toolFailure("list_task_credentials is only available inside a task")
 				}
 				t.taskID = taskID
 			}
 			list, err := t.ts.TaskCredentials(taskID)
 			if err != nil {
-				return actool.Errorf("list_task_credentials failed: " + err.Error()), nil
+				return toolFailure("list_task_credentials failed: " + err.Error())
 			}
 			return jsonResult(map[string]any{"credentials": list})
 		})

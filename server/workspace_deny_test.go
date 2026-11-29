@@ -89,7 +89,7 @@ func TestWorkspaceDeleteKeepsPlatformPathsAndBlobsAreDenied(t *testing.T) {
 	s := &Server{m: &Manager{dir: dir}}
 	call := func(h http.HandlerFunc, method, target string) int {
 		rec := httptest.NewRecorder()
-		h(rec, httptest.NewRequest(method, target, nil))
+		h(rec, httptest.NewRequest(method, target, http.NoBody))
 		return rec.Code
 	}
 
@@ -116,7 +116,7 @@ func TestWorkspaceDeleteKeepsPlatformPathsAndBlobsAreDenied(t *testing.T) {
 			t.Errorf("DELETE %q: status=%d, want 400", rel, code)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "traffic/_blobs/sha256/ab/abcd.bin")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "traffic", "_blobs", "sha256", "ab", "abcd.bin")); err != nil {
 		t.Errorf("the blob is gone: %v", err)
 	}
 
@@ -128,7 +128,7 @@ func TestWorkspaceDeleteKeepsPlatformPathsAndBlobsAreDenied(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, "alias")); err == nil {
 			t.Error("the symlink was not removed")
 		}
-		if _, err := os.Stat(filepath.Join(dir, "traffic/_ca/mitmproxy-ca.pem")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "traffic", "_ca", "mitmproxy-ca.pem")); err != nil {
 			t.Errorf("deleting the symlink removed the CA key: %v", err)
 		}
 	}

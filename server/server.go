@@ -1,3 +1,4 @@
+// Package server provides the ARTEX HTTP API and web interface.
 package server
 
 import (
@@ -25,6 +26,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/norma/transcript"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/archivestore"
 	"github.com/Autumn-27/artex/db"
@@ -34,9 +39,6 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 // BuildVersion is the backend application version, injected from cmd/artex at
@@ -199,7 +201,7 @@ type triggeredRun struct {
 	targetGate bool
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, opts ...Option) *Server {
+func New(ctx context.Context, m *Manager, skillDir, dataDir, keyDir string, opts ...Option) *Server {
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -292,11 +294,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPriv, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
-		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
-		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
-		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
-		s.seedOrchestrationTools()   // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
-		if err := s.seedFindingRetester(); err != nil {
+		wireTools(m.pg, domainReg)    // built-in tools table: filter per agent + override description/schema + inject defaults
+		seedPrompts(m.pg)             // seed built-in agent default prompt bodies into agent_prompts (only when empty)
+		warnBrokenSkills(s.skillDir)  // surface skills whose frontmatter silently failed to parse
+		s.seedOrchestrationTools(ctx) // seed P2 cross-task orchestration tools into the tools table (bindable per agent)
+		if err := s.seedFindingRetester(ctx); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
@@ -371,7 +373,7 @@ func (s *Server) restoreTaskRuntimes() {
 			log.Printf("[activity] task %s stored %d activities recovered from the outbox", t.ID, n)
 		}
 		if lifecycle.Paused {
-			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+			s.engine.Pause(t.ID, agent.ErrAbortPausedOnReload)
 		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
@@ -488,19 +490,20 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	clearCustomHeaders := format != "bedrock-gateway"
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
-			if p.Name == "default" {
-				// A header saved for one gateway must not follow the legacy
-				// endpoint's default profile to another destination.
-				if !sameLLMEndpoint(format, cfg.BaseURL, p.Format, p.BaseURL) {
-					clearCustomHeaders = true
-				}
-				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
-				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
-				sessionHeaderKey = p.SessionHeaderKey
-				userAgent = p.UserAgent
-				retry = p.Retry
-				break
+			if p.Name != "default" {
+				continue
 			}
+			// A header saved for one gateway must not follow the legacy
+			// endpoint's default profile to another destination.
+			if !sameLLMEndpoint(format, cfg.BaseURL, p.Format, p.BaseURL) {
+				clearCustomHeaders = true
+			}
+			id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
+			maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
+			sessionHeaderKey = p.SessionHeaderKey
+			userAgent = p.UserAgent
+			retry = p.Retry
+			break
 		}
 	}
 	newID, err := s.m.pg.SaveProfile(&db.LLMProfile{
@@ -1156,7 +1159,8 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["engine_mode"] = "idle"              // spec enum; overridden below when a task is active
 	out["llm_configured"] = s.engine.Ready() // is an LLM provider installed at all
 	if tr := s.m.Traffic(); tr != nil {
-		c, _ := tr.Count()
+		c, err := tr.Count()
+		logIgnoredErr("read traffic count", err)
 		out["traffic"] = c
 		out["traffic_enabled"] = true
 	}
@@ -1183,18 +1187,21 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["llm_configured"] = s.engine.ReadyFor(t)
 
-	st, _ := t.Store.Stats()
+	st, err := t.Store.Stats()
+	logIgnoredErr("read exploration stats", err)
 	out["exploration"] = st
 
 	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
+	intents, err := t.Store.ListByKind(db.KindIntent, 100000)
+	logIgnoredErr("read intent statistics", err)
 	inFlight := 0
 	for _, in := range intents {
 		if in.State == "running" {
 			inFlight++
 		}
 	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
+	goals, err := t.Store.ListByKind(db.KindGoal, 10000)
+	logIgnoredErr("read goal statistics", err)
 	goalsMet := 0
 	for _, g := range goals {
 		if g.State == "met" {
@@ -1246,7 +1253,8 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[tasks] list metrics query failed — metrics zeroed: %v", err)
 	}
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	archiveBlockers, err := s.m.PG().TaskArchiveBlockers()
+	logIgnoredErr("read archive blockers", err)
 	// company keeps the tasks scoped to that company (the sidebar switcher). A
 	// non-numeric id, or one no task is scoped to, returns an empty list.
 	companyParam := strings.TrimSpace(r.URL.Query().Get("company"))
@@ -1403,7 +1411,7 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 // Powers "click continue on an errored work" — one-click retry after network/LLM jitter caused a blocked state.
 func restoreRerunIntent(t *Task, before *db.Node) error {
 	if t == nil || before == nil {
-		return fmt.Errorf("missing intent rollback snapshot")
+		return errors.New("missing intent rollback snapshot")
 	}
 	if before.State == "blocked" && before.BlockedReason != "" {
 		return t.Store.SetIntentBlockedReason(before.ID, before.BlockedReason)
@@ -1444,7 +1452,7 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	queued, err := s.admitTask(t, "resume")
 	if err != nil {
 		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
-			err = fmt.Errorf("%w; restore intent %d after admission failure: %v", err, iid, rollbackErr)
+			err = fmt.Errorf("%w; restore intent %d after admission failure: %w", err, iid, rollbackErr)
 		}
 		writeErr(w, 500, err.Error())
 		return
@@ -1474,8 +1482,8 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	before := make([]*db.Node, 0)
 	for _, intent := range intents {
 		if intent.State == "blocked" {
-			copy := *intent
-			before = append(before, &copy)
+			cloned := *intent
+			before = append(before, &cloned)
 		}
 	}
 	n, err := t.Store.ReopenBlockedIntents()
@@ -1786,12 +1794,12 @@ func sameLLMEndpoint(provA, baseA, provB, baseB string) bool {
 // "OK" can still ramble (or think out loud); the UI only needs enough to show it
 // really said something. Rune-based so multibyte text never splits mid-character.
 func truncateReply(s string) string {
-	const max = 200
+	const limit = 200
 	r := []rune(s)
-	if len(r) <= max {
+	if len(r) <= limit {
 		return s
 	}
-	return string(r[:max]) + "…"
+	return string(r[:limit]) + "…"
 }
 
 type createTaskReq struct {
@@ -1923,7 +1931,7 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 	seen := map[int64]bool{}
 	for _, id := range ids {
 		if id <= 0 || seen[id] {
-			return fmt.Errorf("invalid or duplicate LLM profile id")
+			return errors.New("invalid or duplicate LLM profile id")
 		}
 		seen[id] = true
 		if _, ok := s.loadProfileConfig(id); !ok {
@@ -2086,17 +2094,19 @@ func (s *Server) seed(t *Task, text string) {
 	}
 
 	u := scheme + "://" + host
-	if !(scheme == "https" && port == 443) && !(scheme == "http" && port == 80) {
+	defaultPort := (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+	if !defaultPort {
 		u += ":" + strconv.Itoa(port)
 	}
 	var rootID int64
 	if as := s.m.Assets(); as != nil {
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-		if net.ParseIP(host) != nil {
+		switch {
+		case net.ParseIP(host) != nil:
 			rootID, _ = as.UpsertIP(db.UpsertIPReq{IP: host, TaskID: taskID})
-		} else if scheme == "https" || scheme == "http" {
+		case scheme == "https" || scheme == "http":
 			rootID, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: u, TaskID: taskID})
-		} else {
+		default:
 			rootID, _ = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: host, TaskID: taskID})
 		}
 		if rootID > 0 {
@@ -2147,8 +2157,12 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	}
 	s.applyTaskMetrics(&dto, t, metrics)
 	// Best effort: only this task's blocker, not the whole relation table.
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	blocker, _ := s.m.PG().TaskArchiveBlocker(taskID)
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
+	blocker, err := s.m.PG().TaskArchiveBlocker(taskID)
+	logIgnoredErr("read archive blocker", err)
 	applyTaskArchiveBlockerID(&dto, blocker)
 	writeJSON(w, 200, dto)
 }
@@ -2170,7 +2184,10 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, &db.Coverage{Enabled: false, ByType: []db.CoverageByType{}})
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
 	cov, err := as.TaskCoverageWithSources(taskID)
 	if err != nil {
 		log.Printf("[coverage] coverage query failed for task %d: %v", taskID, err)
@@ -2199,7 +2216,10 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
 	g, err := as.BuildCoverageGraph(taskID, t.ExpID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2216,8 +2236,8 @@ func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	assetID, _ := strconv.ParseInt(r.URL.Query().Get("asset_id"), 10, 64)
-	if assetID <= 0 {
+	assetID, err := strconv.ParseInt(r.URL.Query().Get("asset_id"), 10, 64)
+	if err != nil || assetID <= 0 {
 		writeErr(w, 400, "asset_id required")
 		return
 	}
@@ -2255,7 +2275,10 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
 	rows, err := as.ListTaskScopeWithSources(taskID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2284,7 +2307,10 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
 	ts, err := as.AddAgentScope(taskID, body.Kind, body.Value, body.Reason, "manual")
 	if err != nil {
 		writeErr(w, 400, err.Error())
@@ -2304,7 +2330,10 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store not enabled")
 		return
 	}
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
 	scopeID, err := strconv.ParseInt(r.PathValue("sid"), 10, 64)
 	if err != nil {
 		writeErr(w, 400, "invalid scope id")
@@ -2328,7 +2357,11 @@ func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	fr, _ := t.Store.Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
+	fr, err := t.Store.Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	writeJSON(w, 200, taskNodeDTOs(fr))
 }
 
@@ -2342,7 +2375,11 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		// same compat policy as the intents endpoint). Filtering/sorting is pushed down to SQL uniformly, and the bare
 		// array honours the filters too: the dashboard narrows by the active company through asset_scope.
 		if q.Get("page") == "" && q.Get("limit") == "" {
-			fs, _ := s.m.pg.ListFindingsFiltered(findingFilterFromQuery(q), 500)
+			fs, err := s.m.pg.ListFindingsFiltered(findingFilterFromQuery(q), 500)
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
 			assets := s.resolveFindingAssets(fs)
 			out := make([]FindingDTO, 0, len(fs))
 			for _, f := range fs {
@@ -2376,7 +2413,10 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	tid, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
 	meta, err := s.m.pg.FindingMetaByNodeID(tid)
 	if err != nil {
 		log.Printf("[findings] task=%s meta: %v", t.ID, err)
@@ -2531,7 +2571,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	var filter db.FindingFilter
 	switch scope {
 	case "selected":
-		for _, part := range strings.Split(q.Get("ids"), ",") {
+		for part := range strings.SplitSeq(q.Get("ids"), ",") {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
@@ -2567,7 +2607,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	defer os.RemoveAll(stage)
+	defer func() { logIgnoredErr("remove export directory", os.RemoveAll(stage)) }()
 	if err = s.evidenceStore().StageFindingsExport(r.Context(), fs, stage, format == "md-zip"); err != nil {
 		evidenceError(w, err)
 		return
@@ -2576,30 +2616,31 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	stamp := now.Format("20060102-150405")
 	setDownload := func(contentType, filename string) {
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
 	}
 
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_, writeErr := w.Write([]byte(report.FindingsMarkdown(fs, now))) //nolint:gosec // Served as a Markdown attachment with nosniff.
+		logIgnoredErr("write report", writeErr)
 	case "md-zip":
-		path := filepath.Join(stage, "findings.zip")
-		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+		if err := buildFindingsEvidenceZip(fs, stage, now); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		file, err := os.Open(path)
+		file, err := os.OpenInRoot(stage, "findings.zip")
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		defer file.Close()
+		defer closeQuietly(file, "export file")
 		setDownload("application/zip", "findings-"+stamp+".zip")
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, writeErr := w.Write(report.FindingsCSV(fs)) //nolint:gosec // Served as a CSV attachment with nosniff.
+		logIgnoredErr("write report", writeErr)
 	case "json":
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
@@ -2613,7 +2654,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
+		logIgnoredErr("write JSON export", enc.Encode(out))
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}
@@ -2795,38 +2836,76 @@ const maxBulkFindingStatus = 500
 // finding whose status actually changed. The node payload mirror (#289) runs in
 // the same transaction, so the per-task view stays in sync.
 func (s *Server) bulkPatchFindingStatus(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		IDs    []int64 `json:"ids"`
-		Status string  `json:"status"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
+	ids, value, err := readBulkFindingPatch(r, "status")
+	if err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
-	if !db.ValidFindingStatus(body.Status) {
-		writeErr(w, 400, "bad status: "+body.Status)
-		return
+	results, err := s.m.pg.SetFindingStatusesWithNotify(r.Context(), ids, value)
+	response := bulkFindingResponse{Results: results}
+	for _, res := range results {
+		response.count(res.Found, res.Changed)
 	}
-	ids := normalizeFindingIDs(body.IDs, maxBulkFindingStatus)
+	response.write(w, err)
+}
+
+// Each endpoint decodes only its own field, so unrelated JSON fields stay ignored.
+func readBulkFindingPatch(r *http.Request, field string) ([]int64, string, error) {
+	var ids []int64
+	var value string
+	var valid bool
+	var err error
+	decoder := json.NewDecoder(r.Body)
+	switch field {
+	case "status":
+		var body struct {
+			IDs    []int64 `json:"ids"`
+			Status string  `json:"status"`
+		}
+		err = decoder.Decode(&body)
+		ids, value, valid = body.IDs, body.Status, db.ValidFindingStatus(body.Status)
+	case "report_state":
+		var body struct {
+			IDs         []int64 `json:"ids"`
+			ReportState string  `json:"report_state"`
+		}
+		err = decoder.Decode(&body)
+		ids, value, valid = body.IDs, body.ReportState, db.ValidFindingReportState(body.ReportState)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("bad json: %w", err)
+	}
+	if !valid {
+		return nil, "", fmt.Errorf("bad %s: %s", field, value)
+	}
+	ids = normalizeFindingIDs(ids, maxBulkFindingStatus)
 	if len(ids) == 0 {
-		writeErr(w, 400, "no finding ids")
-		return
+		return nil, "", errors.New("no finding ids")
 	}
-	results, err := s.m.pg.SetFindingStatusesWithNotify(r.Context(), ids, body.Status)
+	return ids, value, nil
+}
+
+type bulkFindingResponse struct {
+	Missing int `json:"missing"`
+	Results any `json:"results"`
+	Updated int `json:"updated"`
+}
+
+func (r *bulkFindingResponse) count(found, changed bool) {
+	if changed {
+		r.Updated++
+	}
+	if !found {
+		r.Missing++
+	}
+}
+
+func (r *bulkFindingResponse) write(w http.ResponseWriter, err error) {
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	updated, missing := 0, 0
-	for _, res := range results {
-		if res.Changed {
-			updated++
-		}
-		if !res.Found {
-			missing++
-		}
-	}
-	writeJSON(w, 200, map[string]any{"updated": updated, "missing": missing, "results": results})
+	writeJSON(w, 200, r)
 }
 
 // normalizeFindingIDs drops non-positive and duplicate ids, then caps the list.
@@ -2850,38 +2929,17 @@ func normalizeFindingIDs(ids []int64, capN int) []int64 {
 // in one transaction. Same cap/dedupe/per-id result as bulk status, without
 // status-change notifications: report_state is a workflow stage, not a verdict.
 func (s *Server) bulkPatchFindingReportState(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		IDs         []int64 `json:"ids"`
-		ReportState string  `json:"report_state"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, 400, "bad json: "+err.Error())
-		return
-	}
-	if !db.ValidFindingReportState(body.ReportState) {
-		writeErr(w, 400, "bad report_state: "+body.ReportState)
-		return
-	}
-	ids := normalizeFindingIDs(body.IDs, maxBulkFindingStatus)
-	if len(ids) == 0 {
-		writeErr(w, 400, "no finding ids")
-		return
-	}
-	results, err := s.m.pg.SetFindingReportStates(r.Context(), ids, body.ReportState)
+	ids, value, err := readBulkFindingPatch(r, "report_state")
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 400, err.Error())
 		return
 	}
-	updated, missing := 0, 0
+	results, err := s.m.pg.SetFindingReportStates(r.Context(), ids, value)
+	response := bulkFindingResponse{Results: results}
 	for _, res := range results {
-		if res.Changed {
-			updated++
-		}
-		if !res.Found {
-			missing++
-		}
+		response.count(res.Found, res.Changed)
 	}
-	writeJSON(w, 200, map[string]any{"updated": updated, "missing": missing, "results": results})
+	response.write(w, err)
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).
@@ -3169,7 +3227,7 @@ func (s *Server) nodeAnchoredAssets(t *Task, nodeIDs []int64) map[string][]Findi
 // csvValues splits a comma-separated query parameter, dropping empty entries.
 func csvValues(s string) []string {
 	out := []string{}
-	for _, part := range strings.Split(s, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		if v := strings.TrimSpace(part); v != "" {
 			out = append(out, v)
 		}
@@ -3431,10 +3489,7 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	before := int64(atoiDefault(r.URL.Query().Get("before"), 0))
-	limit := atoiDefault(r.URL.Query().Get("limit"), 200)
-	if limit > 500 {
-		limit = 500
-	}
+	limit := min(atoiDefault(r.URL.Query().Get("limit"), 200), 500)
 	// If no before given, return the most recent DB rows (mirrors ring restore).
 	var (
 		rows []*db.DBLog
@@ -3462,6 +3517,20 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
 }
 
+// writeSSE sends a complete event before flushing it to the subscriber.
+func writeSSE(w http.ResponseWriter, flusher http.Flusher, prefix string, data any) bool {
+	b, err := json.Marshal(data)
+	if err != nil {
+		logIgnoredErr("encode stream event", err)
+		return false
+	}
+	if _, err := fmt.Fprintf(w, "%sdata: %s\n\n", prefix, b); err != nil {
+		return false
+	}
+	flusher.Flush()
+	return true
+}
+
 // streamLogs is the live SSE tail of the backend log: replays history after
 // ?since=<seq>, then pushes each new line.
 func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
@@ -3483,17 +3552,14 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := logSink.subscribe()
 	defer unsub()
-	send := func(l LogLine) {
-		b, _ := json.Marshal(l)
-		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
-	}
 	lines, cursor := logSink.recent(since, 1000)
 	for _, l := range lines {
 		if !s.sessionOK(tok) {
 			return
 		}
-		send(l)
+		if !writeSSE(w, flusher, "", l) {
+			return
+		}
 	}
 	if cursor > since {
 		since = cursor
@@ -3515,12 +3581,16 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			since = l.Seq
-			send(l)
+			if !writeSSE(w, flusher, "", l) {
+				return
+			}
 		case <-ping.C:
 			if !s.sessionOK(tok) {
 				return
 			}
-			fmt.Fprint(w, ": ping\n\n")
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -3571,10 +3641,8 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
-		b, _ := json.Marshal(activityDTO(a))
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
-		flusher.Flush()
+	sendSSE := func(a db.Activity) bool {
+		return writeSSE(w, flusher, fmt.Sprintf("id: %d\n", a.ID), activityDTO(a))
 	}
 
 	// Compensate the DB backlog after `since` in batches until caught up. This is the
@@ -3595,7 +3663,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !s.sessionOK(tok) {
 				return
 			}
-			sendSSE(a)
+			if !sendSSE(a) {
+				return
+			}
 		}
 		if cursor > since {
 			since = cursor
@@ -3624,12 +3694,16 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				continue // scoped session: only this intent's steps
 			}
 			since = a.ID
-			sendSSE(a)
+			if !sendSSE(a) {
+				return
+			}
 		case <-ping.C:
 			if !s.sessionOK(tok) {
 				return
 			}
-			fmt.Fprint(w, ": ping\n\n")
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -3642,7 +3716,7 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no task")
 		return
 	}
-	seq, _ := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+	seq := optionalInt64(r.PathValue("seq"))
 	d, err := taskActivityDetail(t, seq)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -3670,7 +3744,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	size := atoiDefault(q.Get("size"), 100)
 	// company narrows the list to the hosts that company owns, so the page
 	// follows the sidebar switcher like every other asset-backed view.
-	hosts, err := s.companyHosts(int64(atoiDefault(q.Get("company"), 0)))
+	hosts, err := s.companyHosts(r.Context(), int64(atoiDefault(q.Get("company"), 0)))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -3678,8 +3752,16 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	pq := parseTrafficPageQuery(q)
 	pq.Hosts = hosts
 	pq.MatchNone = q.Get("company") != "" && len(hosts) == 0 // a company owning no host matches nothing
-	ex, matched, _ := tr.Page(pq, page, size)
-	count, _ := tr.Count() // global total, for the stat card
+	ex, matched, err := tr.Page(pq, page, size)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	count, err := tr.Count()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
 		"proxy":     s.m.ProxyAddr(),
@@ -3838,8 +3920,8 @@ func (s *Server) getTrafficStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "missing exchange")
 		return
 	}
-	offset, _ := strconv.Atoi(q.Get("offset"))
-	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset := optionalInt(q.Get("offset"))
+	limit := optionalInt(q.Get("limit"))
 	direction := strings.ToLower(strings.TrimSpace(q.Get("direction")))
 	page, err := tr.StreamMessagePageByDirection(id, direction, offset, limit)
 	if errors.Is(err, traffic.ErrBadStreamDirection) {
@@ -3880,8 +3962,7 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 		ApplyRules bool                   `json:"apply_rules"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, 413, "replay request too large")
 			return
 		}
@@ -3946,7 +4027,7 @@ func (s *Server) getTrafficBlob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err.Error())
 		return
 	}
-	defer f.Close()
+	defer closeQuietly(f, "download file")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", hash+".bin"))
@@ -3963,8 +4044,8 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settingsPayload() map[string]any {
-	on, backend, braveKey, tavilyKey, keenableKey, proxy := s.m.WebSearch()
-	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
+	search := s.m.WebSearch()
+	pyStored, _ := optionalSetting(s.m.pg, settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // when off, still echo a sane default to the UI
@@ -3976,13 +4057,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"triage_profile_id":        s.triageProfileID(),
 		"triage_min_confidence":    s.triageMinConfidence(),
 		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"keenable_key_set":         strings.TrimSpace(keenableKey) != "",
-		"web_search_proxy":         maskedSecret(proxy), // proxies may carry user:pass: masked when set, "" = direct
-		"web_search_proxy_set":     proxy != "",
+		"web_search_enabled":       search.Enabled,
+		"web_search_backend":       search.Backend,
+		"brave_key_set":            strings.TrimSpace(search.BraveKey) != "",
+		"tavily_key_set":           strings.TrimSpace(search.TavilyKey) != "",
+		"keenable_key_set":         strings.TrimSpace(search.KeenableKey) != "",
+		"web_search_proxy":         maskedSecret(search.Proxy), // proxies may carry user:pass: masked when set, "" = direct
+		"web_search_proxy_set":     search.Proxy != "",
 		"global_proxy":             maskedSecret(s.m.GlobalProxy()), // global egress proxy, masked when set, "" = direct
 		"global_proxy_set":         s.m.GlobalProxy() != "",
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
@@ -4012,16 +4093,25 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 }
 
+func optionalSetting(pg *db.DB, key string) (string, bool) {
+	value, found, err := pg.GetSetting(key)
+	if err != nil {
+		logIgnoredErr("read setting "+key, err)
+		return "", false
+	}
+	return value, found
+}
+
 // notifyPublicBaseURL reads the external address used in push backlinks.
 func notifyPublicBaseURL(pg *db.DB) string {
-	v, _, _ := pg.GetSetting(settingNotifyPublicBaseURL)
+	v, _ := optionalSetting(pg, settingNotifyPublicBaseURL)
 	return v
 }
 
 // notifyDigestIntervalMin reads the digest interval (minutes), falling back to the default when invalid or unset.
 // Echo the default instead of an empty string so the UI can fill the effective value into the input.
 func notifyDigestIntervalMin(pg *db.DB) int {
-	v, ok, _ := pg.GetSetting(settingNotifyDigestMinutes)
+	v, ok := optionalSetting(pg, settingNotifyDigestMinutes)
 	if !ok {
 		return notifyDefaultDigestMinutes
 	}
@@ -4303,14 +4393,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.KeenableKey != nil || req.WebSearchProxy != nil {
 		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _, _ := s.m.WebSearch()
+		search := s.m.WebSearch()
 		if req.WebSearchEnabled != nil {
-			on = *req.WebSearchEnabled
+			search.Enabled = *req.WebSearchEnabled
 		}
 		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
+			search.Backend = *req.WebSearchBackend
 		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.KeenableKey, req.WebSearchProxy); err != nil {
+		if err := s.m.SetWebSearch(search.Enabled, search.Backend, req.BraveKey, req.TavilyKey, req.KeenableKey, req.WebSearchProxy); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4349,7 +4439,8 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, storedKeenableKey, storedProxy := s.m.WebSearch()
+	search := s.m.WebSearch()
+	backend := search.Backend
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = req.Backend
 	}
@@ -4358,18 +4449,18 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// The masked placeholder the form shows for a saved proxy means the saved one.
 	proxy := strings.TrimSpace(req.Proxy)
 	if isMaskedSecret(proxy) {
-		proxy = storedProxy
+		proxy = search.Proxy
 	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
+	braveKey := search.BraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {
 		braveKey = req.BraveKey
 	}
-	tavilyKey := storedTavilyKey
+	tavilyKey := search.TavilyKey
 	if strings.TrimSpace(req.TavilyKey) != "" {
 		tavilyKey = req.TavilyKey
 	}
-	keenableKey := storedKeenableKey
+	keenableKey := search.KeenableKey
 	if strings.TrimSpace(req.KeenableKey) != "" {
 		keenableKey = req.KeenableKey
 	}
@@ -4617,7 +4708,7 @@ func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 }
 
 func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {
-	cancel(agent.AbortChatTurnFinished)
+	cancel(agent.ErrAbortChatTurnFinished)
 	s.chatMu.Lock()
 	delete(s.chatBusy, taskID)
 	delete(s.chatCancel, taskID)
@@ -4648,7 +4739,7 @@ func (s *Server) stopChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	if !s.cancelTaskChat(t.ID, agent.AbortChatStoppedByUser) {
+	if !s.cancelTaskChat(t.ID, agent.ErrAbortChatStoppedByUser) {
 		writeJSON(w, 200, map[string]any{"status": "idle"})
 		return
 	}
@@ -4686,12 +4777,27 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)
-	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	counts, _ := s.m.Assets().CountsByTypeForTask(taskID)
+	findings, err := t.Store.ListByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)
+	if err != nil {
+		writeErr(w, 500, "could not load report findings")
+		return
+	}
+	taskID, ok := storedTaskID(w, t.ID)
+	if !ok {
+		return
+	}
+	counts, err := s.m.Assets().CountsByTypeForTask(taskID)
+	if err != nil {
+		writeErr(w, 500, "could not load report asset counts")
+		return
+	}
 	var ledger *db.CoverageLedger
 	if t.CoverageEnabled {
-		ledger, _ = s.m.Assets().CoverageLedger(taskID)
+		ledger, err = s.m.Assets().CoverageLedger(taskID)
+		if err != nil {
+			writeErr(w, 500, "could not load report coverage")
+			return
+		}
 	}
 	// The exploration node payload carries only name/summary/evidence/severity/
 	// vulnclass. Everything the report says about proof strength (poe level,
@@ -4706,7 +4812,6 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	// "not assessed" — a database error must never become a claim about the finding.
 	quality := map[int64]db.FindingQuality{} // pg-less deployments have no standalone rows at all
 	if s.m.pg != nil {
-		var err error
 		if quality, err = s.m.pg.FindingQualityByNodeID(taskID); err != nil {
 			log.Printf("[report] task=%s finding quality: %v", t.ID, err)
 			writeErr(w, 500, "report unavailable: the finding quality lookup failed, retry")
@@ -4719,8 +4824,9 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		Quality: quality,
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.WriteHeader(200)
-	_, _ = w.Write([]byte(md))
+	w.WriteHeader(http.StatusOK)
+	_, writeErr := w.Write([]byte(md))
+	logIgnoredErr("write report", writeErr)
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
@@ -4759,7 +4865,7 @@ func cors(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID")
 			if r.Method == http.MethodOptions {
-				w.WriteHeader(204)
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 		}
@@ -4768,13 +4874,48 @@ func cors(next http.Handler) http.Handler {
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		logIgnoredErr("encode JSON response", err)
+		code = http.StatusInternalServerError
+		body = []byte("{\"error\":\"could not encode response\"}")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_, err = w.Write(append(body, '\n'))
+	logIgnoredErr("write JSON response", err)
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+// optionalInt and optionalInt64 preserve the bounds returned by strconv on
+// overflow. A missing or malformed value uses the same zero as an omitted filter.
+func optionalInt(raw string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return n
+}
+
+func optionalInt64(raw string) int64 {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0
+	}
+	return n
+}
+
+// storedTaskID reports inconsistent server data before a handler uses the ID in a query.
+func storedTaskID(w http.ResponseWriter, id string) (int64, bool) {
+	n, err := parseTaskID(id)
+	if err != nil {
+		writeErr(w, 500, "invalid stored task id")
+		return 0, false
+	}
+	return n, true
 }
 
 func atoiDefault(s string, d int) int {
@@ -4834,10 +4975,7 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	var remS int64
 	if dlUnix > 0 {
-		remS = dlUnix - time.Now().Unix()
-		if remS < 0 {
-			remS = 0
-		}
+		remS = max(dlUnix-time.Now().Unix(), 0)
 	}
 	t.Notify()
 	writeJSON(w, 200, map[string]any{

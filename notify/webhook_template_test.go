@@ -32,7 +32,7 @@ func TestTemplateContextHasNoMethods(t *testing.T) {
 		typ := reflect.TypeOf(v)
 		if n := typ.NumMethod(); n != 0 {
 			var names []string
-			for i := 0; i < n; i++ {
+			for i := range n {
 				names = append(names, typ.Method(i).Name)
 			}
 			t.Fatalf("%s exposes %d methods (%s): text/template can call them, "+
@@ -47,7 +47,7 @@ func TestTemplateContextHasNoMethods(t *testing.T) {
 // only json / jsons, whose job is to serialize a value into a JSON fragment — they
 // cannot read files, make requests, or execute commands.
 func TestTemplateFuncsAreMinimal(t *testing.T) {
-	var got []string
+	got := make([]string, 0, len(webhookTemplateFuncs))
 	for name := range webhookTemplateFuncs {
 		got = append(got, name)
 	}

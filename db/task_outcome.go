@@ -55,7 +55,21 @@ type TaskOutcome struct {
 // the task does not exist or is deleted.
 func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error) {
 	var o TaskOutcome
-	err := d.QueryRowContext(ctx, `
+	err := d.QueryRowContext(ctx, taskOutcomeSQL, taskID).Scan(
+		&o.TaskID, &o.Status,
+		&o.CategoryID, &o.CompanyID,
+		&o.Findings.Total, &o.Findings.Confirmed, &o.Findings.Open,
+		&o.Findings.FalsePositive, &o.Findings.Duplicate,
+		&o.Findings.Critical, &o.Findings.High, &o.Findings.Medium, &o.Findings.Low,
+		&o.Retests.Reproduced, &o.Retests.Fixed, &o.Retests.Inconclusive,
+		&o.Tokens.InputTokens, &o.Tokens.OutputTokens,
+		&o.Tokens.CacheReadTokens, &o.Tokens.CacheWriteTokens,
+		&o.ToolCalls, &o.SkillMisses, &o.WallSeconds,
+	)
+	return o, err
+}
+
+const taskOutcomeSQL = `
 		SELECT t.id, t.status,
 		       COALESCE(t.category_id,0), COALESCE(t.company_id,0),
 		       COALESCE(f.total,0), COALESCE(f.confirmed,0), COALESCE(f.open,0),
@@ -104,16 +118,4 @@ func (d *DB) TaskOutcome(ctx context.Context, taskID int64) (TaskOutcome, error)
 		LEFT JOIN LATERAL (
 			SELECT COUNT(*) AS misses FROM skill_usage WHERE task_id=t.id AND NOT found
 		) su ON true
-		WHERE t.id=$1 AND t.deleted_at IS NULL`, taskID).Scan(
-		&o.TaskID, &o.Status,
-		&o.CategoryID, &o.CompanyID,
-		&o.Findings.Total, &o.Findings.Confirmed, &o.Findings.Open,
-		&o.Findings.FalsePositive, &o.Findings.Duplicate,
-		&o.Findings.Critical, &o.Findings.High, &o.Findings.Medium, &o.Findings.Low,
-		&o.Retests.Reproduced, &o.Retests.Fixed, &o.Retests.Inconclusive,
-		&o.Tokens.InputTokens, &o.Tokens.OutputTokens,
-		&o.Tokens.CacheReadTokens, &o.Tokens.CacheWriteTokens,
-		&o.ToolCalls, &o.SkillMisses, &o.WallSeconds,
-	)
-	return o, err
-}
+		WHERE t.id=$1 AND t.deleted_at IS NULL`

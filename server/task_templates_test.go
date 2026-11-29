@@ -32,7 +32,7 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	do := func(method, path string, body any) (int, map[string]any) {
 		var data []byte
 		if body != nil {
-			data, _ = json.Marshal(body)
+			data = mustJSON(body)
 		}
 		req := httptest.NewRequest(method, path, bytes.NewReader(data))
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -105,7 +105,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	body, _ := json.Marshal(map[string]any{"title": "  pinned title  ", "pinned": true})
+	body := mustJSON(map[string]any{"title": "  pinned title  ", "pinned": true})
 	req := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api/conversations/%d", conversation.ID), bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
@@ -125,7 +125,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		t.Fatalf("unexpected conversation patch response: %+v", updated)
 	}
 
-	body, _ = json.Marshal(map[string]any{"title": strings.Repeat("x", maxConversationTitleRunes+1)})
+	body = mustJSON(map[string]any{"title": strings.Repeat("x", maxConversationTitleRunes+1)})
 	req = httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api/conversations/%d", conversation.ID), bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
@@ -134,7 +134,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		t.Fatalf("overlong conversation title status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	body, _ = json.Marshal(map[string]any{"title": strings.Repeat("x", maxConversationRequestBytes+1)})
+	body = mustJSON(map[string]any{"title": strings.Repeat("x", maxConversationRequestBytes+1)})
 	req = httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api/conversations/%d", conversation.ID), bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
@@ -143,7 +143,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		t.Fatalf("oversized conversation patch status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	body, _ = json.Marshal(map[string]any{
+	body = mustJSON(map[string]any{
 		"agent_key": "mainagent", "title": strings.Repeat("x", maxConversationTitleRunes+1),
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/conversations", bytes.NewReader(body))
@@ -154,7 +154,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		t.Fatalf("overlong conversation create status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	body, _ = json.Marshal(map[string]any{
+	body = mustJSON(map[string]any{
 		"agent_key": "mainagent", "title": strings.Repeat("x", maxConversationRequestBytes+1),
 	})
 	req = httptest.NewRequest(http.MethodPost, "/api/conversations", bytes.NewReader(body))

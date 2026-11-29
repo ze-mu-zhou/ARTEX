@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -51,17 +52,17 @@ func normalizeEvidenceText(s string) string {
 // returned in place of a failed decode.
 func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, truncated bool, err error) {
 	coding := ""
-	for _, line := range strings.Split(respHead, "\n") {
+	for line := range strings.SplitSeq(respHead, "\n") {
 		name, value, ok := strings.Cut(line, ":")
 		if !ok || !strings.EqualFold(strings.TrimSpace(name), "Content-Encoding") {
 			continue
 		}
-		for _, v := range strings.Split(value, ",") {
+		for v := range strings.SplitSeq(value, ",") {
 			switch v = strings.ToLower(strings.TrimSpace(v)); v {
 			case "", "identity":
 			case "gzip", "deflate":
 				if coding != "" {
-					return nil, false, fmt.Errorf("unsupported content-encoding: more than one compressed layer")
+					return nil, false, errors.New("unsupported content-encoding: more than one compressed layer")
 				}
 				coding = v
 			default:
@@ -103,7 +104,7 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 	if err != nil {
 		return boundBody{}, err
 	}
-	defer f.Close()
+	defer closeQuietly(f, "verification file")
 	raw, err := io.ReadAll(io.LimitReader(f, verificationReadCap+1))
 	if err != nil {
 		return boundBody{}, err
@@ -218,7 +219,7 @@ func shortQuote(q string) string {
 // seedFindingVerificationSchema adds the S1 optional properties to the
 // update_finding_report schema of existing databases. Idempotent: a property is
 // added only when the stored schema lacks it, and user edits are preserved.
-func (s *Server) seedFindingVerificationSchema() {
+func (s *Server) seedFindingVerificationSchema(ctx context.Context) {
 	raw, err := json.Marshal(s.toolUpdateFindingReport().InputSchema())
 	if err != nil {
 		log.Printf("[verification] tool schema: %v", err)
@@ -236,7 +237,7 @@ func (s *Server) seedFindingVerificationSchema() {
 		if len(properties[name]) == 0 {
 			continue
 		}
-		_, err := s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+		_, err := s.m.pg.ExecContext(ctx, `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
 WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, "update_finding_report", name, string(properties[name]))
 		if err != nil {
 			log.Printf("[verification] upgrade update_finding_report.%s: %v", name, err)
@@ -249,7 +250,7 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 // databases (SeedTool is first-insert only, so without this the model would never
 // see them). Idempotent: a property is added only when the stored schema lacks it,
 // and user edits are preserved.
-func (s *Server) seedFindingEvidenceSchema() {
+func (s *Server) seedFindingEvidenceSchema(ctx context.Context) {
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if seed.Key != "report_finding" {
 			continue
@@ -271,7 +272,7 @@ func (s *Server) seedFindingEvidenceSchema() {
 			if len(properties[name]) == 0 {
 				continue
 			}
-			_, err := s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+			_, err := s.m.pg.ExecContext(ctx, `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
 WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, "report_finding", name, string(properties[name]))
 			if err != nil {
 				log.Printf("[evidence] upgrade report_finding.%s: %v", name, err)

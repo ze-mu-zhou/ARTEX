@@ -56,7 +56,7 @@ func (s *Server) writeRemoteArchiveJournal(j remoteArchiveJournal) (string, erro
 		return "", err
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp)
+	defer func() { logIgnoredErr("remove temporary archive", removeLocalArchivePackage(tmp)) }()
 	encodeErr := json.NewEncoder(f).Encode(j)
 	syncErr := f.Sync()
 	if err := errors.Join(encodeErr, syncErr, f.Close()); err != nil {
@@ -97,7 +97,12 @@ func (s *Server) recoverRemoteArchiveJournals() error {
 }
 
 func (s *Server) recoverRemoteArchiveJournal(name string) error {
-	raw, err := os.ReadFile(name)
+	dir := filepath.Join(taskArchiveRoot(s.m.dir), ".remote")
+	relative, err := filepath.Rel(dir, name)
+	if err != nil {
+		return err
+	}
+	raw, err := readFileInRoot(dir, relative)
 	if err != nil {
 		return err
 	}

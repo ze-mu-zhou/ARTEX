@@ -16,7 +16,7 @@ func TestSessionTokenNeverAuthenticatesFromURL(t *testing.T) {
 	for _, path := range []string{"/api/tasks", "/api/logs/stream", "/api/exploration/activity/stream?task=1", "/api/side-questions/1/events", "/api/browser/stream"} {
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			t.Run(method+path, func(t *testing.T) {
-				r := httptest.NewRequest(method, path, nil)
+				r := httptest.NewRequest(method, path, http.NoBody)
 				q := r.URL.Query()
 				q.Set("token", token)
 				r.URL.RawQuery = q.Encode()
@@ -38,7 +38,7 @@ func TestSessionTokenNeverAuthenticatesFromURL(t *testing.T) {
 
 func TestSSEBearerPreflight(t *testing.T) {
 	// Same-origin preflight receives 204 with Authorization and Last-Event-ID allowed.
-	r := httptest.NewRequest(http.MethodOptions, "http://example.com/api/logs/stream", nil)
+	r := httptest.NewRequest(http.MethodOptions, "http://example.com/api/logs/stream", http.NoBody)
 	r.Header.Set("Origin", "http://example.com")
 	r.Header.Set("Access-Control-Request-Headers", "authorization,last-event-id")
 	w := httptest.NewRecorder()
@@ -54,7 +54,7 @@ func TestSSEBearerPreflight(t *testing.T) {
 	}
 
 	// Cross-origin preflight must NOT receive ACAO or Allow-Headers (interacts with #633).
-	xr := httptest.NewRequest(http.MethodOptions, "http://example.com/api/logs/stream", nil)
+	xr := httptest.NewRequest(http.MethodOptions, "http://example.com/api/logs/stream", http.NoBody)
 	xr.Header.Set("Origin", "http://localhost:3000")
 	xr.Header.Set("Access-Control-Request-Headers", "authorization,last-event-id")
 	xw := httptest.NewRecorder()

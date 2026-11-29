@@ -7,10 +7,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mime"
 	"net"
 	"net/mail"
 	"net/smtp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -56,13 +58,11 @@ func (emailChannel) Validate(cfg map[string]any) error {
 	if cfgString(cfg, "from") == "" {
 		return errors.New("missing sender address")
 	}
-	if len(cfgStrings(cfg, "to")) == 0 {
+	if len(emailRecipients(cfg)) == 0 {
 		return errors.New("at least one recipient address is required")
 	}
-	for _, rcpt := range cfgStrings(cfg, "to") {
-		if hasLineBreak(rcpt) {
-			return errors.New("recipient address must not contain line breaks")
-		}
+	if slices.ContainsFunc(emailRecipients(cfg), hasLineBreak) {
+		return errors.New("recipient address must not contain line breaks")
 	}
 	if _, err := senderAddress(cfgString(cfg, "from")); err != nil {
 		return err
@@ -77,7 +77,7 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	host := cfgString(cfg, "host")
 	port := cfgInt(cfg, "port")
 	from := cfgString(cfg, "from")
-	to := cfgStrings(cfg, "to")
+	to := emailRecipients(cfg)
 	username := cfgString(cfg, "username")
 	password := cfgString(cfg, "password")
 	implicitTLS := cfgBool(cfg, "tls")
@@ -96,29 +96,14 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	if err != nil {
 		return 0, err
 	}
-	defer client.Close()
+	defer func() {
+		if err := client.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			slog.Debug("close SMTP connection", "err", err)
+		}
+	}()
 
-	// STARTTLS: upgrade when the peer supports it. Credentials must not be sent
-	// on a plaintext session (see the auth note below).
-	if !implicitTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
-				return 0, fmt.Errorf("STARTTLS failed: %w", err)
-			}
-		}
-	}
-	if username != "" {
-		if err := client.Auth(smtp.PlainAuth("", username, password, host)); err != nil {
-			// smtp.PlainAuth refuses to send credentials over an unencrypted
-			// connection (unless the target is localhost). That is **correct**
-			// security behavior and must not be bypassed, but the reason needs to
-			// be spelled out — otherwise the user just sees "unencrypted
-			// connection" with no idea what to do.
-			if strings.Contains(err.Error(), "unencrypted connection") {
-				return 0, Permanent(fmt.Errorf("refusing to send credentials: the connection is not encrypted. Enable TLS, or use port 465 (implicit TLS), or tick the \"Enable TLS\" checkbox (%w)", err))
-			}
-			return 0, Permanent(fmt.Errorf("SMTP authentication failed: %w", err))
-		}
+	if err := authenticateSMTP(client, host, implicitTLS, username, password); err != nil {
+		return 0, err
 	}
 	// The envelope sender is the bare address; the display name stays in the header.
 	if err := client.Mail(sender.Address); err != nil {
@@ -140,11 +125,39 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 		return 0, fmt.Errorf("failed to submit the email: %w", err)
 	}
 	// A Quit failure does not change the fact that "the server has accepted the
-	// email", so its error is ignored.
-	_ = client.Quit()
+	// email". Log it without triggering redelivery.
+	if err := client.Quit(); err != nil {
+		slog.Debug("SMTP QUIT after delivery", "err", err)
+	}
 	// Email has no length truncation (the full HTML body is sent); the whole
 	// batch counts as delivered.
 	return len(m.Items), nil
+}
+
+func authenticateSMTP(client *smtp.Client, host string, implicitTLS bool, username, password string) error {
+	// STARTTLS: upgrade when the peer supports it. Credentials must not be sent
+	// on a plaintext session (see the auth note below).
+	if !implicitTLS {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+				return fmt.Errorf("STARTTLS failed: %w", err)
+			}
+		}
+	}
+	if username != "" {
+		if err := client.Auth(smtp.PlainAuth("", username, password, host)); err != nil {
+			// smtp.PlainAuth refuses to send credentials over an unencrypted
+			// connection (unless the target is localhost). That is **correct**
+			// security behavior and must not be bypassed, but the reason needs to
+			// be spelled out — otherwise the user just sees "unencrypted
+			// connection" with no idea what to do.
+			if strings.Contains(err.Error(), "unencrypted connection") {
+				return Permanent(fmt.Errorf("refusing to send credentials: the connection is not encrypted. Enable TLS, or use port 465 (implicit TLS), or tick the \"Enable TLS\" checkbox (%w)", err))
+			}
+			return Permanent(fmt.Errorf("SMTP authentication failed: %w", err))
+		}
+	}
+	return nil
 }
 
 // emailDial establishes the SMTP connection.
@@ -170,18 +183,20 @@ func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.
 	var conn net.Conn
 	var err error
 	if implicitTLS {
-		conn, err = tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		tlsDialer := tls.Dialer{NetDialer: d, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = d.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to the SMTP server: %w", err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(emailSessionTimeout))
+	if err := conn.SetDeadline(time.Now().Add(emailSessionTimeout)); err != nil {
+		return nil, errors.Join(fmt.Errorf("set SMTP deadline: %w", err), conn.Close())
+	}
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("SMTP handshake failed: %w", err)
+		return nil, errors.Join(fmt.Errorf("SMTP handshake failed: %w", err), conn.Close())
 	}
 	return client, nil
 }
@@ -236,10 +251,8 @@ func buildEmailMessage(from string, to []string, m Message) (string, error) {
 	if hasLineBreak(from) {
 		return "", errors.New("sender address must not contain line breaks")
 	}
-	for _, rcpt := range to {
-		if hasLineBreak(rcpt) {
-			return "", errors.New("recipient address must not contain line breaks")
-		}
+	if slices.ContainsFunc(to, hasLineBreak) {
+		return "", errors.New("recipient address must not contain line breaks")
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", from)

@@ -2,21 +2,23 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/mcphttp"
 )
 
 // mcpClient is the shared surface of a connected MCP server (stdio, Streamable HTTP,
 // or legacy SSE),
 // so tools/list and cleanup are handled uniformly regardless of transport.
 type mcpClient interface {
-	Tools(context.Context) ([]actool.CoreTool, error)
+	Tools(ctx context.Context) ([]actool.CoreTool, error)
 	Close() error
 }
 
@@ -25,7 +27,7 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 	switch m.Transport {
 	case "stdio":
 		if m.Command == "" {
-			return nil, fmt.Errorf("stdio transport is missing a command")
+			return nil, errors.New("stdio transport is missing a command")
 		}
 		// The stdio command runs as the executor identity (see execpriv.go).
 		command, args, err := execDropCommand(priv, m.Command, jsonStrSlice(m.Args))
@@ -37,13 +39,13 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 		return mcp.NewStdioClient(ctx, m.Name, command, withExecKeep(priv, jsonStrMap(m.Env)), args...)
 	case "http":
 		if m.URL == "" {
-			return nil, fmt.Errorf("http transport is missing a URL")
+			return nil, errors.New("http transport is missing a URL")
 		}
 		// env map doubles as HTTP headers (e.g. Authorization).
 		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, m.TimeoutSeconds)
 	case "sse":
 		if m.URL == "" {
-			return nil, fmt.Errorf("sse transport is missing a URL")
+			return nil, errors.New("sse transport is missing a URL")
 		}
 		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 	default:
@@ -59,7 +61,7 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())
 		return err
 	}
-	defer cl.Close()
+	defer closeQuietly(cl, "mcp client")
 	ts, err := cl.Tools(ctx)
 	if err != nil {
 		_ = s.m.pg.UpdateMCPHealth(m.ID, false, err.Error())

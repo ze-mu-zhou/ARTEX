@@ -31,7 +31,7 @@ func TestTamperHooksAPIValidationKillSwitchCRUDVersionsRollbackDryRun(t *testing
 		t.Helper()
 		var rdr *bytes.Reader
 		if body != nil {
-			b, _ := json.Marshal(body)
+			b := mustJSON(body)
 			rdr = bytes.NewReader(b)
 		} else {
 			rdr = bytes.NewReader(nil)

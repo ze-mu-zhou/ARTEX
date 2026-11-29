@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -14,10 +15,10 @@ func TestAddAgentScopeUnderDeclaredCompanyIsNotExpansion(t *testing.T) {
 
 	stamp := time.Now().UnixNano()
 	root := fmt.Sprintf("acme%d.com", stamp)
-	companyID, _, _, _, _, err := companies.CreateCompanyWithScope(fmt.Sprintf("acme-%d", stamp), "",
+	companyID, scopeResult, err := companies.CreateCompanyWithScope(fmt.Sprintf("acme-%d", stamp), "",
 		[]ScopeInput{{Value: root}}, "test")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("create company: %d scope rules added, validation errors %v: %v", scopeResult.Added, scopeResult.ValidationErrors, err)
 	}
 	t.Cleanup(func() { cleanupErr(t, "company", companies.DeleteCompany(companyID)) })
 
@@ -27,7 +28,7 @@ func TestAddAgentScopeUnderDeclaredCompanyIsNotExpansion(t *testing.T) {
 	}
 	t.Cleanup(func() { cleanupErr(t, "task", d.DeleteTask(task.ID)) })
 
-	if _, err := assets.AddAgentScope(task.ID, "company", fmt.Sprint(companyID), "declared", "manual"); err != nil {
+	if _, err := assets.AddAgentScope(task.ID, "company", strconv.FormatInt(companyID, 10), "declared", "manual"); err != nil {
 		t.Fatal(err)
 	}
 

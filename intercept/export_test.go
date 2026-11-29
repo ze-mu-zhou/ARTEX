@@ -14,6 +14,7 @@ type DialGate struct {
 }
 
 func NewDialGate(t *testing.T) *DialGate {
+	t.Helper()
 	g, rec := dialGate(t)
 	return &DialGate{g: g, rec: rec}
 }

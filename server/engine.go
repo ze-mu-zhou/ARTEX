@@ -5,18 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // isFKViolation reports whether err is a Postgres foreign-key violation (SQLSTATE
@@ -29,8 +31,7 @@ func isFKViolation(err error) bool {
 // dropReason classifies why an activity write was dropped, so the log can be
 // grouped/analysed by cause rather than by raw error text.
 func dropReason(err error) string {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case "23503":
 			return "fk_violation(23503, parent exploration does not exist)"
@@ -41,15 +42,6 @@ func dropReason(err error) string {
 		}
 	}
 	return "write_error"
-}
-
-// bumpDrop increments and returns the running count of dropped (unpersistable)
-// activity records for a task. Concurrent planner + worker emits race here, so the
-// counter is an atomic behind sync.Map. The count in the log shows loss scale at a
-// glance instead of forcing a grep-and-count.
-func (e *Engine) bumpDrop(taskID string) int64 {
-	v, _ := e.dropCnt.LoadOrStore(taskID, new(int64))
-	return atomic.AddInt64(v.(*int64), 1)
 }
 
 // preview collapses newlines and trims s to a short rune-safe snippet for one-line
@@ -163,6 +155,19 @@ type Engine struct {
 	readiness func() bool
 }
 
+// bumpDrop increments and returns the running count of dropped (unpersistable)
+// activity records for a task. Concurrent planner + worker emits race here, so the
+// counter is an atomic behind sync.Map. The count in the log shows loss scale at a
+// glance instead of forcing a grep-and-count.
+func (e *Engine) bumpDrop(taskID string) int64 {
+	v, _ := e.dropCnt.LoadOrStore(taskID, new(int64))
+	p, ok := v.(*int64)
+	if !ok {
+		return 0
+	}
+	return atomic.AddInt64(p, 1)
+}
+
 type taskRuntime struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -178,7 +183,8 @@ type workExecution struct {
 // nextPlannerRound returns the next planner round number for a task (1-based).
 func (e *Engine) nextPlannerRound(taskID string) int {
 	v, _ := e.plannerRound.LoadOrStore(taskID, 0)
-	n := v.(int) + 1
+	cur, _ := v.(int)
+	n := cur + 1
 	e.plannerRound.Store(taskID, n)
 	return n
 }
@@ -202,7 +208,7 @@ func (e *Engine) BeginDelete(taskID string) bool {
 	}
 	e.paused.Store(taskID, true)
 	e.deleteMu.Unlock()
-	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.cancelExec(taskID, agent.ErrAbortTaskDeleted)
 	return true
 }
 
@@ -257,7 +263,7 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 // Wait blocks until the task goroutines registered at the moment of the call,
 // and every admitted task operation, have finished, or until ctx ends. It
 // refuses new registrations and new beginTaskOperation calls first. Goroutines
-// that were already running are cancelled with AbortShutdown. That cancel does
+// that were already running are cancelled with ErrAbortShutdown. That cancel does
 // not write a terminal task status, and an in-flight intent claim stays running
 // so the next start can reset it to open. Detached chat runs are not in a task
 // WaitGroup; they are counted in inflight and Wait stays until they return.
@@ -273,7 +279,7 @@ func (e *Engine) Wait(ctx context.Context) error {
 			continue
 		}
 		if rt.cancel != nil {
-			rt.cancel(agent.AbortShutdown)
+			rt.cancel(agent.ErrAbortShutdown)
 		}
 		groups = append(groups, &rt.wg)
 	}
@@ -317,11 +323,11 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleting.Store(taskID, true)
 	e.deleteMu.Unlock()
 
-	e.cancelExec(taskID, agent.AbortTaskDeleted)
+	e.cancelExec(taskID, agent.ErrAbortTaskDeleted)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]
 	if rt != nil {
-		rt.cancel(agent.AbortTaskDeleted)
+		rt.cancel(agent.ErrAbortTaskDeleted)
 	}
 	e.runtimeMu.Unlock()
 	if rt != nil {
@@ -330,7 +336,7 @@ func (e *Engine) StopTask(taskID string) {
 
 	e.execMu.Lock()
 	if cancel := e.execCancel[taskID]; cancel != nil {
-		cancel(agent.AbortTaskDeleted)
+		cancel(agent.ErrAbortTaskDeleted)
 	}
 	delete(e.execCancel, taskID)
 	delete(e.execCtx, taskID)
@@ -396,7 +402,7 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 	if e.IsPaused(taskID) {
 		// never hand out a live context while paused (guards the claim→Execute race)
 		c, cancel := context.WithCancelCause(parent)
-		cancel(agent.AbortPausedRaceGuard)
+		cancel(agent.ErrAbortPausedRaceGuard)
 		return c
 	}
 	if c := e.execCtx[taskID]; c != nil && c.Err() == nil {
@@ -411,7 +417,8 @@ func (e *Engine) execContextFor(parent context.Context, taskID string) context.C
 // IsPaused reports whether a task is user-paused.
 func (e *Engine) IsPaused(taskID string) bool {
 	v, ok := e.paused.Load(taskID)
-	return ok && v.(bool)
+	paused, okBool := v.(bool)
+	return ok && okBool && paused
 }
 
 // Started reports whether the engine loops are running for a task.
@@ -424,23 +431,25 @@ func (e *Engine) Started(taskID string) bool {
 // task (0 if none yet).
 func (e *Engine) LastActivity(taskID string) int64 {
 	if v, ok := e.lastAct.Load(taskID); ok {
-		return v.(int64)
+		ts, _ := v.(int64)
+		return ts
 	}
 	return 0
 }
 
-// BeginLLMCall/EndLLMCall track actual provider calls separately from the
+// BeginLLMCall records the start of a provider call separately from the
 // scheduler's task-operation counter. A task can have live loops while all of
 // them are waiting for a trigger; that state must remain idle in the UI.
 func (e *Engine) BeginLLMCall(taskID string) {
 	v, _ := e.llmCalls.LoadOrStore(taskID, new(int64))
-	atomic.AddInt64(v.(*int64), 1)
+	if p, ok := v.(*int64); ok {
+		atomic.AddInt64(p, 1)
+	}
 }
 
 func (e *Engine) EndLLMCall(taskID string) {
 	if v, ok := e.llmCalls.Load(taskID); ok {
-		p := v.(*int64)
-		if atomic.AddInt64(p, -1) <= 0 {
+		if p, ok := v.(*int64); ok && atomic.AddInt64(p, -1) <= 0 {
 			atomic.StoreInt64(p, 0)
 		}
 	}
@@ -448,7 +457,9 @@ func (e *Engine) EndLLMCall(taskID string) {
 
 func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 	if v, ok := e.llmCalls.Load(taskID); ok {
-		return atomic.LoadInt64(v.(*int64))
+		if p, ok := v.(*int64); ok {
+			return atomic.LoadInt64(p)
+		}
 	}
 	return 0
 }
@@ -478,7 +489,7 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	if run != nil {
 		delete(e.work, intentID)
 		action = run.action
-		run.cancel(agent.AbortWorkFinished) // release resources (no-op if already cancelled)
+		run.cancel(agent.ErrAbortWorkFinished) // release resources (no-op if already cancelled)
 	}
 	e.workMu.Unlock()
 	e.steerMu.Lock()
@@ -497,8 +508,8 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 	return e.ControlWorkWithCause(ctx, intentID, action, nil)
 }
 
-// ControlWorkWithCause requests a pause/cancel with an optional explicit AbortCause
-// (e.g. agent.AbortOperatorHandoff for ask_operator pauses).
+// ControlWorkWithCause requests a pause/cancel with an optional explicit AbortCauseError
+// (e.g. agent.ErrAbortOperatorHandoff for ask_operator pauses).
 func (e *Engine) ControlWorkWithCause(ctx context.Context, intentID int64, action string, customCause error) error {
 	if action != "pause" && action != "cancel" {
 		return fmt.Errorf("unsupported work action %q", action)
@@ -520,9 +531,9 @@ func (e *Engine) ControlWorkWithCause(ctx context.Context, intentID int64, actio
 	done := run.done
 	cause := customCause
 	if cause == nil {
-		cause = error(agent.AbortWorkPausedByUser)
+		cause = error(agent.ErrAbortWorkPausedByUser)
 		if action == "cancel" {
-			cause = agent.AbortWorkCancelledByUser
+			cause = agent.ErrAbortWorkCancelledByUser
 		}
 	}
 	run.cancel(cause)
@@ -559,7 +570,7 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 // re-plans — no kill. Errors if no work is currently running that intent.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
 	if strings.TrimSpace(msg) == "" {
-		return fmt.Errorf("steering message must not be empty")
+		return errors.New("steering message must not be empty")
 	}
 	e.workMu.Lock()
 	running := e.work[intentID] != nil
@@ -635,8 +646,7 @@ const emptyTurnNudge = "[Idle-turn reminder] Your last turn produced only thinki
 // isThinkingOnlyTurn reports whether the latest assistant turn produced neither
 // text nor a tool call — i.e. the model spent the whole round thinking.
 func isThinkingOnlyTurn(messages []llm.Message) bool {
-	for i := len(messages) - 1; i >= 0; i-- {
-		m := messages[i]
+	for _, m := range slices.Backward(messages) {
 		if m.Role != llm.RoleAssistant {
 			continue
 		}
@@ -709,7 +719,7 @@ func (e *Engine) KillWork(intentID int64) error {
 	if run == nil {
 		return fmt.Errorf("intent %d currently has no running work (it may have finished or was never claimed)", intentID)
 	}
-	run.cancel(agent.AbortKilledByPlanner)
+	run.cancel(agent.ErrAbortKilledByPlanner)
 	return nil
 }
 
@@ -864,7 +874,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.claimSweepLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		name := fmt.Sprintf("work#%d", i+1)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
@@ -882,10 +892,9 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 // plannerHeartbeatInterval parses a task's planner heartbeat interval.
 // db.CreateTask already normalizes it (anything below 600 is raised to 600); this is one more safety net against abnormal in-memory values.
 func plannerHeartbeatInterval(t *Task) time.Duration {
-	sec := t.PlanHeartbeatSeconds
-	if sec < db.MinPlanHeartbeatSeconds { // floor = default = 600 (10min)
-		sec = db.MinPlanHeartbeatSeconds
-	}
+	sec := max(t.PlanHeartbeatSeconds,
+		// floor = default = 600 (10min)
+		db.MinPlanHeartbeatSeconds)
 	return time.Duration(sec) * time.Second
 }
 
@@ -1043,7 +1052,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			// Task judged complete → cancel the running workers at once: whatever their
 			// in-flight intents produce no longer matters. The next worker-loop pass claims
 			// nothing new at the terminal gate; the cancelled ones take the "task completed" branch below and end up stopped (not blocked).
-			e.cancelExec(t.ID, agent.AbortGoalMet)
+			e.cancelExec(t.ID, agent.ErrAbortGoalMet)
 		default:
 			log.Printf("[planner] task %s planning finished", t.ID)
 		}
@@ -1103,7 +1112,7 @@ func (e *Engine) claimSweepLoop(ctx context.Context, t *Task) {
 // startClaimHeartbeat renews an intent claim every interval while its worker is
 // busy. A heartbeat rejected with db.ErrIntentClaimLost means the claim expired
 // and another worker took the intent over: the run is cancelled with
-// AbortWorkClaimLost so the stale worker stops. Any other store error is logged
+// ErrAbortWorkClaimLost so the stale worker stops. Any other store error is logged
 // and retried on the next tick; the claim survives until db.IntentClaimTTL
 // passes without a heartbeat. stop blocks until the heartbeat has ended.
 func startClaimHeartbeat(store *db.ExplorationStore, interval time.Duration, label string, intentID int64, token string, cancel context.CancelCauseFunc) (stop func()) {
@@ -1121,7 +1130,7 @@ func startClaimHeartbeat(store *db.ExplorationStore, interval time.Duration, lab
 			err := store.HeartbeatIntentClaim(intentID, token)
 			if errors.Is(err, db.ErrIntentClaimLost) {
 				log.Printf("[worker %s] intent #%d heartbeat rejected, cancelling this run: %v", label, intentID, err)
-				cancel(agent.AbortWorkClaimLost)
+				cancel(agent.ErrAbortWorkClaimLost)
 				return
 			}
 			if err != nil {
@@ -1330,9 +1339,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// still settles the stopped run into a recoverable state.
 	if action == "" {
 		switch {
-		case errors.Is(workCause, agent.AbortWorkPausedByUser), errors.Is(workCause, agent.AbortOperatorHandoff):
+		case errors.Is(workCause, agent.ErrAbortWorkPausedByUser), errors.Is(workCause, agent.ErrAbortOperatorHandoff):
 			action = "pause"
-		case errors.Is(workCause, agent.AbortWorkCancelledByUser):
+		case errors.Is(workCause, agent.ErrAbortWorkCancelledByUser):
 			action = "cancel"
 		}
 	}
@@ -1364,12 +1373,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// The heartbeat was rejected: the claim expired and another worker took the
 	// intent over. This run's result is void and the intent state is not ours to
 	// write (the fence would reject every write below).
-	if errors.Is(workCause, agent.AbortWorkClaimLost) {
+	if errors.Is(workCause, agent.ErrAbortWorkClaimLost) {
 		log.Printf("[worker %s] task %s intent #%d claim lost to another worker, result discarded", name, t.ID, intent.ID)
 		return true
 	}
 	if errors.Is(err, agent.ErrSweepLoopDetected) || errors.Is(workCause, agent.ErrSweepLoopDetected) {
-		workCancel(agent.AbortOperatorHandoff)
+		workCancel(agent.ErrAbortOperatorHandoff)
 		e.emitSweepLoopOperatorHandoff(t, name, intent.ID)
 		if perr := t.Store.SettleIntentClaim(intent.ID, token, "paused"); perr != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to pause after sweep loop: %v", name, t.ID, intent.ID, perr)
@@ -1379,7 +1388,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		return true
 	}
 	if errors.Is(err, agent.ErrPollLoopDetected) || errors.Is(workCause, agent.ErrPollLoopDetected) {
-		workCancel(agent.AbortOperatorHandoff)
+		workCancel(agent.ErrAbortOperatorHandoff)
 		e.emitPollLoopOperatorHandoff(t, name, intent.ID)
 		if perr := t.Store.SettleIntentClaim(intent.ID, token, "paused"); perr != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to pause after poll loop: %v", name, t.ID, intent.ID, perr)
@@ -1416,10 +1425,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		e.touch(t.ID)
 		return true
 	}
-	// Process shutdown cancels the task context. Leave the claim running: AbortShutdown
+	// Process shutdown cancels the task context. Leave the claim running: ErrAbortShutdown
 	// says restart resets leftover running intents to open. Settling done or blocked
 	// here would make that reset miss the intent, so the task would resume without it.
-	if ectx.Err() != nil && errors.Is(context.Cause(ectx), agent.AbortShutdown) {
+	if ectx.Err() != nil && errors.Is(context.Cause(ectx), agent.ErrAbortShutdown) {
 		log.Printf("[worker %s] task %s intent #%d shutdown: leaving the claim running", name, t.ID, intent.ID)
 		return true
 	}
@@ -1481,7 +1490,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // be started; the intent is left untouched in that case.
 func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
 	if !e.beginTaskOperation(t.ID) {
-		return fmt.Errorf("task is not accepting work")
+		return errors.New("task is not accepting work")
 	}
 	release := true
 	defer func() {
@@ -1491,14 +1500,14 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	}()
 	_, worker := e.snapshotFor(t)
 	if worker == nil {
-		return fmt.Errorf("worker not ready yet")
+		return errors.New("worker not ready yet")
 	}
 	node, err := t.Store.GetNode(intentID)
 	if err != nil {
 		return err
 	}
 	if node == nil || node.Kind != db.KindIntent {
-		return fmt.Errorf("intent not found")
+		return errors.New("intent not found")
 	}
 	token, err := t.Store.ClaimPausedIntentToken(intentID)
 	if err != nil {
@@ -1523,7 +1532,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 }
 
 func taskExecutionPaused(cause error) bool {
-	var abort *agent.AbortCause
+	var abort *agent.AbortCauseError
 	if !errors.As(cause, &abort) {
 		return false
 	}
@@ -1567,26 +1576,17 @@ func (e *Engine) statefulGuardForTask() *intercept.StatefulTargetGuard {
 
 func (e *Engine) emitPollLoopOperatorHandoff(t *Task, workerName string, intentID int64) {
 	q := "Repeated identical read-only polls detected (target state appears unchanged or waiting for an external reset). Please reset/restart the instance and reply with the new base URL or instructions to continue."
-	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
-	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
-	act.NodeID = &intentID
-	act.Worker = workerName
-	act.IsError = false
-	e.emitActivity(t, act)
-	e.emitActivity(t, db.Activity{
-		NodeID:  &intentID,
-		Worker:  workerName,
-		Kind:    "result",
-		IsError: false,
-		Summary: "(paused for operator input: " + agent.AbortOperatorHandoff.Short + "; waiting for operator reply)",
-		Detail:  agent.AbortOperatorHandoff.Text,
-	})
+	e.emitOperatorHandoff(t, workerName, intentID, q, "waiting for operator reply")
 }
 
 func (e *Engine) emitSweepLoopOperatorHandoff(t *Task, workerName string, intentID int64) {
 	q := "Value sweep loop detected: repeated probes returned identical HTTP responses across different inputs and a gate_constant fact was recorded. Please verify target state or supply new credentials/instructions, or let the planner switch hypothesis class."
-	text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
-	act := askOperatorActivity(text, nil, targetDerivedHosts(q, goalTargets(t.Goal)))
+	e.emitOperatorHandoff(t, workerName, intentID, q, "gate_constant recorded — awaiting planner/operator pivot")
+}
+
+func (e *Engine) emitOperatorHandoff(t *Task, workerName string, intentID int64, question, reason string) {
+	text := "OPERATOR INPUT REQUESTED: " + question + " (this intent is pausing; reply here to resume it with your answer)"
+	act := askOperatorActivity(text, nil, targetDerivedHosts(question, goalTargets(t.Goal)))
 	act.NodeID = &intentID
 	act.Worker = workerName
 	act.IsError = false
@@ -1596,7 +1596,7 @@ func (e *Engine) emitSweepLoopOperatorHandoff(t *Task, workerName string, intent
 		Worker:  workerName,
 		Kind:    "result",
 		IsError: false,
-		Summary: "(paused for operator input: " + agent.AbortOperatorHandoff.Short + "; gate_constant recorded — awaiting planner/operator pivot)",
-		Detail:  agent.AbortOperatorHandoff.Text,
+		Summary: "(paused for operator input: " + agent.ErrAbortOperatorHandoff.Short + "; " + reason + ")",
+		Detail:  agent.ErrAbortOperatorHandoff.Text,
 	})
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -68,7 +69,7 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		return TaskCredential{}, err
 	}
 	var c TaskCredential
-	err = d.QueryRow(`
+	err = d.QueryRowContext(context.Background(), `
 		INSERT INTO task_credentials (task_id, domain, username, password, source, note)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (task_id, domain, username) DO UPDATE
@@ -86,13 +87,13 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 // TaskCredentials lists a task's credentials, oldest first (the user-declared
 // ones keep their position ahead of agent-discovered ones).
 func (d *DB) TaskCredentials(taskID int64) ([]TaskCredential, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 		SELECT id, task_id, domain, username, password, source, note, created_at, updated_at
 		FROM task_credentials WHERE task_id = $1 ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []TaskCredential
 	for rows.Next() {
 		var c TaskCredential
@@ -110,11 +111,15 @@ func (d *DB) TaskCredentials(taskID int64) ([]TaskCredential, error) {
 // DeleteTaskCredential removes one entry; taskID scopes the delete so a stale
 // request cannot cross tasks.
 func (d *DB) DeleteTaskCredential(taskID, id int64) error {
-	tag, err := d.Exec(`DELETE FROM task_credentials WHERE id = $1 AND task_id = $2`, id, taskID)
+	tag, err := d.ExecContext(context.Background(), `DELETE FROM task_credentials WHERE id = $1 AND task_id = $2`, id, taskID)
 	if err != nil {
 		return err
 	}
-	if n, _ := tag.RowsAffected(); n == 0 {
+	n, err := tag.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return errors.New("credential not found")
 	}
 	return nil

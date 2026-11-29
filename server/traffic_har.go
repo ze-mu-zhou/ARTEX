@@ -42,8 +42,7 @@ func (s *Server) importTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, err := io.ReadAll(body)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, "HAR payload exceeds 32 MiB limit")
 			return
 		}
@@ -85,12 +84,13 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="artex-traffic.har"`)
-	w.Header().Set("X-ARTEX-HAR-Truncated", strconv.FormatBool(meta.Truncated))
-	w.Header().Set("X-ARTEX-HAR-Exported", strconv.Itoa(meta.Exported))
-	w.Header().Set("X-ARTEX-HAR-Matched", strconv.Itoa(meta.TotalMatched))
+	w.Header().Set("X-Artex-Har-Truncated", strconv.FormatBool(meta.Truncated))
+	w.Header().Set("X-Artex-Har-Exported", strconv.Itoa(meta.Exported))
+	w.Header().Set("X-Artex-Har-Matched", strconv.Itoa(meta.TotalMatched))
 	if meta.Truncated {
-		w.Header().Set("X-ARTEX-HAR-Truncated-Reason", meta.TruncatedReason)
+		w.Header().Set("X-Artex-Har-Truncated-Reason", meta.TruncatedReason)
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
+	_, err = w.Write(payload)
+	logIgnoredErr("write HAR download", err)
 }

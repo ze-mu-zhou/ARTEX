@@ -14,11 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 type retestProvider struct {
@@ -48,7 +49,7 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: td, tasks: map[string]*Task{}},
 		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
-	if err := s.seedFindingRetester(); err != nil {
+	if err := s.seedFindingRetester(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	fid, err := pg.AddFinding(0, 0, "retest-server", "retest test", "high", "summary", "original proof", "worker", nil)
@@ -321,7 +322,7 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 	if _, err := s.m.pg.SavePrompt(a.ID, "customized retest prompt", "test", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.seedFindingRetester(); err != nil {
+	if err := s.seedFindingRetester(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var prompt string

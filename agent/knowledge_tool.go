@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/Autumn-27/artex/knowledge"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/knowledge"
 )
 
 // knowledgeLookup is a read-only taxonomy lookup shared by the planner and the
@@ -29,7 +30,7 @@ func knowledgeLookupRun(_ context.Context, in json.RawMessage) (actool.Result, e
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(in, &a); err != nil {
-		return actool.Errorf("invalid input: " + err.Error()), nil
+		return toolFailure("invalid input: " + err.Error())
 	}
 	pack, err := knowledge.Default()
 	if err != nil {

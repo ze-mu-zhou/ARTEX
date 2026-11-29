@@ -12,11 +12,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
@@ -48,7 +49,7 @@ func (s *Server) wireInterceptReviewer() {
 		}
 		v := intercept.ParseVerdict(text)
 		if v.Action == "" {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("invalid model verdict format: it must contain the decision, actual action, consequence if successful, and matched rule")
+			return intercept.Decision{ProfileID: profileID}, errors.New("invalid model verdict format: it must contain the decision, actual action, consequence if successful, and matched rule")
 		}
 		return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
 	})
@@ -76,7 +77,7 @@ func (s *Server) judgeProvider(profileID int64) (llm.Provider, int64, error) {
 		}
 	}
 	if profileID == 0 {
-		return nil, 0, fmt.Errorf("no usable judge model is configured")
+		return nil, 0, errors.New("no usable judge model is configured")
 	}
 	prov, _, ok := s.providerForProfile(profileID)
 	if !ok {
@@ -235,6 +236,7 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 // keeps every existing JSON field; the score is computed on read, never stored.
 type interceptPendingDTO struct {
 	db.InterceptPending
+
 	Risk intercept.RiskReport `json:"risk"`
 }
 
@@ -361,17 +363,17 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	switch filter.Status {
 	case "", "pending", "allowed", "denied", "timeout":
 	default:
-		return filter, fmt.Errorf("status must be pending, allowed, denied or timeout")
+		return filter, errors.New("status must be pending, allowed, denied or timeout")
 	}
 	switch filter.DecisionSource {
 	case "", "model", "rule", "target", "unknown":
 	default:
-		return filter, fmt.Errorf("decision_source must be model, rule, target or unknown")
+		return filter, errors.New("decision_source must be model, rule, target or unknown")
 	}
 	switch filter.DecidedBy {
 	case "", "human", "rule", "model", "system":
 	default:
-		return filter, fmt.Errorf("decided_by must be human, rule, model or system")
+		return filter, errors.New("decided_by must be human, rule, model or system")
 	}
 	return filter, nil
 }
@@ -519,7 +521,11 @@ func (s *Server) interceptAlwaysAllow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	pattern, _ := json.Marshal(prefix)
+	pattern, err := json.Marshal(prefix)
+	if err != nil {
+		writeErr(w, 500, "could not encode approval prefix")
+		return
+	}
 	rules, err := pg.ListInterceptRules()
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -786,18 +792,18 @@ type interceptRuleReq struct {
 
 func validateInterceptRuleReq(req interceptRuleReq) error {
 	if req.Name == "" {
-		return fmt.Errorf("name cannot be empty")
+		return errors.New("name cannot be empty")
 	}
 	switch req.MatchTarget {
 	case "tool_name", "tool_input":
 	default:
-		return fmt.Errorf("match_target must be tool_name or tool_input")
+		return errors.New("match_target must be tool_name or tool_input")
 	}
 	switch req.MatchType {
 	case "string", "regex":
 	case "argv":
 		if req.MatchTarget != "tool_input" {
-			return fmt.Errorf("an argv rule matches tool_input (the Bash command)")
+			return errors.New("an argv rule matches tool_input (the Bash command)")
 		}
 		tokens, err := intercept.ParseArgvPattern(req.Pattern)
 		if err != nil {
@@ -809,15 +815,15 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 			}
 		}
 	default:
-		return fmt.Errorf("match_type must be string, regex or argv")
+		return errors.New("match_type must be string, regex or argv")
 	}
 	if req.Pattern == "" {
-		return fmt.Errorf("pattern cannot be empty")
+		return errors.New("pattern cannot be empty")
 	}
 	switch req.Action {
 	case "allow", "deny", "ask":
 	default:
-		return fmt.Errorf("action must be allow, deny or ask")
+		return errors.New("action must be allow, deny or ask")
 	}
 	if req.MatchType == "regex" {
 		if _, err := regexp.Compile(req.Pattern); err != nil {
@@ -850,6 +856,7 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 	// derived here so the UI never parses the command.
 	out := struct {
 		*db.InterceptDetail
+
 		AlwaysAllowPrefix string `json:"always_allow_prefix,omitempty"`
 	}{InterceptDetail: detail}
 	if detail.Status == "pending" {

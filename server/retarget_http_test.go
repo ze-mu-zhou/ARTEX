@@ -52,7 +52,7 @@ func TestRetargetTaskHTTPHandler(t *testing.T) {
 	}
 
 	// 1. Unauthenticated request must be rejected with 401.
-	req401 := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/retarget", bytes.NewBufferString(`{"old_host":"old.example.test","new_base_url":"https://new.example.test"}`))
+	req401 := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/retarget", bytes.NewBufferString(`{"old_host":"old.example.test","new_base_url":"https://new.example.test"}`))
 	req401.Header.Set("Content-Type", "application/json")
 	rec401 := httptest.NewRecorder()
 	h.ServeHTTP(rec401, req401)
@@ -66,7 +66,7 @@ func TestRetargetTaskHTTPHandler(t *testing.T) {
 		`{"old_host":"old.example.test","new_base_url":"not-a-url"}`,
 		`{"old_host":"","new_base_url":"https://new.example.test"}`,
 	} {
-		req400 := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/retarget", bytes.NewBufferString(badBody))
+		req400 := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/retarget", bytes.NewBufferString(badBody))
 		req400.Header.Set("Content-Type", "application/json")
 		req400.Header.Set("Authorization", "Bearer "+tok)
 		rec400 := httptest.NewRecorder()
@@ -77,7 +77,7 @@ func TestRetargetTaskHTTPHandler(t *testing.T) {
 	}
 
 	// 3. Unknown task returns 404.
-	req404 := httptest.NewRequest("POST", "/api/tasks/999999/retarget", bytes.NewBufferString(`{"old_host":"old.example.test","new_base_url":"https://new.example.test"}`))
+	req404 := httptest.NewRequest(http.MethodPost, "/api/tasks/999999/retarget", bytes.NewBufferString(`{"old_host":"old.example.test","new_base_url":"https://new.example.test"}`))
 	req404.Header.Set("Content-Type", "application/json")
 	req404.Header.Set("Authorization", "Bearer "+tok)
 	rec404 := httptest.NewRecorder()
@@ -87,7 +87,7 @@ func TestRetargetTaskHTTPHandler(t *testing.T) {
 	}
 
 	// 4. Valid retarget updates goal, constraints, stale intent, and returns 200 JSON.
-	req200 := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/retarget", bytes.NewBufferString(`{"old_host":"old.example.test","new_base_url":"https://new.example.test:8443"}`))
+	req200 := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/retarget", bytes.NewBufferString(`{"old_host":"old.example.test","new_base_url":"https://new.example.test:8443"}`))
 	req200.Header.Set("Content-Type", "application/json")
 	req200.Header.Set("Authorization", "Bearer "+tok)
 	rec200 := httptest.NewRecorder()

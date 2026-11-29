@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +15,7 @@ func TestSkillTools(t *testing.T) {
 	s := &Server{skillDir: dir}
 
 	// create_skill writes a spec-compliant SKILL.md.
-	in, _ := json.Marshal(map[string]any{
+	in := mustJSON(map[string]any{
 		"name": "my-skill", "description": "does X", "instructions": "## do\n1. a",
 	})
 	res, err := s.toolCreateSkill().Call(context.Background(), in, nil)
@@ -37,13 +36,13 @@ func TestSkillTools(t *testing.T) {
 	}
 
 	// invalid name rejected.
-	bad, _ := json.Marshal(map[string]any{"name": "Bad Name", "description": "x"})
+	bad := mustJSON(map[string]any{"name": "Bad Name", "description": "x"})
 	if r, _ := s.toolCreateSkill().Call(context.Background(), bad, nil); !r.IsError {
 		t.Fatal("invalid skill name should error")
 	}
 
 	// update_skill_file writes a nested script; path traversal is rejected.
-	up, _ := json.Marshal(map[string]any{"name": "my-skill", "file": "scripts/run.py", "content": "print(1)"})
+	up := mustJSON(map[string]any{"name": "my-skill", "file": "scripts/run.py", "content": "print(1)"})
 	if r, err := s.toolUpdateSkillFile().Call(context.Background(), up, nil); err != nil || r.IsError {
 		t.Fatalf("update_skill_file: err=%v result=%+v", err, r)
 	}
@@ -51,7 +50,7 @@ func TestSkillTools(t *testing.T) {
 	if err != nil || string(got) != "print(1)" {
 		t.Fatalf("nested file not written: %v %q", err, got)
 	}
-	evil, _ := json.Marshal(map[string]any{"name": "my-skill", "file": "../escape.txt", "content": "x"})
+	evil := mustJSON(map[string]any{"name": "my-skill", "file": "../escape.txt", "content": "x"})
 	if r, _ := s.toolUpdateSkillFile().Call(context.Background(), evil, nil); !r.IsError {
 		t.Fatal("path traversal should be rejected")
 	}

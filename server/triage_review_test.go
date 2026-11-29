@@ -40,15 +40,15 @@ func TestTriageSettingsValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	clear := func() {
+	reset := func() {
 		for _, k := range []string{settingTriageProfile, settingTriageMinConfidence} {
 			if _, err := m.pg.Exec(`DELETE FROM settings WHERE key=$1`, k); err != nil {
 				t.Error(err)
 			}
 		}
 	}
-	clear()
-	defer clear()
+	reset()
+	defer reset()
 
 	pid, err := m.pg.SaveProfile(&db.LLMProfile{Name: "triage-test", Format: "openai",
 		BaseURL: "http://127.0.0.1:8099/v1", Model: "pplx-decider", APIKey: "sk-test"})
@@ -101,7 +101,7 @@ func TestTriageSettingsValidation(t *testing.T) {
 		t.Fatalf("PUT triage_profile_id=0: %d, want 200", code)
 	}
 	var got map[string]any
-	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/settings", http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)

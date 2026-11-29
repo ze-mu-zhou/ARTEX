@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"strings"
 )
 
@@ -113,83 +114,8 @@ const agentCredentialSource = "agent"
 // of agent origin in their own frame. Pure: it reads only data and never modifies
 // it. Empty on a marshal error.
 func renderOverviewSections(data map[string]any, env dataEnvelope) string {
-	operator := map[string]any{}
-	rest := map[string]any{}
-	derived := map[string]any{}
-	var agentHints []map[string]any
-	var agentCreds []map[string]any
-	for k, v := range data {
-		switch k {
-		case "task", "goals":
-			operator[k] = v
-		case "hints":
-			hs, _ := v.([]map[string]any)
-			own := make([]map[string]any, 0, len(hs))
-			for _, h := range hs {
-				if h["origin"] == operatorHintOrigin {
-					own = append(own, h)
-				} else {
-					agentHints = append(agentHints, h)
-				}
-			}
-			operator[k] = own
-		case "stagnation_warning":
-			derived[k] = v
-		case "task_credentials":
-			cs, _ := v.([]map[string]any)
-			own := make([]map[string]any, 0, len(cs))
-			for _, c := range cs {
-				if c["source"] == agentCredentialSource {
-					agentCreds = append(agentCreds, c)
-				} else {
-					own = append(own, c)
-				}
-			}
-			if len(own) > 0 {
-				rest[k] = own
-			}
-		default:
-			rest[k] = v
-		}
-	}
-	for _, k := range overviewDerivedFields {
-		if v, ok := rest[k]; ok {
-			derived[k] = v
-			delete(rest, k)
-		}
-	}
-	// The intent lists stay structured in the plain JSON, but their summaries are
-	// planner-written text and move into one frame.
-	summaries := map[string]any{}
-	for _, k := range intentSummaryKeys {
-		entries, ok := rest[k].([]map[string]any)
-		if !ok {
-			continue
-		}
-		plain := make([]map[string]any, 0, len(entries))
-		framed := make([]map[string]any, 0, len(entries))
-		for _, m := range entries {
-			copied := make(map[string]any, len(m))
-			for key, v := range m {
-				copied[key] = v
-			}
-			if sm, ok := copied["summary"]; ok {
-				entry := map[string]any{"id": copied["id"], "summary": sm}
-				for _, extra := range []string{"source_task_id", "inherited"} {
-					if v, ok := copied[extra]; ok {
-						entry[extra] = v
-					}
-				}
-				framed = append(framed, entry)
-				delete(copied, "summary")
-			}
-			plain = append(plain, copied)
-		}
-		rest[k] = plain
-		if len(framed) > 0 {
-			summaries[k] = framed
-		}
-	}
+	operator, rest, derived := splitOverviewFields(data)
+	summaries := extractIntentSummaries(rest)
 	var b strings.Builder
 	for _, sec := range []struct {
 		head string
@@ -214,16 +140,10 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		b.WriteString(env.wrap("intent_summaries", string(js)))
 	}
 	fields := append([]string(nil), overviewDerivedFields...)
-	if _, ok := derived["stagnation_warning"]; ok {
-		fields = append(fields, "stagnation_warning")
-	}
-	if len(agentHints) > 0 {
-		derived["agent_hints"] = agentHints
-		fields = append(fields, "agent_hints")
-	}
-	if len(agentCreds) > 0 {
-		derived["agent_credentials"] = agentCreds
-		fields = append(fields, "agent_credentials")
+	for _, k := range []string{"stagnation_warning", "agent_hints", "agent_credentials"} {
+		if _, ok := derived[k]; ok {
+			fields = append(fields, k)
+		}
 	}
 	for _, k := range fields {
 		v, ok := derived[k]
@@ -238,4 +158,91 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		b.WriteString(env.wrap(k, string(js)))
 	}
 	return b.String()
+}
+
+func splitOverviewRows(value any, field, match string) (matched, other []map[string]any) {
+	rows, ok := value.([]map[string]any)
+	if !ok {
+		return []map[string]any{}, nil
+	}
+	matched = make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		if row[field] == match {
+			matched = append(matched, row)
+		} else {
+			other = append(other, row)
+		}
+	}
+	return matched, other
+}
+
+func splitOverviewFields(data map[string]any) (operator, rest, derived map[string]any) {
+	operator = map[string]any{}
+	rest = map[string]any{}
+	derived = map[string]any{}
+	for k, v := range data {
+		switch k {
+		case "task", "goals":
+			operator[k] = v
+		case "hints":
+			own, others := splitOverviewRows(v, "origin", operatorHintOrigin)
+			operator[k] = own
+			if len(others) > 0 {
+				derived["agent_hints"] = others
+			}
+		case "stagnation_warning":
+			derived[k] = v
+		case "task_credentials":
+			agentCreds, own := splitOverviewRows(v, "source", agentCredentialSource)
+			if len(agentCreds) > 0 {
+				derived["agent_credentials"] = agentCreds
+			}
+			if len(own) > 0 {
+				rest[k] = own
+			}
+		default:
+			rest[k] = v
+		}
+	}
+	for _, k := range overviewDerivedFields {
+		if v, ok := rest[k]; ok {
+			derived[k] = v
+			delete(rest, k)
+		}
+	}
+	return operator, rest, derived
+}
+
+func extractIntentSummaries(rest map[string]any) map[string]any {
+	// The intent lists stay structured in the plain JSON, but their summaries are
+	// planner-written text and move into one frame.
+	summaries := map[string]any{}
+	for _, k := range intentSummaryKeys {
+		entries, ok := rest[k].([]map[string]any)
+		if !ok {
+			continue
+		}
+		plain := make([]map[string]any, 0, len(entries))
+		framed := make([]map[string]any, 0, len(entries))
+		for _, m := range entries {
+			copied := make(map[string]any, len(m))
+			maps.Copy(copied, m)
+			if sm, ok := copied["summary"]; ok {
+				entry := map[string]any{"id": copied["id"], "summary": sm}
+				for _, extra := range []string{"source_task_id", "inherited"} {
+					if v, ok := copied[extra]; ok {
+						entry[extra] = v
+					}
+				}
+				framed = append(framed, entry)
+				delete(copied, "summary")
+			}
+			plain = append(plain, copied)
+		}
+		rest[k] = plain
+		if len(framed) > 0 {
+			summaries[k] = framed
+		}
+	}
+	return summaries
 }

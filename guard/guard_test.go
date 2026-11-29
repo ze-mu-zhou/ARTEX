@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/norma/hook"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/hook"
 )
 
 // A guard with no interceptor no longer hard-blocks anything: destructive/exfil
@@ -21,7 +21,10 @@ func TestPreToolUsePassthrough(t *testing.T) {
 	g := New()
 
 	block := func(cmd string) bool {
-		input, _ := json.Marshal(map[string]string{"command": cmd})
+		input, err := json.Marshal(map[string]string{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
 		b, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", input)
 		return b
 	}
@@ -51,7 +54,10 @@ func TestPreToolUseAuditIsFinalDecision(t *testing.T) {
 		Pattern: "nmap", Message: "no nmap",
 	}})
 	g := NewWithInterceptor(ic)
-	input, _ := json.Marshal(map[string]string{"command": "nmap -sV x"})
+	input, err := json.Marshal(map[string]string{"command": "nmap -sV x"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	block, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", input)
 	if !block {
 		t.Fatal("expected block")
@@ -149,7 +155,7 @@ func TestTargetOnlyGuardAppliesBuiltinDenyRules(t *testing.T) {
 	g.gate = gate
 	for name, ctx := range map[string]context.Context{
 		"gate off": context.Background(),
-		"gate on":  gateOn(context.Background(), "7", time.Minute),
+		"gate on":  gateOn(context.Background()),
 	} {
 		if block, msg := pre(g, ctx, "Bash", `{"command":"rm -rf /"}`); !block ||
 			!strings.HasPrefix(msg, platform) || !strings.Contains(msg, "Destructive command rejected") {
@@ -187,7 +193,7 @@ func TestDenyRuleReasonIsCapped(t *testing.T) {
 	ic.SetRulesForTest([]db.InterceptRule{
 		{ID: 1, Name: "Huge message", Enabled: true, Priority: 50,
 			MatchTarget: "tool_input", MatchType: "string", Action: "deny",
-			Pattern: "whoami", Message: strings.Repeat("日", 20000)},
+			Pattern: "whoami", Message: strings.Repeat("\u65e5", 20000)},
 	})
 	block, msg := pre(NewWithInterceptor(ic), context.Background(), "Bash", `{"command":"whoami"}`)
 	if !block {
@@ -199,7 +205,7 @@ func TestDenyRuleReasonIsCapped(t *testing.T) {
 	}
 	if !utf8.ValidString(msg) ||
 		!strings.HasPrefix(msg, "[ARTEX platform control, not target defense] This call was intercepted by the platform. Reason: ") ||
-		!strings.HasSuffix(msg, strings.Repeat("日", maxBlockReasonRunes)+" …(truncated). This operation is forbidden.") {
+		!strings.HasSuffix(msg, strings.Repeat("\u65e5", maxBlockReasonRunes)+" …(truncated). This operation is forbidden.") {
 		t.Errorf("capped message lost its framing or guidance: %q...%q", msg[:120], msg[len(msg)-120:])
 	}
 }
@@ -225,7 +231,7 @@ func TestTargetBlockReasonIsCapped(t *testing.T) {
 
 // A reason within the cap passes through byte for byte.
 func TestShortBlockReasonUnchanged(t *testing.T) {
-	for _, s := range []string{"", "Destructive command rejected", strings.Repeat("日", maxBlockReasonRunes)} {
+	for _, s := range []string{"", "Destructive command rejected", strings.Repeat("\u65e5", maxBlockReasonRunes)} {
 		if got := capBlockReason(s); got != s {
 			t.Errorf("capBlockReason changed a reason of %d runes", utf8.RuneCountInString(s))
 		}

@@ -33,7 +33,7 @@ func TestLLMTestStoredKeyFallbackIsTrimmed(t *testing.T) {
 
 	var gotKey atomic.Value
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotKey.Store(r.Header.Get("x-api-key"))
+		gotKey.Store(r.Header.Get("X-Api-Key"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"m","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
 	}))
@@ -58,7 +58,7 @@ func TestLLMTestStoredKeyFallbackIsTrimmed(t *testing.T) {
 		t.Fatalf("SaveProfile must trim surrounding whitespace, got %q", stored.APIKey)
 	}
 
-	body, _ := json.Marshal(map[string]any{
+	body := mustJSON(map[string]any{
 		"provider": "anthropic", "model": "claude-x", "base_url": fake.URL,
 		"api_key": "", "profile_id": pid, "streaming": false,
 	})
@@ -115,7 +115,7 @@ func TestLLMTestStoredProfileUsesProfileEndpoint(t *testing.T) {
 	var gotKey atomic.Value
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		gotKey.Store(r.Header.Get("x-api-key"))
+		gotKey.Store(r.Header.Get("X-Api-Key"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"m","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
 	}))
@@ -131,7 +131,7 @@ func TestLLMTestStoredProfileUsesProfileEndpoint(t *testing.T) {
 	t.Cleanup(func() { _, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", pid) })
 
 	// Empty form on purpose: no provider, model, base_url, or streaming.
-	body, _ := json.Marshal(map[string]any{"profile_id": pid, "api_key": ""})
+	body := mustJSON(map[string]any{"profile_id": pid, "api_key": ""})
 	req := httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

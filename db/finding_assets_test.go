@@ -14,16 +14,19 @@ import (
 // connection — the cleanup would silently fail and leave dirty data in the
 // shared development database.
 func cleanupTreeFixtures(d *DB, taskID int64, rootDomains ...string) {
-	d.Exec(`DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains) //nolint:errcheck
-	d.DeleteFindingsByTask(taskID)                                                //nolint:errcheck
+	d.Exec(`DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains)
+	d.DeleteFindingsByTask(taskID)
 }
 
 // seedTreeAsset inserts one asset row.
 func seedTreeAsset(t *testing.T, d *DB, kind string, cols map[string]any) int64 {
 	t.Helper()
-	names := []string{"type"}
-	values := []any{kind}
-	placeholders := []string{"$1"}
+	names := make([]string, 0, 1+len(cols))
+	names = append(names, "type")
+	values := make([]any, 0, 1+len(cols))
+	values = append(values, kind)
+	placeholders := make([]string, 0, 1+len(cols))
+	placeholders = append(placeholders, "$1")
 	for k, v := range cols {
 		values = append(values, v)
 		names = append(names, k)
@@ -266,7 +269,7 @@ func TestFindingCompanyScopeFilter(t *testing.T) {
 		if err := d.QueryRow(`INSERT INTO companies(name, nkey) VALUES ($1, $1) RETURNING id`, key).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { d.Exec(`DELETE FROM companies WHERE id = $1`, id) }) //nolint:errcheck
+		t.Cleanup(func() { d.Exec(`DELETE FROM companies WHERE id = $1`, id) })
 		return id
 	}
 	companyA := newCompany("scope test co a")
@@ -279,7 +282,7 @@ func TestFindingCompanyScopeFilter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { d.DeleteFindingsByTask(tk.ID); d.DeleteTask(tk.ID) }) //nolint:errcheck
+		t.Cleanup(func() { d.DeleteFindingsByTask(tk.ID); d.DeleteTask(tk.ID) })
 		if company > 0 {
 			if _, err := d.Exec(`INSERT INTO task_scope(task_id, kind, company_id, source) VALUES ($1, 'company', $2, 'manual')`, tk.ID, company); err != nil {
 				t.Fatal(err)

@@ -111,14 +111,11 @@ func TestTaskTemplateDisjointPatchesCompose(t *testing.T) {
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	for _, patch := range []TaskTemplatePatch{{Description: &description}, {Goal: &goal}} {
-		patch := patch
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			_, err := d.PatchTaskTemplate(created.ID, patch)
 			errs <- err
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()

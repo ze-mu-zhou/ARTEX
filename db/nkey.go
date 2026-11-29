@@ -102,21 +102,33 @@ func TemplatePath(path string) string {
 	return strings.Join(segs, "/")
 }
 
+// URLParts holds the normalized values used to build site, endpoint, and parameter keys.
+type URLParts struct {
+	Scheme      string
+	Host        string
+	Port        int
+	URLTemplate string
+	Params      []string
+}
+
 // SplitURL parses a raw URL into scheme/host/port/urlTemplate/params for building
 // site/endpoint/param keys.
-func SplitURL(raw, method string) (scheme, host string, port int, urlTemplate string, params []string, err error) {
+func SplitURL(raw, method string) (URLParts, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", "", 0, "", nil, err
+		return URLParts{}, err
 	}
-	scheme = strings.ToLower(u.Scheme)
-	host = strings.ToLower(u.Hostname())
-	port = defaultPort(scheme, u.Port())
-	urlTemplate = TemplatePath(u.EscapedPath())
+	scheme := strings.ToLower(u.Scheme)
+	parts := URLParts{
+		Scheme:      scheme,
+		Host:        strings.ToLower(u.Hostname()),
+		Port:        defaultPort(scheme, u.Port()),
+		URLTemplate: TemplatePath(u.EscapedPath()),
+	}
 	for k := range u.Query() {
-		params = append(params, k)
+		parts.Params = append(parts.Params, k)
 	}
-	return scheme, host, port, urlTemplate, params, nil
+	return parts, nil
 }
 
 func defaultPort(scheme, p string) int {

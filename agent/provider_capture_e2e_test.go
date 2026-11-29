@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/llmrec"
 )
 
 // End-to-end through a real norma provider: the Capture rides the context into
@@ -44,7 +45,7 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 			t.Errorf("server read body: %v", err)
 		}
 		serverSaw = string(b)
-		w.Header().Set("content-type", "text/event-stream")
+		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, sse)
 	}))
 	defer srv.Close()

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/sidequestion"
 )
 
 func sideFixture(t *testing.T) (*DB, sidequestion.Snapshot) {
@@ -49,7 +51,7 @@ func TestSideHistoryIdempotencyPagingAndRecovery(t *testing.T) {
 	if _, _, err = d.StartSideRequest(ctx, s, "request-1", "question-1"); !errors.Is(err, ErrSideBusy) {
 		t.Fatalf("busy %v", err)
 	}
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		e := first
 		if i > 0 {
 			e, _, err = d.StartSideRequest(ctx, s, fmt.Sprintf("request-%d", i), fmt.Sprintf("question-%d", i))
@@ -106,8 +108,8 @@ func TestSideMemoryPagingClearAndRestart(t *testing.T) {
 	d, s := sideFixture(t)
 	ctx := t.Context()
 	var ordinal int64
-	for i := 0; i < 50; i++ {
-		e, _, err := d.StartSideRequest(ctx, s, fmt.Sprint(i), "history")
+	for i := range 50 {
+		e, _, err := d.StartSideRequest(ctx, s, strconv.Itoa(i), "history")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +188,7 @@ func TestSideMemoryPagingClearAndRestart(t *testing.T) {
 
 func TestSideMemoryClearRace(t *testing.T) {
 	d, s := sideFixture(t)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		e, _, err := d.StartSideRequest(t.Context(), s, "race", "question")
 		if err != nil {
 			t.Fatal(err)
@@ -261,7 +263,7 @@ func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
 func TestSideClearLateWritersAndDeletedParent(t *testing.T) {
 	d, s := sideFixture(t)
 	ctx := t.Context()
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		e, _, err := d.StartSideRequest(ctx, s, "same-client", "question")
 		if err != nil {
 			t.Fatal(err)
@@ -276,11 +278,11 @@ func TestSideClearLateWritersAndDeletedParent(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			copy := *e
-			copy.Sequence = 1
-			copy.Answer = "late"
-			copy.Status = "completed"
-			if _, err := d.UpdateSideRequest(ctx, copy); err != nil {
+			cloned := *e
+			cloned.Sequence = 1
+			cloned.Answer = "late"
+			cloned.Status = "completed"
+			if _, err := d.UpdateSideRequest(ctx, cloned); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -319,7 +321,7 @@ func TestSideClearLateWritersAndDeletedParent(t *testing.T) {
 
 func TestSideTaskArchiveVersions(t *testing.T) {
 	for _, version := range []int{1, 2, 3} {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			d, err := Open(testDSN(t))
 			if err != nil {
 				t.Fatal(err)
@@ -343,7 +345,7 @@ func TestSideTaskArchiveVersions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var snapshots []sidequestion.Snapshot
+			snapshots := make([]sidequestion.Snapshot, 0, 2)
 			memories := make(map[string]sidequestion.Memory)
 			contextInfo := sidequestion.ContextInfo{Phase: "answering", RecentExchanges: 20, HistorySummarized: true, SnapshotSummarized: true, EstimatedInputTokens: 12000, InputBudget: 16000, OutputTokens: 2048}
 			for _, intent := range []int64{0, iid} {

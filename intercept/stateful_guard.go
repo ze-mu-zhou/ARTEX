@@ -178,7 +178,10 @@ func WithStatefulGuard(ctx context.Context, g *StatefulTargetGuard) context.Cont
 }
 
 func StatefulGuardFromContext(ctx context.Context) *StatefulTargetGuard {
-	g, _ := ctx.Value(statefulGuardKey{}).(*StatefulTargetGuard)
+	g, ok := ctx.Value(statefulGuardKey{}).(*StatefulTargetGuard)
+	if !ok {
+		return nil
+	}
 	return g
 }
 
@@ -334,62 +337,58 @@ func (g *StatefulTargetGuard) WaitForMutationLease(ctx context.Context, taskID, 
 		return wallS
 	}
 
-	tryOnce := func() (WaitLeaseResult, bool) {
-		if intentID > 0 {
-			ok, st := g.AcquireMutationLeaseStatus(taskID, chost, intentID)
-			return WaitLeaseResult{
-				Acquired:                ok,
-				Host:                    chost,
-				HolderIntentID:          st.HolderIntentID,
-				WaitedSeconds:           elapsedSeconds(),
-				LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
-				TTLSeconds:              st.TTLSeconds,
-				Stale:                   st.Stale,
-			}, ok
-		}
-		sts := g.LeaseStatuses(taskID, chost)
-		ttlS := int64(g.EffectiveTTL() / time.Second)
-		if len(sts) == 0 {
-			return WaitLeaseResult{
-				Acquired:      true,
-				Host:          chost,
-				WaitedSeconds: elapsedSeconds(),
-				TTLSeconds:    ttlS,
-			}, true
-		}
-		st := sts[0]
-		return WaitLeaseResult{
-			Acquired:                st.Stale,
-			Host:                    chost,
-			HolderIntentID:          st.HolderIntentID,
-			WaitedSeconds:           elapsedSeconds(),
-			LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
-			TTLSeconds:              st.TTLSeconds,
-			Stale:                   st.Stale,
-		}, st.Stale
-	}
-
 	for {
-		res, done := tryOnce()
-		if done {
+		res := g.pollMutationLease(taskID, chost, intentID, elapsedSeconds)
+		if res.Acquired {
 			return res
 		}
 		rem := maxWait - time.Since(startWall)
 		if rem <= 0 {
 			return res
 		}
-		step := pollInterval
-		if rem < step {
-			step = rem
-		}
+		step := min(rem, pollInterval)
 		timer := time.NewTimer(step)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			res, _ = tryOnce()
-			return res
+			return g.pollMutationLease(taskID, chost, intentID, elapsedSeconds)
 		case <-timer.C:
 		}
+	}
+}
+
+func (g *StatefulTargetGuard) pollMutationLease(taskID, chost string, intentID int64, elapsedSeconds func() int64) WaitLeaseResult {
+	if intentID > 0 {
+		ok, st := g.AcquireMutationLeaseStatus(taskID, chost, intentID)
+		return WaitLeaseResult{
+			Acquired:                ok,
+			Host:                    chost,
+			HolderIntentID:          st.HolderIntentID,
+			WaitedSeconds:           elapsedSeconds(),
+			LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
+			TTLSeconds:              st.TTLSeconds,
+			Stale:                   st.Stale,
+		}
+	}
+	sts := g.LeaseStatuses(taskID, chost)
+	ttlS := int64(g.EffectiveTTL() / time.Second)
+	if len(sts) == 0 {
+		return WaitLeaseResult{
+			Acquired:      true,
+			Host:          chost,
+			WaitedSeconds: elapsedSeconds(),
+			TTLSeconds:    ttlS,
+		}
+	}
+	st := sts[0]
+	return WaitLeaseResult{
+		Acquired:                st.Stale,
+		Host:                    chost,
+		HolderIntentID:          st.HolderIntentID,
+		WaitedSeconds:           elapsedSeconds(),
+		LastHeartbeatAgeSeconds: st.LastHeartbeatAgeSeconds,
+		TTLSeconds:              st.TTLSeconds,
+		Stale:                   st.Stale,
 	}
 }
 
@@ -499,7 +498,7 @@ func isMutatingHTTPMethod(method string) bool {
 // ClassifyHTTPAction extracts target hosts and whether the action performs a
 // mutating HTTP request across WebFetch, Bash/shell tools, and custom tools
 // (including runScriptTool).
-func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText string, explicitMethod string) (hosts []string, mutating bool) {
+func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText, explicitMethod string) (hosts []string, mutating bool) {
 	seen := map[string]bool{}
 	addHost := func(h string) {
 		h = canonicalHost(h)
@@ -538,7 +537,9 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 		var in struct {
 			Method string `json:"method"`
 		}
-		_ = json.Unmarshal(input, &in)
+		if err := json.Unmarshal(input, &in); err != nil {
+			slog.Debug("decode WebFetch method", "err", err)
+		}
 		mutating = isMutatingHTTPMethod(in.Method)
 	default:
 		text := renderedText
@@ -554,7 +555,7 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 
 // CheckStatefulTool enforces the pre-mutation baseline gate and per-(task, host)
 // mutation lease using the StatefulTargetGuard and StatefulActor on ctx.
-func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) error {
+func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessage, renderedText, explicitMethod string) error {
 	if !StatefulGuardEnabled() {
 		return nil
 	}
@@ -587,7 +588,7 @@ func CheckStatefulTool(ctx context.Context, toolName string, input json.RawMessa
 
 // RecordStatefulReadOnly records a baseline snapshot for each host touched by a
 // completed non-mutating HTTP call, and refreshes the holder's heartbeat.
-func RecordStatefulReadOnly(ctx context.Context, toolName string, input json.RawMessage, renderedText string, explicitMethod string) {
+func RecordStatefulReadOnly(ctx context.Context, toolName string, input json.RawMessage, renderedText, explicitMethod string) {
 	if !StatefulGuardEnabled() {
 		return
 	}

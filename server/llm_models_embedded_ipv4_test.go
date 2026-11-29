@@ -39,7 +39,7 @@ func TestLLMModelsJudgesNAT64And6to4ByEmbeddedIPv4(t *testing.T) {
 		{"2002:0808:0808:ffff:ffff:ffff:ffff:ffff", "6to4 of 8.8.8.8 (public), any low bits", false},
 		{"2001:4860:4860::8888", "plain public IPv6", false},
 		{"2606:4700:4700::1111", "plain public IPv6", false},
-		// The digits 2002 a9fe a9fe appear, but the first 16 bits are not 2002.
+		// The digits 2002 a9fe appear, but the first 16 bits are not 2002.
 		{"200:2a9f:ea9f:e000::1", "2002 shifted by four bits, outside 2002::/16", false},
 		{"20:2a9:fea9:fe00::1", "2002 shifted by eight bits, outside 2002::/16", false},
 		{"2001:2002:a9fe:a9fe::1", "2002 in the second group, outside 2002::/16", false},

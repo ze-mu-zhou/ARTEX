@@ -190,7 +190,7 @@ func TestPrepareConfigUpdateBlocksDestinationSwap(t *testing.T) {
 			if err == nil {
 				t.Fatalf("changing the address without re-declaring credentials should be rejected; got config %v", merged)
 			}
-			var target *ErrDestinationChangedWithoutCredentials
+			var target *DestinationChangedWithoutCredentialsError
 			if !errors.As(err, &target) {
 				t.Fatalf("a dedicated error type should be returned so the API can give actionable guidance, got %T: %v", err, err)
 			}

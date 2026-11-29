@@ -231,6 +231,7 @@ func TestChatBridgeRunnerStep(t *testing.T) {
 // saveDuringPoll saves the row while the poll is "in flight".
 type saveDuringPoll struct {
 	*fakeBridgeTransport
+
 	pg    *db.DB
 	saved *db.ChatBridge
 }
@@ -258,7 +259,7 @@ func TestChatBridgeRunnerBackoff(t *testing.T) {
 	fake.pollErr = context.DeadlineExceeded
 	w1 := r.step(ctx, fakeBridgeKind)
 	w2 := r.step(ctx, fakeBridgeKind)
-	if !(w2 > w1) || w2 > chatBridgeMaxRetry {
+	if w2 <= w1 || w2 > chatBridgeMaxRetry {
 		t.Fatalf("backoff did not grow: %v then %v", w1, w2)
 	}
 	if st := r.Status(fakeBridgeKind); st.State != "error" || st.LastError == "" {

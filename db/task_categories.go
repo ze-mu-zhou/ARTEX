@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -38,7 +39,7 @@ const taskCategoryCols = `category.id, category.name, category.nkey,
        count(task.id) FILTER (WHERE task.deleted_at IS NULL),
        category.created_at, category.updated_at`
 
-func scanTaskCategory(row interface{ Scan(...any) error }) (TaskCategory, error) {
+func scanTaskCategory(row rowScanner) (TaskCategory, error) {
 	var category TaskCategory
 	err := row.Scan(&category.ID, &category.Name, &category.NKey, &category.TaskCount, &category.CreatedAt, &category.UpdatedAt)
 	return category, err
@@ -65,7 +66,7 @@ func (d *DB) CreateTaskCategory(name string) (*TaskCategory, error) {
 	if err != nil {
 		return nil, err
 	}
-	category, err := scanTaskCategory(d.QueryRow(`
+	category, err := scanTaskCategory(d.QueryRowContext(context.Background(), `
 WITH inserted AS (
     INSERT INTO task_categories(name, nkey)
     VALUES ($1,$2)
@@ -74,7 +75,7 @@ WITH inserted AS (
 )
 SELECT inserted.id, inserted.name, inserted.nkey, 0, inserted.created_at, inserted.updated_at
 FROM inserted`, name, nkey))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskCategoryNameConflict
 	}
 	if err != nil {
@@ -84,8 +85,8 @@ FROM inserted`, name, nkey))
 }
 
 func (d *DB) ListTaskCategories() ([]*TaskCategory, error) {
-	rows, err := d.Query(`
-SELECT ` + taskCategoryCols + `
+	rows, err := d.QueryContext(context.Background(), `
+SELECT `+taskCategoryCols+`
 FROM task_categories category
 LEFT JOIN tasks task ON task.category_id=category.id
 GROUP BY category.id
@@ -93,7 +94,7 @@ ORDER BY category.name, category.id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	categories := []*TaskCategory{}
 	for rows.Next() {
 		category, err := scanTaskCategory(rows)
@@ -106,17 +107,14 @@ ORDER BY category.name, category.id`)
 }
 
 func (d *DB) GetTaskCategory(id int64) (*TaskCategory, error) {
-	category, err := scanTaskCategory(d.QueryRow(`
+	category, err := scanTaskCategory(d.QueryRowContext(context.Background(), `
 SELECT `+taskCategoryCols+`
 FROM task_categories category
 LEFT JOIN tasks task ON task.category_id=category.id
 WHERE category.id=$1
 GROUP BY category.id`, id))
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[TaskCategory](nil, err)
 	}
 	return &category, nil
 }
@@ -126,7 +124,7 @@ func (d *DB) RenameTaskCategory(id int64, name string) (*TaskCategory, error) {
 	if err != nil {
 		return nil, err
 	}
-	category, err := scanTaskCategory(d.QueryRow(`
+	category, err := scanTaskCategory(d.QueryRowContext(context.Background(), `
 WITH updated AS (
     UPDATE task_categories SET name=$2, nkey=$3 WHERE id=$1 RETURNING *
 )
@@ -134,7 +132,7 @@ SELECT updated.id, updated.name, updated.nkey,
        (SELECT count(*) FROM tasks WHERE category_id=updated.id AND deleted_at IS NULL),
        updated.created_at, updated.updated_at
 FROM updated`, id, name, nkey))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskCategoryNotFound
 	}
 	if taskCategoryUniqueViolation(err) {
@@ -149,7 +147,7 @@ FROM updated`, id, name, nkey))
 // DeleteTaskCategory moves affected tasks to the uncategorized bucket through
 // the tasks.category_id ON DELETE SET NULL foreign key.
 func (d *DB) DeleteTaskCategory(id int64) (bool, error) {
-	result, err := d.Exec(`DELETE FROM task_categories WHERE id=$1`, id)
+	result, err := d.ExecContext(context.Background(), `DELETE FROM task_categories WHERE id=$1`, id)
 	if err != nil {
 		return false, err
 	}
@@ -157,26 +155,31 @@ func (d *DB) DeleteTaskCategory(id int64) (bool, error) {
 	return rows > 0, err
 }
 
+func (d *DB) clearTaskCategory(taskID int64) error {
+	result, err := d.ExecContext(context.Background(), `UPDATE tasks SET category_id=NULL WHERE id=$1 AND deleted_at IS NULL`, taskID)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrTaskCategoryTaskNotFound
+	}
+	return nil
+}
+
 // SetTaskCategory updates one live task. A nil category means uncategorized.
 func (d *DB) SetTaskCategory(taskID int64, categoryID *int64) (*TaskCategory, error) {
 	if categoryID == nil {
-		result, err := d.Exec(`UPDATE tasks SET category_id=NULL WHERE id=$1 AND deleted_at IS NULL`, taskID)
-		if err != nil {
-			return nil, err
-		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if rows == 0 {
-			return nil, ErrTaskCategoryTaskNotFound
-		}
-		return nil, nil
+		return nil, d.clearTaskCategory(taskID)
 	}
 	if *categoryID <= 0 {
 		return nil, fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
 	}
-	category, err := scanTaskCategory(d.QueryRow(`
+	ctx := context.Background()
+	category, err := scanTaskCategory(d.QueryRowContext(ctx, `
 WITH selected AS (
     SELECT * FROM task_categories WHERE id=$2
 ), updated AS (
@@ -188,9 +191,9 @@ SELECT selected.id, selected.name, selected.nkey,
        (SELECT count(*) FROM tasks WHERE category_id=selected.id AND deleted_at IS NULL),
        selected.created_at, selected.updated_at
 FROM selected, updated`, taskID, *categoryID))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		var taskExists bool
-		if checkErr := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); checkErr != nil {
+		if checkErr := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, taskID).Scan(&taskExists); checkErr != nil {
 			return nil, checkErr
 		}
 		if !taskExists {
@@ -224,47 +227,38 @@ func (d *DB) SetTasksCategory(taskIDs []int64, categoryID *int64) ([]int64, *Tas
 	if categoryID != nil && *categoryID <= 0 {
 		return nil, nil, fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
 	}
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer rollbackTx(tx)
 
 	// Checking the category inside the transaction keeps a concurrent delete from
 	// turning the UPDATE below into a foreign key violation.
 	if categoryID != nil {
 		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_categories WHERE id=$1)`, *categoryID).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_categories WHERE id=$1)`, *categoryID).Scan(&exists); err != nil {
 			return nil, nil, err
 		}
 		if !exists {
 			return nil, nil, ErrTaskCategoryNotFound
 		}
 	}
-	rows, err := tx.Query(`
+	rows, err := tx.QueryContext(ctx, `
 UPDATE tasks SET category_id=$2
 WHERE id=ANY($1::bigint[]) AND deleted_at IS NULL
 RETURNING id`, taskIDs, categoryID)
 	if err != nil {
 		return nil, nil, err
 	}
-	updated := make([]int64, 0, len(taskIDs))
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, nil, err
-		}
-		updated = append(updated, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	updated, err := collectIDs(rows, make([]int64, 0, len(taskIDs)))
+	if err != nil {
 		return nil, nil, err
 	}
-
 	var category *TaskCategory
 	if categoryID != nil {
-		fetched, err := scanTaskCategory(tx.QueryRow(`
+		fetched, err := scanTaskCategory(tx.QueryRowContext(ctx, `
 SELECT `+taskCategoryCols+`
 FROM task_categories category
 LEFT JOIN tasks task ON task.category_id=category.id

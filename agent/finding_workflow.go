@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 const findingIDGuidance = "\n\n**Finding ID conventions**: finding_id is the standalone vulnerability record ID; finding_node_id is the exploration node ID. The id returned by list_findings / list_task_findings / node_detail / get_task_node_detail remains the exploration node ID; read the standalone ID from the finding_id in the same response. get_finding_traffic / bind_finding_traffic use the standalone finding_id. The legacy update_finding_report's finding_id parameter still takes finding_node_id. Do not feed the number on the first line of report_finding to the evidence tools, and do not guess other numbers after an ID error."
@@ -121,45 +122,7 @@ func findingBindingOffToolNote(toolName string) string {
 func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, string) {
 	captureOff := trafficCaptureExplicitlyOff()
 	if !findingTrafficBindingEnabled() {
-		out := make([]actool.CoreTool, 0, len(tools))
-		for _, tool := range tools {
-			if tool.Name() == "bind_finding_traffic" {
-				continue
-			}
-			if agentKey == "reporter" && (tool.Name() == "traffic_search" || tool.Name() == "traffic_get" || tool.Name() == "traffic_blob" || tool.Name() == "traffic_messages") {
-				continue
-			}
-			desc := tool.Description()
-			schema := tool.InputSchema()
-			decorated := false
-			switch tool.Name() {
-			case "report_finding", "add_hint", "add_task_hint":
-				// Work on a copy: toggling back on must restore the original schema.
-				raw, _ := json.Marshal(tool.InputSchema())
-				var s map[string]any
-				if json.Unmarshal(raw, &s) == nil {
-					stripTrafficParameters(s)
-					schema = s
-					decorated = true
-				}
-			}
-			if note := trafficCaptureOffToolNote(tool.Name(), captureOff); note != "" {
-				desc += note
-				decorated = true
-			}
-			if note := findingBindingOffToolNote(tool.Name()); note != "" {
-				desc += note
-				decorated = true
-			}
-			if decorated {
-				tool = DecorateTool(tool, desc, schema)
-			}
-			out = append(out, tool)
-		}
-		// The standing guidance stays empty: the binding-off notes ride on the
-		// tool descriptions, so a disabled deployment keeps the same contract the
-		// PG test asserts (def.FindingGuidance == "").
-		return out, ""
+		return toolsWithoutTrafficBinding(agentKey, tools, captureOff), ""
 	}
 	out := append([]actool.CoreTool(nil), tools...)
 	has := map[string]bool{}
@@ -203,8 +166,54 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 	return out, guidance
 }
 
+func toolsWithoutTrafficBinding(agentKey string, tools []actool.CoreTool, captureOff bool) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, tool := range tools {
+		if tool.Name() == "bind_finding_traffic" {
+			continue
+		}
+		if agentKey == "reporter" && (tool.Name() == "traffic_search" || tool.Name() == "traffic_get" || tool.Name() == "traffic_blob" || tool.Name() == "traffic_messages") {
+			continue
+		}
+		out = append(out, toolWithoutTrafficBinding(tool, captureOff))
+	}
+	// The standing guidance stays empty: the binding-off notes ride on the
+	// tool descriptions, so a disabled deployment keeps the same contract the
+	// PG test asserts (def.FindingGuidance == "").
+	return out
+}
+
+func toolWithoutTrafficBinding(tool actool.CoreTool, captureOff bool) actool.CoreTool {
+	desc := tool.Description()
+	schema := tool.InputSchema()
+	decorated := false
+	switch tool.Name() {
+	case "report_finding", "add_hint", "add_task_hint":
+		// Work on a copy: toggling back on must restore the original schema.
+		raw, err := json.Marshal(schema)
+		var s map[string]any
+		if err == nil && json.Unmarshal(raw, &s) == nil {
+			stripTrafficParameters(s)
+			schema = s
+			decorated = true
+		}
+	}
+	if note := trafficCaptureOffToolNote(tool.Name(), captureOff); note != "" {
+		desc += note
+		decorated = true
+	}
+	if note := findingBindingOffToolNote(tool.Name()); note != "" {
+		desc += note
+		decorated = true
+	}
+	if decorated {
+		return DecorateTool(tool, desc, schema)
+	}
+	return tool
+}
+
 func stripTrafficParameters(schema map[string]any) {
-	props, _ := schema["properties"].(map[string]any)
+	props := mapField(schema, "properties")
 	delete(props, "traffic_refs")
 	delete(props, "evidence_hint_id")
 	if required, ok := schema["required"].([]any); ok {

@@ -15,13 +15,15 @@ import (
 // nil when no budget is configured (passthrough).
 func (e *Engine) budgetFor(taskID string) *agent.BudgetLedger {
 	if v, ok := e.budgets.Load(taskID); ok {
-		return v.(*agent.BudgetLedger)
+		ledger, _ := v.(*agent.BudgetLedger)
+		return ledger
 	}
 	created := agent.NewBudgetLedger(agent.BudgetsFromEnv())
 	e.seedBudget(taskID, created)
 	v, loaded := e.budgets.LoadOrStore(taskID, created)
 	if loaded {
-		return v.(*agent.BudgetLedger)
+		ledger, _ := v.(*agent.BudgetLedger)
+		return ledger
 	}
 	return created
 }

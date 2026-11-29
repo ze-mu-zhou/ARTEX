@@ -137,7 +137,7 @@ func TestRecordFactRejectsMissingAssets(t *testing.T) {
 	}
 	defer d.DeleteTask(task.ID)
 	assets := d.Assets()
-	var ids []int64
+	ids := make([]int64, 0, 3)
 	for _, name := range []string{"missing-fact-one.example", "missing-fact-two.example", "existing-fact.example"} {
 		id, err := assets.UpsertRootDomain(db.UpsertRootDomainReq{Domain: name, TaskID: task.ID})
 		if err != nil {
@@ -155,7 +155,7 @@ func TestRecordFactRejectsMissingAssets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, field := range []string{"asset_ids", "tested_asset_ids"} {
-		out := callGuardTool(t, tools.recordFact(), fmt.Sprintf(`{"summary":"missing anchors","%s":[%d,%d,%d]}`, field, ids[0], ids[1], ids[2]))
+		out := callGuardTool(t, tools.recordFact(), fmt.Sprintf(`{"summary":"missing anchors",%q:[%d,%d,%d]}`, field, ids[0], ids[1], ids[2]))
 		if !out.IsError || !strings.Contains(out.Flatten(), "do not exist") ||
 			!strings.Contains(out.Flatten(), strconv.FormatInt(ids[0], 10)) ||
 			!strings.Contains(out.Flatten(), strconv.FormatInt(ids[1], 10)) ||

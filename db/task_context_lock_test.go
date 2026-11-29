@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -494,7 +495,10 @@ func waitForBackendBlock(observer *DB, pid int, done <-chan error) error {
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-done:
-			return fmt.Errorf("mutation returned before reaching the expected reference-row lock: %v", err)
+			if err == nil {
+				return errors.New("mutation returned before reaching the expected reference-row lock")
+			}
+			return fmt.Errorf("mutation returned before reaching the expected reference-row lock: %w", err)
 		default:
 		}
 		var blockers int
@@ -529,6 +533,6 @@ func waitForMutationResult(done <-chan error) error {
 	case err := <-done:
 		return err
 	case <-time.After(12 * time.Second):
-		return fmt.Errorf("timed out waiting for task LLM mutation")
+		return errors.New("timed out waiting for task LLM mutation")
 	}
 }

@@ -37,11 +37,11 @@ func TestSpawnTaskCompanyIDsScopeAndFilter(t *testing.T) {
 	}
 
 	// 2. Create two companies; acme has a declared domain scope.
-	acmeID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope("spawn-acme", "", []db.ScopeInput{
+	acmeID, scopeResult, err := m.pg.Companies().CreateCompanyWithScope("spawn-acme", "", []db.ScopeInput{
 		{Kind: "domain", Value: "acme.example.test"},
 	}, "test")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("create company: %d scope rules added, validation errors %v: %v", scopeResult.Added, scopeResult.ValidationErrors, err)
 	}
 	t.Cleanup(func() { _ = m.pg.Companies().DeleteCompany(acmeID) })
 
@@ -64,7 +64,7 @@ func TestSpawnTaskCompanyIDsScopeAndFilter(t *testing.T) {
 	}
 
 	// 4. Valid (and duplicated) company_ids normalize cleanly, populate task_scope, and appear in company filter.
-	in, _ := json.Marshal(map[string]any{
+	in := mustJSON(map[string]any{
 		"description": "Acme assessment",
 		"goal":        "Map acme.example.test",
 		"company_ids": []int64{acmeID, acmeID},
@@ -115,7 +115,7 @@ func TestSpawnTaskCompanyIDsScopeAndFilter(t *testing.T) {
 	}
 
 	queryTasks := func(cid int64) []string {
-		req := httptest.NewRequest("GET", "/api/tasks?company="+strconv.FormatInt(cid, 10), nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/tasks?company="+strconv.FormatInt(cid, 10), http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)

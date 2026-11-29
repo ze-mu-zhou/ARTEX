@@ -5,7 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -52,18 +52,11 @@ func (d *DB) SearchChatMentions(ctx context.Context, kind, query string) ([]Chat
 func (d *DB) SearchChatMentionsPage(ctx context.Context, kind, query, cursor string) (ChatMentionPage, error) {
 	page := ChatMentionPage{Items: make([]ChatMention, 0)}
 	if kind != "" && !ValidChatMentionKind(kind) {
-		return page, fmt.Errorf("unsupported mention kind")
+		return page, errors.New("unsupported mention kind")
 	}
-	var after chatMentionCursor
-	if cursor != "" {
-		if len(cursor) > 2048 {
-			return page, ErrInvalidChatMentionCursor
-		}
-		blob, err := base64.RawURLEncoding.DecodeString(cursor)
-		if err != nil || json.Unmarshal(blob, &after) != nil || after.ID <= 0 ||
-			!ValidChatMentionKind(after.Kind) || after.Scope != kind || after.Query != query {
-			return page, ErrInvalidChatMentionCursor
-		}
+	after, err := decodeChatMentionCursor(cursor, kind, query)
+	if err != nil {
+		return page, err
 	}
 	pattern := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(query) + "%"
 	rows, err := d.QueryContext(ctx, `
@@ -92,7 +85,7 @@ SELECT kind, id, left(label, 160), left(description, 240) FROM (
 	if err != nil {
 		return page, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var item ChatMention
 		if err := rows.Scan(&item.Kind, &item.ID, &item.Label, &item.Description); err != nil {
@@ -106,8 +99,27 @@ SELECT kind, id, left(label, 160), left(description, 240) FROM (
 	if len(page.Items) > 20 {
 		page.Items = page.Items[:20]
 		last := page.Items[19]
-		blob, _ := json.Marshal(chatMentionCursor{last.ID, last.Kind, fmt.Sprint(last.ID) == query, kind, query})
+		blob, err := json.Marshal(chatMentionCursor{last.ID, last.Kind, strconv.FormatInt(last.ID, 10) == query, kind, query})
+		if err != nil {
+			return ChatMentionPage{}, err
+		}
 		page.NextCursor = base64.RawURLEncoding.EncodeToString(blob)
 	}
 	return page, nil
+}
+
+func decodeChatMentionCursor(cursor, kind, query string) (chatMentionCursor, error) {
+	var after chatMentionCursor
+	if cursor == "" {
+		return after, nil
+	}
+	if len(cursor) > 2048 {
+		return after, ErrInvalidChatMentionCursor
+	}
+	blob, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil || json.Unmarshal(blob, &after) != nil || after.ID <= 0 ||
+		!ValidChatMentionKind(after.Kind) || after.Scope != kind || after.Query != query {
+		return after, ErrInvalidChatMentionCursor
+	}
+	return after, nil
 }

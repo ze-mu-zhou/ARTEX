@@ -1,11 +1,13 @@
 package sidequestion
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +33,7 @@ func replayFixture(history []Exchange, memory *Memory) Replay {
 
 func TestSideTwentyExchangeBoundaryAndRestart(t *testing.T) {
 	for _, n := range []int{19, 20, 21, 50} {
-		t.Run(fmt.Sprint(n), func(t *testing.T) {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			var history []Exchange
 			for i := 1; i <= n; i++ {
 				history = append(history, Exchange{Ordinal: int64(i), Question: fmt.Sprintf("question-%d", i), Answer: "historical answer", Status: "completed", SnapshotAt: time.Unix(int64(i), 0)})
@@ -89,7 +91,7 @@ func TestSideBudgetCountsContentNotJSONCharacters(t *testing.T) {
 	if req.MaxTokens != 8192 || EstimateInputTokens(req) >= 200000 {
 		t.Fatalf("budget: %d %d", req.MaxTokens, EstimateInputTokens(req))
 	}
-	if string(before) != string(mustJSON(t, snap)) {
+	if !bytes.Equal(before, mustJSON(t, snap)) {
 		t.Fatal("snapshot mutated")
 	}
 	baseline := EstimateInputTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText("x")}})
@@ -100,7 +102,7 @@ func TestSideBudgetCountsContentNotJSONCharacters(t *testing.T) {
 
 func TestSideLongExchangeAndSnapshotCompactionAreBounded(t *testing.T) {
 	for _, hugeHistory := range []bool{true, false} {
-		t.Run(fmt.Sprint(hugeHistory), func(t *testing.T) {
+		t.Run(strconv.FormatBool(hugeHistory), func(t *testing.T) {
 			snap := Snapshot{Request: fixture(), Model: Model{WindowTokens: 32000}}
 			var history []Exchange
 			if hugeHistory {
@@ -137,7 +139,7 @@ func TestSideLongExchangeAndSnapshotCompactionAreBounded(t *testing.T) {
 			if !strings.Contains(string(mustJSON(t, final)), "verified asset") {
 				t.Fatal("recent tool evidence discarded")
 			}
-			if string(original) != string(mustJSON(t, snap)) {
+			if !bytes.Equal(original, mustJSON(t, snap)) {
 				t.Fatal("main snapshot modified")
 			}
 			before := calls
@@ -158,7 +160,7 @@ func TestSideLongExchangeAndSnapshotCompactionAreBounded(t *testing.T) {
 
 func TestSideOverflowRecoveryOnceAndFailureUsage(t *testing.T) {
 	for _, twice := range []bool{false, true} {
-		t.Run(fmt.Sprint(twice), func(t *testing.T) {
+		t.Run(strconv.FormatBool(twice), func(t *testing.T) {
 			answers, summaries := 0, 0
 			p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 				if r.Thinking == "disabled" {

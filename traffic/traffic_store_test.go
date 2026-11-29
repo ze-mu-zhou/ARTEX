@@ -125,7 +125,7 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 
 	hits := func(term string) int {
 		t.Helper()
-		rows, err := tr.query(host, "", term, 0, 10)
+		rows, err := tr.query(t.Context(), host, "", term, 0, 10)
 		if err != nil {
 			t.Fatalf("body search for %q failed: %v", term, err)
 		}
@@ -146,7 +146,7 @@ func TestFullTextSearchMatchesBodies(t *testing.T) {
 	}
 
 	// Too-short terms are reported, not silently treated as "no match".
-	if _, err := tr.query(host, "", "ab", 0, 10); err == nil {
+	if _, err := tr.query(t.Context(), host, "", "ab", 0, 10); err == nil {
 		t.Fatal("a two-character body keyword should return an explicit error")
 	}
 }
@@ -213,7 +213,7 @@ func TestLargeBodySpillsButStaysSearchable(t *testing.T) {
 	}
 
 	// Searchable despite living on disk — the index was fed from memory.
-	rows, err := tr.query(host, "", marker, 0, 10)
+	rows, err := tr.query(t.Context(), host, "", marker, 0, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestBinaryBodyStaysOutOfIndex(t *testing.T) {
 		[]byte(strings.Repeat("x", maxInlineBody)+marker)...)
 	tr.record(newFlow(host, "GET", "/logo.png", nil, png, withRespType("image/png")))
 
-	rows, err := tr.query(host, "", marker, 0, 10)
+	rows, err := tr.query(t.Context(), host, "", marker, 0, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestQueryHostPortAndURLForms(t *testing.T) {
 		{name: "IPv6 host and port", host: "[2001:db8::1]:8443", want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rows, err := tr.query(tc.host, "", "", 0, 10)
+			rows, err := tr.query(t.Context(), tc.host, "", "", 0, 10)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -458,7 +458,7 @@ func TestQueryHostDefaultPort(t *testing.T) {
 	tr.record(v6)
 	ws := newFlow("x", "GET", "/", nil, nil)
 	ws.Request.URL, _ = url.Parse("https://chat.example.com/socket")
-	if _, err := tr.recordStreamStart(flowRequestView(ws.Request), responseView{}, "websocket", nil); err != nil {
+	if _, err := tr.recordStreamStart(t.Context(), flowRequestView(ws.Request), responseView{}, "websocket", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -474,7 +474,7 @@ func TestQueryHostDefaultPort(t *testing.T) {
 		{host: "[2001:db8::1]:443", want: "https://[2001:db8::1]/admin"},
 		{host: "chat.example.com:443", want: "wss://chat.example.com/socket"},
 	} {
-		rows, err := tr.query(tc.host, "", "", 0, 10)
+		rows, err := tr.query(t.Context(), tc.host, "", "", 0, 10)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -508,7 +508,7 @@ func TestQueryHostAnchoredAndCaseInsensitive(t *testing.T) {
 		{host: "mixed.example.com", want: []string{"https://Mixed.Example.com/"}},
 		{host: "Mixed.Example.com:443", want: []string{"https://Mixed.Example.com/"}},
 	} {
-		rows, err := tr.query(tc.host, "", "", 0, 10)
+		rows, err := tr.query(t.Context(), tc.host, "", "", 0, 10)
 		if err != nil {
 			t.Fatal(err)
 		}

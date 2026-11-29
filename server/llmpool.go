@@ -6,10 +6,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpool"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // Server-side wiring for LLM pooling (failover). Design: docs/llm-polling-design.md:
@@ -77,13 +78,13 @@ type healthSync struct {
 	done       chan struct{}
 }
 
-func newHealthSync(ctx context.Context, save func(db.LLMHealth) error, clear func(int64) error) *healthSync {
+func newHealthSync(ctx context.Context, save func(db.LLMHealth) error, clearHealth func(int64) error) *healthSync {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	h := &healthSync{
 		save:    save,
-		clear:   clear,
+		clear:   clearHealth,
 		pending: map[int64]healthOp{},
 		applied: map[int64]uint64{},
 		wake:    make(chan struct{}, 1),

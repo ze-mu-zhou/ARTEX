@@ -28,28 +28,28 @@ const (
 	syncDefaultPage    = 100
 )
 
-// findMCPByName returns the MCP server row with the given name, or nil.
-func (s *Server) findMCPByName(name string) (*db.MCPServer, error) {
+// findMCPByName returns the MCP server row and whether the name exists.
+func (s *Server) findMCPByName(name string) (*db.MCPServer, bool, error) {
 	all, err := s.m.pg.ListMCP()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, m := range all {
 		if m.Name == name {
-			return m, nil
+			return m, true, nil
 		}
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // scopeSentryClient dials the configured ScopeSentry MCP (http transport). The env
 // map doubles as HTTP headers (X-API-Key). Callers must Close the client.
 func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error) {
-	m, err := s.findMCPByName(scopeSentryMCPName)
+	m, found, err := s.findMCPByName(scopeSentryMCPName)
 	if err != nil {
 		return nil, err
 	}
-	if m == nil {
+	if !found {
 		return nil, fmt.Errorf("data source %s does not exist; create it first", scopeSentryMCPName)
 	}
 	if m.URL == "" {
@@ -75,19 +75,19 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
 	}
-	m, err := s.findMCPByName(scopeSentryMCPName)
+	m, found, err := s.findMCPByName(scopeSentryMCPName)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	resp := map[string]any{
-		"exists":     m != nil,
+		"exists":     found,
 		"configured": false,
 		"enabled":    false,
 		"reachable":  false,
 		"tools":      []string{},
 	}
-	if m == nil {
+	if !found {
 		writeJSON(w, 200, resp)
 		return
 	}
@@ -128,19 +128,19 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 	body.URL = strings.TrimSpace(body.URL)
 	body.APIKey = strings.TrimSpace(body.APIKey)
 
-	m, err := s.findMCPByName(scopeSentryMCPName)
+	m, found, err := s.findMCPByName(scopeSentryMCPName)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if m == nil {
+	if !found {
 		m = &db.MCPServer{Name: scopeSentryMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
 	}
 	if body.URL != "" {
 		m.URL = body.URL
 	}
 	if body.APIKey != "" {
-		env, _ := json.Marshal(map[string]string{"X-API-Key": body.APIKey})
+		env := encodeJSON(map[string]string{"X-API-Key": body.APIKey})
 		m.Env = env
 	}
 	// Enable only once it can actually be used.
@@ -174,7 +174,7 @@ func (s *Server) syncSSProjects(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	defer cl.Close()
+	defer closeQuietly(cl, "scopesentry client")
 
 	args := map[string]any{
 		"pageIndex": queryInt(r, "page", 1),
@@ -217,7 +217,7 @@ func (s *Server) syncSSTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	defer cl.Close()
+	defer closeQuietly(cl, "scopesentry client")
 
 	args := map[string]any{
 		"pageIndex": queryInt(r, "page", 1),
@@ -293,7 +293,7 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	defer cl.Close()
+	defer closeQuietly(cl, "scopesentry client")
 
 	synced := map[string]int{"subdomain": 0, "app": 0, "service": 0, "ip": 0}
 	var companies []string
@@ -376,7 +376,7 @@ func (s *Server) ssProjectMeta(ctx context.Context, cl *mcphttp.Client, projectI
 	if err := json.Unmarshal([]byte(text), &p); err != nil {
 		return "", nil, err
 	}
-	for _, line := range strings.Split(p.Target, "\n") {
+	for line := range strings.SplitSeq(p.Target, "\n") {
 		if t := strings.TrimSpace(line); t != "" {
 			roots = append(roots, t)
 		}

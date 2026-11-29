@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/google/uuid"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 )
 
 // sharedBrowserToolNote is appended to the description of every browser MCP tool
@@ -33,7 +34,7 @@ func isSharedBrowserMCP(m *db.MCPServer) bool {
 // the recording proxy CA PEM path (NODE_EXTRA_CA_CERTS) when capture is on.
 // Chromium trusts only that CA's SPKI pin (--ignore-certificate-errors-spki-list)
 // rather than disabling certificate verification globally.
-func browserMCPProxy(args []string, env map[string]string) (proxy string, caCertPath string) {
+func browserMCPProxy(args []string, env map[string]string) (proxy, caCertPath string) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--proxy-server" && i+1 < len(args) {
@@ -129,6 +130,7 @@ func sanitizeProfileScope(in string) string {
 // operator control, the one-run-at-a-time lease, and the CAPTCHA handoff.
 type sharedBrowserTool struct {
 	actool.CoreTool
+
 	b      *sharedBrowser
 	holder string
 	label  string
@@ -172,5 +174,5 @@ func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPSer
 // logSharedBrowserFallback logs a failed shared-browser start once per distinct
 // error, so a missing Chromium does not repeat on every agent run.
 func logSharedBrowserFallback(err error) {
-	logExecOnce("[browser] shared browser unavailable, agents fall back to a private headless browser: %v", err)
+	logExecOncef("[browser] shared browser unavailable, agents fall back to a private headless browser: %v", err)
 }

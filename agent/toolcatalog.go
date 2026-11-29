@@ -176,6 +176,7 @@ func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.
 // and overrides only the model-facing description/schema plus default injection.
 type overriddenTool struct {
 	actool.CoreTool
+
 	desc   string
 	schema map[string]any
 }
@@ -231,7 +232,7 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 // integer/number/boolean). Array/object defaults are skipped: merging them is
 // ambiguous and not worth the surprise.
 func scalarDefaults(schema map[string]any) map[string]json.RawMessage {
-	props, _ := schema["properties"].(map[string]any)
+	props := mapField(schema, "properties")
 	if len(props) == 0 {
 		return nil
 	}

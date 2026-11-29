@@ -112,7 +112,7 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 	if err := pg.SetSetting("finding_traffic_tools_v1", "false"); err != nil {
 		t.Fatal(err)
 	}
-	s.seedFindingTrafficTools()
+	s.seedFindingTrafficTools(t.Context())
 	for key, property := range map[string]string{"report_finding": "traffic_refs", "update_finding_report": "evidence_version"} {
 		tool, err := pg.GetTool(key)
 		if err != nil || tool == nil {
@@ -136,7 +136,7 @@ func TestFindingTrafficToolUpgradePreservesCustomization(t *testing.T) {
 	if err := pg.RemoveAgentFromTool("reporter", "get_finding_traffic"); err != nil {
 		t.Fatal(err)
 	}
-	s.seedFindingTrafficTools()
+	s.seedFindingTrafficTools(t.Context())
 	reader, _ = pg.GetTool("get_finding_traffic")
 	if contains(reader.Agents, "reporter") {
 		t.Fatal("restart overwrote user's unbinding")
@@ -249,7 +249,7 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	// Corrupt body must fail before an attachment response is sent.
 	snap := list.Bindings[0].Snapshot
 	path := filepath.Join(s.m.dir, "evidence", "blobs", snap.RespHash[:2], snap.RespHash+".bin")
-	if err = os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
+	if err = os.WriteFile(path, []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if w = req("GET", exportURL, ""); w.Code < 400 || strings.Contains(w.Header().Get("Content-Type"), "zip") {
@@ -481,14 +481,14 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatal(format, w.Code, w.Body)
 		}
-		if !strings.Contains(w.Body.String(), fmt.Sprint(list.Bindings[0].ID)) {
+		if !strings.Contains(w.Body.String(), strconv.FormatInt(list.Bindings[0].ID, 10)) {
 			t.Fatal("export omitted evidence ID", format)
 		}
 	}
 }
 
 func TestFindingsZipLongNonASCIINameStaysUTF8(t *testing.T) {
-	f := &db.DBFinding{ID: 7, Severity: "high", Name: strings.Repeat("跨站脚本", 12)}
+	f := &db.DBFinding{ID: 7, Severity: "high", Name: strings.Repeat("\u8de8\u7ad9\u811a\u672c", 12)}
 	var buf bytes.Buffer
 	if err := writeFindingsEvidenceZip(&buf, []*db.DBFinding{f}, t.TempDir(), time.Now()); err != nil {
 		t.Fatal(err)
@@ -498,7 +498,7 @@ func TestFindingsZipLongNonASCIINameStaysUTF8(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := archive.File[0]
-	if entry.NonUTF8 || !utf8.ValidString(entry.Name) || !strings.HasPrefix(entry.Name, "high_跨站脚本") || !strings.HasSuffix(entry.Name, ".md") {
+	if entry.NonUTF8 || !utf8.ValidString(entry.Name) || !strings.HasPrefix(entry.Name, "high_\u8de8\u7ad9\u811a\u672c") || !strings.HasSuffix(entry.Name, ".md") {
 		t.Fatalf("entry name %q (NonUTF8=%v)", entry.Name, entry.NonUTF8)
 	}
 }

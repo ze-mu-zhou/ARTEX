@@ -27,7 +27,7 @@ func testDB(t *testing.T) *db.DB {
 // callInsertAssets calls the insert_assets tool with the given payload.
 func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 	t.Helper()
-	raw, _ := json.Marshal(payload)
+	raw := marshalTestJSON(t, payload)
 	tool := ts.insertAssets()
 	res, err := tool.Call(context.Background(), raw, nil)
 	if err != nil {

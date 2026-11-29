@@ -3,14 +3,15 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"io/fs"
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Platform operation tools (for the built-in Auto agent): create/edit skills,
@@ -65,7 +66,7 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 			}
 			counts, err := as.DeleteByHost(a.Host)
 			if err != nil {
-				return actool.Errorf("delete failed: " + err.Error()), nil
+				return toolFailure("delete failed: " + err.Error())
 			}
 			var total int64
 			for _, n := range counts {
@@ -90,7 +91,11 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			"instructions": strParam("Markdown body instructions (optional)"),
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct{ Name, Description, Instructions string }
+			var a struct {
+				Name         string `json:"name"`
+				Description  string `json:"description"`
+				Instructions string `json:"instructions"`
+			}
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name (must start with a lowercase letter, only letters/digits/hyphens, max 64)"), nil
@@ -100,14 +105,10 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			}
 			dirCP, err := resolveSkillDir(s.skillDir, a.Name)
 			if err != nil {
-				return actool.Errorf("invalid skill path"), nil
+				return toolFailure("invalid skill path")
 			}
 			if dirCP.exists {
 				return actool.Errorf("skill already exists: " + a.Name), nil
-			}
-			path := filepath.Join(s.skillDir, a.Name)
-			if err := os.MkdirAll(path, 0o755); err != nil {
-				return actool.Errorf(safeFSErr(err)), nil
 			}
 			var b strings.Builder
 			b.WriteString("---\n")
@@ -119,9 +120,11 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			} else {
 				fmt.Fprintf(&b, "## %s\n\n1. \n2. \n3. \n", a.Name)
 			}
-			if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(b.String()), 0o644); err != nil {
-				_ = os.RemoveAll(path)
-				return actool.Errorf(safeFSErr(err)), nil
+			if err := createSkillManifest(s.skillDir, a.Name, b.String()); err != nil {
+				if errors.Is(err, fs.ErrExist) {
+					return toolFailure("skill already exists: " + a.Name)
+				}
+				return toolFailure(safeFSErr(err))
 			}
 			return actool.Text("skill created: " + a.Name), nil
 		})
@@ -136,7 +139,11 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			"content": strParam("full file content"),
 		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct{ Name, File, Content string }
+			var a struct {
+				Name    string `json:"name"`
+				File    string `json:"file"`
+				Content string `json:"content"`
+			}
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name"), nil
@@ -151,19 +158,16 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			}
 			skillExists, cp, err := resolveSkillFile(s.skillDir, a.Name, clean)
 			if err != nil {
-				return actool.Errorf("illegal path: invalid path"), nil
+				return toolFailure("illegal path: invalid path")
 			}
 			if !skillExists {
 				return actool.Errorf("skill does not exist: " + a.Name), nil
 			}
 			if cp.realPath == cp.realRoot {
-				return actool.Errorf("illegal path: invalid path"), nil
+				return toolFailure("illegal path: invalid path")
 			}
-			if err := os.MkdirAll(filepath.Dir(cp.realPath), 0o755); err != nil {
-				return actool.Errorf(safeFSErr(err)), nil
-			}
-			if err := os.WriteFile(cp.realPath, []byte(a.Content), 0o644); err != nil {
-				return actool.Errorf(safeFSErr(err)), nil
+			if err := cp.writeSharedFile([]byte(a.Content)); err != nil {
+				return toolFailure(safeFSErr(err))
 			}
 			return actool.Text("skill file written: " + a.Name + "/" + clean), nil
 		})
@@ -275,7 +279,7 @@ func (s *Server) toolMCPStatus() actool.CoreTool {
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			servers, err := s.m.pg.ListMCP()
 			if err != nil {
-				return actool.Errorf("Error: " + err.Error()), nil
+				return toolFailure("Error: " + err.Error())
 			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "%d MCP server(s):\n", len(servers))

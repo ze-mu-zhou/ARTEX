@@ -42,7 +42,11 @@ func (e *Engine) markSettling(taskID string) bool {
 
 func (e *Engine) inflightCounter(taskID string) *int64 {
 	v, _ := e.inflight.LoadOrStore(taskID, new(int64))
-	return v.(*int64)
+	p, ok := v.(*int64)
+	if !ok {
+		return new(int64)
+	}
+	return p
 }
 
 // beginTaskOperation atomically registers a task-owned operation unless deletion
@@ -74,7 +78,9 @@ func (e *Engine) inflightCount(taskID string) int64 {
 func (e *Engine) inflightTotal() int64 {
 	var n int64
 	e.inflight.Range(func(_, v any) bool {
-		n += atomic.LoadInt64(v.(*int64))
+		if p, ok := v.(*int64); ok {
+			n += atomic.LoadInt64(p)
+		}
 		return true
 	})
 	return n
@@ -87,7 +93,8 @@ func (e *Engine) inflightTotal() int64 {
 // the map. 0 = no timeout / not yet stamped.
 func (e *Engine) taskDeadline(t *Task) int64 {
 	if v, ok := e.deadline.Load(t.ID); ok {
-		return v.(int64)
+		ts, _ := v.(int64)
+		return ts
 	}
 	deadlineAt := t.lifecycleSnapshot().DeadlineAt
 	if deadlineAt > 0 {
@@ -206,10 +213,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			continue
 		}
 		if remaining := time.Until(time.Unix(dl, 0)); remaining > 0 {
-			nap := remaining
-			if nap > deadlineMaxSleep {
-				nap = deadlineMaxSleep
-			}
+			nap := min(remaining, deadlineMaxSleep)
 			if sleepCtx(ctx, nap) {
 				return
 			}
@@ -240,7 +244,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task, budget bool) {
 	for e.inflightCount(t.ID) > 0 {
 		if time.Now().After(hardStop) {
 			log.Printf("[deadline] task %s drain timed out (%s), hard-cancelling running runs", t.ID, settleDrainGrace)
-			e.cancelExec(t.ID, agent.AbortSettleDrainTimeout)
+			e.cancelExec(t.ID, agent.ErrAbortSettleDrainTimeout)
 			_ = sleepCtx(ctx, 3*time.Second) // give the worker branches a moment to persist/classify
 			break
 		}

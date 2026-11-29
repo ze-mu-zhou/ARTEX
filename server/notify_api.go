@@ -63,7 +63,7 @@ type notifyDeliveryDTO struct {
 func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
 	var cfg map[string]any
 	if len(ch.Config) > 0 {
-		_ = json.Unmarshal(ch.Config, &cfg)
+		logIgnoredErr("decode notification configuration", json.Unmarshal(ch.Config, &cfg))
 	}
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -88,7 +88,8 @@ func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
 }
 
 func toNotifyDeliveryDTO(dl *db.NotificationDelivery) notifyDeliveryDTO {
-	snap, _ := parseSnapshot(dl)
+	snap, err := parseSnapshot(dl)
+	logIgnoredErr("decode notification preview", err)
 	dto := notifyDeliveryDTO{
 		ID:          dl.ID,
 		FindingID:   dl.FindingID,
@@ -130,8 +131,8 @@ func (s *Server) notifyMeta(w http.ResponseWriter, r *http.Request) {
 			"secret_keys":          ch.SecretKeys(),
 		})
 	}
-	baseURL, _, _ := pg.GetSetting(settingNotifyPublicBaseURL)
-	digest, _, _ := pg.GetSetting(settingNotifyDigestMinutes)
+	baseURL, _ := optionalSetting(pg, settingNotifyPublicBaseURL)
+	digest, _ := optionalSetting(pg, settingNotifyDigestMinutes)
 	stats, err := pg.NotificationStatsSnapshot(r.Context())
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -192,7 +193,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Kind == nil || !notify.ValidKind(*req.Kind) {
-		writeErr(w, 400, fmt.Sprintf("invalid channel type, available: %s", strings.Join(notify.Kinds(), " / ")))
+		writeErr(w, 400, "invalid channel type, available: "+strings.Join(notify.Kinds(), " / "))
 		return
 	}
 	name := ""
@@ -249,10 +250,18 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		raw, _ := json.Marshal(req.Filter)
+		raw, err := json.Marshal(req.Filter)
+		if err != nil {
+			writeErr(w, 500, "could not encode notification configuration")
+			return
+		}
 		ch.Filter = raw
 	}
-	rawCfg, _ := json.Marshal(req.Config)
+	rawCfg, err := json.Marshal(req.Config)
+	if err != nil {
+		writeErr(w, 500, "could not encode notification configuration")
+		return
+	}
 	ch.Config = rawCfg
 
 	id, err := pg.SaveNotificationChannel(r.Context(), ch)
@@ -289,7 +298,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	kind := current.Kind
 	if req.Kind != nil {
 		if !notify.ValidKind(*req.Kind) {
-			writeErr(w, 400, fmt.Sprintf("invalid channel type, available: %s", strings.Join(notify.Kinds(), " / ")))
+			writeErr(w, 400, "invalid channel type, available: "+strings.Join(notify.Kinds(), " / "))
 			return
 		}
 		kind = *req.Kind
@@ -299,7 +308,10 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	var stored map[string]any
 	if kind == current.Kind {
 		if len(current.Config) > 0 {
-			_ = json.Unmarshal(current.Config, &stored)
+			if err := json.Unmarshal(current.Config, &stored); err != nil {
+				writeErr(w, 500, "invalid stored notification configuration")
+				return
+			}
 		}
 	}
 	if stored == nil {
@@ -318,7 +330,11 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rawCfg, _ := json.Marshal(merged)
+	rawCfg, err := json.Marshal(merged)
+	if err != nil {
+		writeErr(w, 500, "could not encode notification configuration")
+		return
+	}
 
 	ch := &db.NotificationChannel{
 		ID:         id,
@@ -358,7 +374,11 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		raw, _ := json.Marshal(req.Filter)
+		raw, err := json.Marshal(req.Filter)
+		if err != nil {
+			writeErr(w, 500, "could not encode notification configuration")
+			return
+		}
 		ch.Filter = raw
 	}
 
@@ -440,7 +460,10 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	var cfg map[string]any
 	if len(ch.Config) > 0 {
-		_ = json.Unmarshal(ch.Config, &cfg)
+		if err := json.Unmarshal(ch.Config, &cfg); err != nil {
+			writeErr(w, 500, "invalid stored notification configuration")
+			return
+		}
 	}
 	if err := channel.Validate(cfg); err != nil {
 		writeErr(w, 400, err.Error())
@@ -485,8 +508,7 @@ func notifyTestMessage(baseURL string) notify.Message {
 
 // notifierBaseURL reads the external address used for back-links.
 func (s *Server) notifierBaseURL(pg *db.DB) string {
-	v, _, _ := pg.GetSetting(settingNotifyPublicBaseURL)
-	return trimTrailingSlash(v)
+	return trimTrailingSlash(notifyPublicBaseURL(pg))
 }
 
 func (s *Server) notifyListDeliveries(w http.ResponseWriter, r *http.Request) {

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -71,7 +72,7 @@ func normalizeMatchersJSON(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func scanTamperHook(row interface{ Scan(...any) error }) (TrafficTamperHook, error) {
+func scanTamperHook(row rowScanner) (TrafficTamperHook, error) {
 	var h TrafficTamperHook
 	var matchers, source string
 	err := row.Scan(&h.ID, &h.Name, &h.Enabled, &h.Phase, &h.Priority, &matchers, &source, &h.SourceSHA256, &h.Version, &h.Note, &h.CreatedAt, &h.UpdatedAt)
@@ -85,7 +86,7 @@ func scanTamperHook(row interface{ Scan(...any) error }) (TrafficTamperHook, err
 	return h, err
 }
 
-func scanTamperHookVersion(row interface{ Scan(...any) error }) (TrafficTamperHookVersion, error) {
+func scanTamperHookVersion(row rowScanner) (TrafficTamperHookVersion, error) {
 	var v TrafficTamperHookVersion
 	var matchers, source string
 	err := row.Scan(&v.ID, &v.HookID, &v.Version, &v.Name, &v.Phase, &v.Priority, &matchers, &source, &v.SourceSHA256, &v.Note, &v.CreatedAt)
@@ -115,13 +116,13 @@ func sealTamperHookVersion(h TrafficTamperHook) (matchers, source string, err er
 	return matchers, source, err
 }
 
-func (d *DB) tamperHookTx(fn func(tx *sql.Tx) error) error {
-	tx, err := d.Begin()
+func (d *DB) tamperHookTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.Exec(`LOCK TABLE traffic_tamper_hooks IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE traffic_tamper_hooks IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 		return err
 	}
 	if err := fn(tx); err != nil {
@@ -130,9 +131,9 @@ func (d *DB) tamperHookTx(fn func(tx *sql.Tx) error) error {
 	return tx.Commit()
 }
 
-func tamperHookEnabledRoom(tx *sql.Tx, id int64) error {
+func tamperHookEnabledRoom(ctx context.Context, tx *sql.Tx, id int64) error {
 	var n int
-	if err := tx.QueryRow(`SELECT count(*) FROM traffic_tamper_hooks WHERE enabled AND id<>$1`, id).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM traffic_tamper_hooks WHERE enabled AND id<>$1`, id).Scan(&n); err != nil {
 		return err
 	}
 	if n >= MaxEnabledTrafficTamperHooks {
@@ -141,19 +142,19 @@ func tamperHookEnabledRoom(tx *sql.Tx, id int64) error {
 	return nil
 }
 
-func recordTamperHookVersionTx(tx *sql.Tx, h TrafficTamperHook) error {
+func recordTamperHookVersionTx(ctx context.Context, tx *sql.Tx, h TrafficTamperHook) error {
 	matchers, source, err := sealTamperHookVersion(h)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO traffic_tamper_hook_versions(hook_id, version, name, phase, priority, matchers, source, source_sha256, note)
 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)`,
 		h.ID, h.Version, h.Name, h.Phase, h.Priority, matchers, source, h.SourceSHA256, h.Note); err != nil {
 		return err
 	}
 	// Retain at most MaxTamperHookVersions newest revisions per hook.
-	_, err = tx.Exec(`
+	_, err = tx.ExecContext(ctx, `
 DELETE FROM traffic_tamper_hook_versions
  WHERE hook_id=$1 AND id NOT IN (
    SELECT id FROM traffic_tamper_hook_versions WHERE hook_id=$1 ORDER BY version DESC LIMIT $2
@@ -163,11 +164,11 @@ DELETE FROM traffic_tamper_hook_versions
 
 // ListTrafficTamperHooks returns all hooks in execution order (priority ASC, id ASC).
 func (d *DB) ListTrafficTamperHooks() ([]TrafficTamperHook, error) {
-	rows, err := d.Query(`SELECT ` + tamperHookCols + ` FROM traffic_tamper_hooks ORDER BY priority, id`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+tamperHookCols+` FROM traffic_tamper_hooks ORDER BY priority, id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []TrafficTamperHook
 	for rows.Next() {
 		h, err := scanTamperHook(rows)
@@ -181,12 +182,13 @@ func (d *DB) ListTrafficTamperHooks() ([]TrafficTamperHook, error) {
 
 // GetTrafficTamperHook returns one hook, or sql.ErrNoRows when absent.
 func (d *DB) GetTrafficTamperHook(id int64) (TrafficTamperHook, error) {
-	return scanTamperHook(d.QueryRow(`SELECT `+tamperHookCols+` FROM traffic_tamper_hooks WHERE id=$1`, id))
+	return scanTamperHook(d.QueryRowContext(context.Background(), `SELECT `+tamperHookCols+` FROM traffic_tamper_hooks WHERE id=$1`, id))
 }
 
 // CreateTrafficTamperHook inserts a new hook (always disabled, version 1) and
 // records version 1 in traffic_tamper_hook_versions.
 func (d *DB) CreateTrafficTamperHook(h TrafficTamperHook) (out TrafficTamperHook, err error) {
+	ctx := context.Background()
 	h.Enabled = false
 	h.Version = 1
 	h.SourceSHA256 = hookSourceSHA256(h.Source)
@@ -194,22 +196,22 @@ func (d *DB) CreateTrafficTamperHook(h TrafficTamperHook) (out TrafficTamperHook
 	if err != nil {
 		return out, err
 	}
-	err = d.tamperHookTx(func(tx *sql.Tx) error {
+	err = d.tamperHookTx(ctx, func(tx *sql.Tx) error {
 		var n int
-		if err := tx.QueryRow(`SELECT count(*) FROM traffic_tamper_hooks`).Scan(&n); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM traffic_tamper_hooks`).Scan(&n); err != nil {
 			return err
 		}
 		if n >= MaxTrafficTamperHooks {
 			return ErrTrafficTamperHookLimit
 		}
-		out, err = scanTamperHook(tx.QueryRow(`
+		out, err = scanTamperHook(tx.QueryRowContext(ctx, `
 INSERT INTO traffic_tamper_hooks(name, enabled, phase, priority, matchers, source, source_sha256, version, note)
 VALUES ($1, false, $2, $3, $4::jsonb, $5, $6, 1, $7)
 RETURNING `+tamperHookCols, h.Name, h.Phase, h.Priority, matchers, source, h.SourceSHA256, h.Note))
 		if err != nil {
 			return err
 		}
-		return recordTamperHookVersionTx(tx, out)
+		return recordTamperHookVersionTx(ctx, tx, out)
 	})
 	return out, err
 }
@@ -217,8 +219,9 @@ RETURNING `+tamperHookCols, h.Name, h.Phase, h.Priority, matchers, source, h.Sou
 // UpdateTrafficTamperHook updates a hook, increments its version, and appends
 // the new revision to traffic_tamper_hook_versions.
 func (d *DB) UpdateTrafficTamperHook(id int64, edit func(stored TrafficTamperHook) (TrafficTamperHook, error)) (out TrafficTamperHook, err error) {
-	err = d.tamperHookTx(func(tx *sql.Tx) error {
-		stored, err := scanTamperHook(tx.QueryRow(`SELECT `+tamperHookCols+` FROM traffic_tamper_hooks WHERE id=$1`, id))
+	ctx := context.Background()
+	err = d.tamperHookTx(ctx, func(tx *sql.Tx) error {
+		stored, err := scanTamperHook(tx.QueryRowContext(ctx, `SELECT `+tamperHookCols+` FROM traffic_tamper_hooks WHERE id=$1`, id))
 		if err != nil {
 			return err
 		}
@@ -227,7 +230,7 @@ func (d *DB) UpdateTrafficTamperHook(id int64, edit func(stored TrafficTamperHoo
 			return err
 		}
 		if next.Enabled && !stored.Enabled {
-			if err := tamperHookEnabledRoom(tx, id); err != nil {
+			if err := tamperHookEnabledRoom(ctx, tx, id); err != nil {
 				return err
 			}
 		}
@@ -237,7 +240,7 @@ func (d *DB) UpdateTrafficTamperHook(id int64, edit func(stored TrafficTamperHoo
 		if err != nil {
 			return err
 		}
-		out, err = scanTamperHook(tx.QueryRow(`
+		out, err = scanTamperHook(tx.QueryRowContext(ctx, `
 UPDATE traffic_tamper_hooks
    SET name=$2, enabled=$3, phase=$4, priority=$5, matchers=$6::jsonb, source=$7, source_sha256=$8, version=$9, note=$10
  WHERE id=$1
@@ -245,7 +248,7 @@ RETURNING `+tamperHookCols, id, next.Name, next.Enabled, next.Phase, next.Priori
 		if err != nil {
 			return err
 		}
-		return recordTamperHookVersionTx(tx, out)
+		return recordTamperHookVersionTx(ctx, tx, out)
 	})
 	return out, err
 }
@@ -253,28 +256,29 @@ RETURNING `+tamperHookCols, id, next.Name, next.Enabled, next.Phase, next.Priori
 // ToggleTrafficTamperHook sets the enabled state of a hook without creating a
 // new source version.
 func (d *DB) ToggleTrafficTamperHook(id int64, enabled bool) error {
-	return d.tamperHookTx(func(tx *sql.Tx) error {
+	ctx := context.Background()
+	return d.tamperHookTx(ctx, func(tx *sql.Tx) error {
 		if enabled {
-			if err := tamperHookEnabledRoom(tx, id); err != nil {
+			if err := tamperHookEnabledRoom(ctx, tx, id); err != nil {
 				return err
 			}
 		}
-		return oneRow(tx.Exec(`UPDATE traffic_tamper_hooks SET enabled=$2 WHERE id=$1`, id, enabled))
+		return oneRow(tx.ExecContext(ctx, `UPDATE traffic_tamper_hooks SET enabled=$2 WHERE id=$1`, id, enabled))
 	})
 }
 
 // DeleteTrafficTamperHook removes a hook and cascades its version history.
 func (d *DB) DeleteTrafficTamperHook(id int64) error {
-	return oneRow(d.Exec(`DELETE FROM traffic_tamper_hooks WHERE id=$1`, id))
+	return oneRow(d.ExecContext(context.Background(), `DELETE FROM traffic_tamper_hooks WHERE id=$1`, id))
 }
 
 // ListTrafficTamperHookVersions returns stored revisions of hookID newest-first.
 func (d *DB) ListTrafficTamperHookVersions(hookID int64) ([]TrafficTamperHookVersion, error) {
-	rows, err := d.Query(`SELECT `+tamperHookVerCols+` FROM traffic_tamper_hook_versions WHERE hook_id=$1 ORDER BY version DESC`, hookID)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+tamperHookVerCols+` FROM traffic_tamper_hook_versions WHERE hook_id=$1 ORDER BY version DESC`, hookID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []TrafficTamperHookVersion
 	for rows.Next() {
 		v, err := scanTamperHookVersion(rows)
@@ -290,12 +294,13 @@ func (d *DB) ListTrafficTamperHookVersions(hookID int64) ([]TrafficTamperHookVer
 // phase, priority, name, and note as a new monotonic version (preserving full
 // append-only version history and keeping the current enabled flag).
 func (d *DB) RollbackTrafficTamperHook(hookID int64, targetVersion int) (out TrafficTamperHook, err error) {
-	err = d.tamperHookTx(func(tx *sql.Tx) error {
-		stored, err := scanTamperHook(tx.QueryRow(`SELECT `+tamperHookCols+` FROM traffic_tamper_hooks WHERE id=$1`, hookID))
+	ctx := context.Background()
+	err = d.tamperHookTx(ctx, func(tx *sql.Tx) error {
+		stored, err := scanTamperHook(tx.QueryRowContext(ctx, `SELECT `+tamperHookCols+` FROM traffic_tamper_hooks WHERE id=$1`, hookID))
 		if err != nil {
 			return err
 		}
-		rev, err := scanTamperHookVersion(tx.QueryRow(`SELECT `+tamperHookVerCols+` FROM traffic_tamper_hook_versions WHERE hook_id=$1 AND version=$2`, hookID, targetVersion))
+		rev, err := scanTamperHookVersion(tx.QueryRowContext(ctx, `SELECT `+tamperHookVerCols+` FROM traffic_tamper_hook_versions WHERE hook_id=$1 AND version=$2`, hookID, targetVersion))
 		if err != nil {
 			return err
 		}
@@ -315,7 +320,7 @@ func (d *DB) RollbackTrafficTamperHook(hookID int64, targetVersion int) (out Tra
 		if err != nil {
 			return err
 		}
-		out, err = scanTamperHook(tx.QueryRow(`
+		out, err = scanTamperHook(tx.QueryRowContext(ctx, `
 UPDATE traffic_tamper_hooks
    SET name=$2, phase=$3, priority=$4, matchers=$5::jsonb, source=$6, source_sha256=$7, version=$8, note=$9
  WHERE id=$1
@@ -323,7 +328,7 @@ RETURNING `+tamperHookCols, hookID, next.Name, next.Phase, next.Priority, matche
 		if err != nil {
 			return err
 		}
-		return recordTamperHookVersionTx(tx, out)
+		return recordTamperHookVersionTx(ctx, tx, out)
 	})
 	return out, err
 }

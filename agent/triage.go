@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -122,7 +123,7 @@ type SystemOneClient struct {
 	HTTP    *http.Client
 }
 
-// Таймаут запроса к decider. замер: латентность 0.26-0.57 с при ширине до 11 и 1.29 с на 29
+// TriageHTTPTimeout ограничивает время запроса к decider. замер: латентность 0.26-0.57 с при ширине до 11 и 1.29 с на 29
 // (stage3_width.py 2026-11-22), 3.83-3.96 с на 27B-варианте (этап 0, 2026-11-21); у пула
 // conc=2 и нет очереди, занятость добавляет ожидание. запас ~5x к худшему замеру.
 // при превышении: ошибка -> fail open, находка регистрируется как раньше.
@@ -140,7 +141,7 @@ func (c *SystemOneClient) http() *http.Client {
 // Duplicate asks which existing finding, if any, is the same defect as cand.
 func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, existing []TriageCandidate) (DuplicateAnswer, error) {
 	if strings.TrimSpace(c.BaseURL) == "" || strings.TrimSpace(c.Model) == "" {
-		return DuplicateAnswer{}, fmt.Errorf("triage: base_url and model are required")
+		return DuplicateAnswer{}, errors.New("triage: base_url and model are required")
 	}
 	if len(existing) == 0 || strings.TrimSpace(cand.Summary) == "" {
 		return DuplicateAnswer{}, nil
@@ -172,7 +173,7 @@ func (c *SystemOneClient) Duplicate(ctx context.Context, cand TriageCandidate, e
 	if err != nil {
 		return DuplicateAnswer{}, err
 	}
-	defer resp.Body.Close()
+	defer closeAfterUse(resp.Body)
 	// 1 MiB: ответ decider — это JSON вероятностей, замеренный 0.3-2 КБ (живые прогоны),
 	// то есть запас ~500x; потолок страхует от чатоподобного эндпоинта вместо decision.
 	// при превышении: тело читается частично, JSON может не распарситься -> fail open.
@@ -257,7 +258,7 @@ func parseDuplicateAnswer(raw []byte, existingIDs map[int64]bool) (DuplicateAnsw
 	}
 	a, ok := resp.Answers["duplicate_of"]
 	if !ok {
-		return DuplicateAnswer{}, fmt.Errorf("triage: answer has no duplicate_of")
+		return DuplicateAnswer{}, errors.New("triage: answer has no duplicate_of")
 	}
 	conf := a.Confidence
 	if conf == 0 && a.Probabilities != nil {
@@ -268,10 +269,11 @@ func parseDuplicateAnswer(raw []byte, existingIDs map[int64]bool) (DuplicateAnsw
 		return DuplicateAnswer{Confidence: conf}, nil
 	}
 	id, err := strconv.ParseInt(choice, 10, 64)
-	if err != nil || !existingIDs[id] {
-		return DuplicateAnswer{Confidence: conf}, nil
+	answer := DuplicateAnswer{Confidence: conf}
+	if err == nil && existingIDs[id] {
+		answer.DuplicateOf = id
 	}
-	return DuplicateAnswer{DuplicateOf: id, Confidence: conf}, nil
+	return answer, nil
 }
 
 func capText(s string, n int) string {
@@ -409,8 +411,7 @@ func triageCandidates(nodes []*db.Node, in db.RecordFindingInput) []TriageCandid
 	sort.SliceStable(usable, func(i, j int) bool { return usable[i].ID > usable[j].ID })
 	out := make([]TriageCandidate, 0, triageMaxExisting)
 	for _, n := range triageRelevant(usable, in, triageMaxExisting) {
-		var p map[string]any
-		_ = json.Unmarshal(n.Payload, &p)
+		p := nodeFields(n)
 		out = append(out, TriageCandidate{
 			FindingID: n.FindingID,
 			NodeID:    n.ID,
@@ -437,8 +438,8 @@ func triageCandidates(nodes []*db.Node, in db.RecordFindingInput) []TriageCandid
 // and drops the true partner on a wide graph; relevance keeps what the question is
 // about. Falls back to the newest cap when nothing scores, so behaviour without
 // assets (or on a first finding) is unchanged.
-func triageRelevant(nodes []*db.Node, in db.RecordFindingInput, cap int) []*db.Node {
-	if cap <= 0 || len(nodes) <= cap {
+func triageRelevant(nodes []*db.Node, in db.RecordFindingInput, limit int) []*db.Node {
+	if limit <= 0 || len(nodes) <= limit {
 		return nodes
 	}
 	candEP := endpointTokens(in.Summary)
@@ -448,8 +449,7 @@ func triageRelevant(nodes []*db.Node, in db.RecordFindingInput, cap int) []*db.N
 	}
 	ranked := make([]scored, 0, len(nodes))
 	for _, n := range nodes {
-		var p map[string]any
-		_ = json.Unmarshal(n.Payload, &p)
+		p := nodeFields(n)
 		s := 0
 		if in.VulnClass != "" && strField(p, "vulnclass") == in.VulnClass {
 			s += 2
@@ -473,9 +473,9 @@ func triageRelevant(nodes []*db.Node, in db.RecordFindingInput, cap int) []*db.N
 		}
 		return ranked[i].n.ID > ranked[j].n.ID
 	})
-	out := make([]*db.Node, 0, cap)
+	out := make([]*db.Node, 0, limit)
 	for _, r := range ranked {
-		if len(out) >= cap {
+		if len(out) >= limit {
 			break
 		}
 		out = append(out, r.n)
@@ -483,7 +483,7 @@ func triageRelevant(nodes []*db.Node, in db.RecordFindingInput, cap int) []*db.N
 	return out
 }
 
-var endpointTokenRe = regexp.MustCompile(`/(?:rest|api|v[0-9])/[a-z0-9_{}./-]+`)
+var endpointTokenRe = regexp.MustCompile(`/(?:rest|api|v\d)/[a-z0-9_{}./-]+`)
 
 func endpointTokens(s string) map[string]bool {
 	out := map[string]bool{}

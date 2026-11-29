@@ -16,7 +16,8 @@ func testSetup(t *testing.T) (*DB, *AssetStore, *CompanyStore) {
 	if err != nil {
 		SkipPGUnavailable(t, err)
 	}
-	return d, d.Assets(), d.Companies()
+	assets, companies := d.Assets(), d.Companies()
+	return d, assets, companies
 }
 
 // deleteAsset removes one v2 asset by id.
@@ -645,11 +646,11 @@ func TestQueryByTask(t *testing.T) {
 // at 25 per page must be fully pageable.
 func TestQueryByTaskPaging(t *testing.T) {
 	d, av2, _ := testSetup(t)
-	defer d.Close()
+	t.Cleanup(func() { d.Close() })
 
 	const taskID = int64(99998)
 	const n = 60
-	for i := 0; i < n; i++ {
+	createAsset := func(i int) {
 		id, err := av2.UpsertRootDomain(UpsertRootDomainReq{
 			Domain: fmt.Sprintf("paging-%02d.querybytask.test", i),
 			TaskID: taskID,
@@ -657,7 +658,10 @@ func TestQueryByTaskPaging(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer deleteAsset(d, id)
+		t.Cleanup(func() { deleteAsset(d, id) })
+	}
+	for i := range n {
+		createAsset(i)
 	}
 
 	total, err := av2.CountByTask(taskID, "root_domain")
@@ -760,7 +764,7 @@ func TestQueryByCompanyPaging(t *testing.T) {
 	defer d.Exec(`DELETE FROM assets WHERE root_domain = 'qbc-paging.io'`)
 
 	const n = 60
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if _, err := av2.UpsertSubdomain(UpsertSubdomainReq{
 			Domain: fmt.Sprintf("paging-%02d.qbc-paging.io", i),
 		}); err != nil {
@@ -1060,7 +1064,7 @@ func TestAssetPaginationUsesStableIDTieBreaker(t *testing.T) {
 	marker := fmt.Sprintf("stable-page-%d", stamp)
 	sharedSeen := time.Date(2026, time.August, 21, 9, 0, 0, 0, time.UTC)
 	ids := make([]int64, 0, 5)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		var id int64
 		domain := fmt.Sprintf("%s-%d.invalid", marker, i)
 		if err := d.QueryRow(`INSERT INTO assets(type,domain,root_domain,task_ids,last_seen)

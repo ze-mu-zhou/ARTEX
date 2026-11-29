@@ -40,7 +40,7 @@ func TestCookieStateChangeNeedsSameOrigin(t *testing.T) {
 	reached := false
 	h := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reached = true
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	// The request host is example.com over plain HTTP, so its origin is
 	// http://example.com (port 80).

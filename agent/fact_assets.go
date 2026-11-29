@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 )
@@ -19,7 +20,7 @@ func (it factItem) factAssetAnchors() ([]int64, error) {
 		return nil, err
 	}
 	if it.AssetIDs != nil && it.TestedAssetIDs != nil && !slices.Equal(assets, tested) {
-		return nil, fmt.Errorf("asset_ids and tested_asset_ids must contain the same asset IDs when both are provided; use one field or correct the conflicting lists")
+		return nil, errors.New("asset_ids and tested_asset_ids must contain the same asset IDs when both are provided; use one field or correct the conflicting lists")
 	}
 	if it.TestedAssetIDs != nil {
 		return tested, nil

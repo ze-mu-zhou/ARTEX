@@ -48,7 +48,9 @@ func TestSecretsNeverReturnedInClear(t *testing.T) {
 	}
 
 	// MCP: echo the masked list entry back with a name change; the key survives.
-	var list struct{ Servers []db.MCPServer }
+	var list struct {
+		Servers []db.MCPServer `json:"servers"`
+	}
 	_ = json.Unmarshal(request("GET", "/api/mcp", "").Body.Bytes(), &list)
 	for _, m := range list.Servers {
 		if m.ID != mcpID {
@@ -58,7 +60,7 @@ func TestSecretsNeverReturnedInClear(t *testing.T) {
 			t.Fatalf("mcp env not masked as expected: %s", m.Env)
 		}
 		m.Name = "t-secapi-renamed"
-		body, _ := json.Marshal(m)
+		body := mustJSON(m)
 		if resp := request("POST", "/api/mcp", string(body)); resp.Code != 200 {
 			t.Fatalf("mcp save: HTTP %d %s", resp.Code, resp.Body.String())
 		}
@@ -114,7 +116,7 @@ func TestMCPMaskedEnvDestinationGuard(t *testing.T) {
 		m := stored(id)
 		m.Env = maskMCPEnv(m.Env)
 		edit(&m)
-		body, _ := json.Marshal(m)
+		body := mustJSON(m)
 		if resp := request("POST", "/api/mcp", string(body)); resp.Code != want {
 			t.Fatalf("want HTTP %d, got %d %s", want, resp.Code, resp.Body.String())
 		}
@@ -230,7 +232,9 @@ func TestProxySecretsAPI(t *testing.T) {
 			t.Fatalf("GET %s: HTTP %d or the proxy returned in clear", path, resp.Code)
 		}
 	}
-	var list struct{ Profiles []LLMProfileDTO }
+	var list struct {
+		Profiles []LLMProfileDTO `json:"profiles"`
+	}
 	_ = json.Unmarshal(request("GET", "/api/llm/profiles", "").Body.Bytes(), &list)
 	for _, p := range list.Profiles {
 		if p.Name == "t-proxy" && (p.Proxy != "__masked__" || !p.ProxySet) {

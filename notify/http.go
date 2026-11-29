@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,8 +17,7 @@ import (
 	"time"
 )
 
-// allowLocalTargets decides whether delivering messages to loopback / link-local
-// addresses is allowed.
+// AllowLocalTargetsEnv names the operator override for delivery to local addresses.
 //
 // Default is deny. These address ranges are not where IM bots or public mail
 // servers live, and what they can reach is very sensitive: the admin port of
@@ -154,7 +154,7 @@ const respBodyLimit = 8 << 10
 // Error classification is a core responsibility of this function: network-layer
 // failures and 5xx/408/429 are "retryable"; the remaining 4xx are "permanent
 // failures" — retrying a 403 just logs the same error 3 times.
-func doJSON(ctx context.Context, method, url string, headers map[string]string, payload any) ([]byte, error) {
+func doJSON(ctx context.Context, method, endpoint string, headers map[string]string, payload any) ([]byte, error) {
 	var body io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -165,12 +165,12 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		}
 		body = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		// Invalid URL — most likely the user mistyped the address; a permanent
 		// failure. err must not be passed through here either: url.Parse's error
 		// text contains the full address.
-		return nil, Permanent(fmt.Errorf("invalid request URL: %s", redactRequestTarget(url)))
+		return nil, Permanent(fmt.Errorf("invalid request URL: %s", redactRequestTarget(endpoint)))
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -194,7 +194,11 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		// and the 502 text the test-send API returns to the frontend.
 		return nil, fmt.Errorf("request failed: %s", redactTransportError(err))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Debug("close notification response body", "err", err)
+		}
+	}()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, respBodyLimit))
 	if readErr != nil {
 		return nil, fmt.Errorf("failed to read response: %w", readErr)
@@ -258,8 +262,7 @@ func redactRequestTarget(raw string) string {
 // cope correctly with all the URL-encoded/escaped variants and is easy to get
 // wrong.
 func redactTransportError(err error) string {
-	var uerr *url.Error
-	if errors.As(err, &uerr) {
+	if uerr, ok := errors.AsType[*url.Error](err); ok {
 		host := ""
 		if u, parseErr := url.Parse(uerr.URL); parseErr == nil {
 			host = u.Host

@@ -11,6 +11,7 @@ import (
 
 // keepProfile restores the process profile after a test that changes it.
 func keepProfile(t *testing.T) {
+	t.Helper()
 	prev := CurrentProfile()
 	t.Cleanup(func() { SetProfile(prev) })
 }
@@ -20,9 +21,7 @@ func TestSetProfileConcurrentAndConsistent(t *testing.T) {
 	names := []string{"off", "quiet", "balanced", "aggressive"}
 	var wg sync.WaitGroup
 	for i := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := range 200 {
 				p, _ := ProfileByName(names[(i+j)%len(names)])
 				SetProfile(p)
@@ -32,7 +31,7 @@ func TestSetProfileConcurrentAndConsistent(t *testing.T) {
 				}
 				_ = CurrentProfile()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	for _, name := range names {
@@ -70,7 +69,7 @@ type recordRT struct{ got *http.Request }
 
 func (r *recordRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	r.got = req
-	return &http.Response{StatusCode: 204, Body: http.NoBody, Request: req}, nil
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: req}, nil
 }
 
 // Off stays a strict passthrough, through Transport and Dynamic alike.
@@ -86,8 +85,15 @@ func TestOffIsPassthroughAfterSetProfile(t *testing.T) {
 	if tr := Current().Transport("x", base); tr != http.RoundTripper(base) {
 		t.Fatalf("off Transport = %T, want the base itself", tr)
 	}
-	req := httptest.NewRequest(http.MethodGet, "http://a.example/", nil)
-	if _, err := Dynamic("x", base).RoundTrip(req); err != nil || base.got != req || req.Header.Get("User-Agent") != "" {
+	req := httptest.NewRequest(http.MethodGet, "http://a.example/", http.NoBody)
+	resp, err := Dynamic("x", base).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if base.got != req || req.Header.Get("User-Agent") != "" {
 		t.Fatalf("off Dynamic: err=%v same request=%v UA=%q", err, base.got == req, req.Header.Get("User-Agent"))
 	}
 	if len(Current().Snapshot()) != 0 {
@@ -135,7 +141,7 @@ func TestSnapshotDoesNotReset(t *testing.T) {
 	srv := newServer(t, 0, nil)
 	tr := g.Transport("ns", nil)
 	for range 3 {
-		req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL, http.NoBody)
 		resp, err := tr.RoundTrip(req)
 		if err != nil {
 			t.Fatal(err)

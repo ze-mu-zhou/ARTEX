@@ -1,7 +1,6 @@
 package intercept
 
 import (
-	"encoding/json"
 	"slices"
 	"testing"
 )
@@ -60,7 +59,7 @@ func TestNormalizeTarget(t *testing.T) {
 }
 
 func targetsOf(tool string, input any) []Target {
-	raw, _ := json.Marshal(input)
+	raw := mustMarshal(input)
 	return ExtractTargets(tool, raw)
 }
 

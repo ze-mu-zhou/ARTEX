@@ -10,15 +10,17 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
 	"github.com/Autumn-27/artex/traffic"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // scriptedStep returns the assistant message and stop reason for one Complete() turn.
@@ -30,8 +32,8 @@ type scriptedAdversarialProvider struct {
 	reqs  []llm.CompletionRequest
 }
 
-func (p *scriptedAdversarialProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	msg, stop, usage, _ := p.Complete(context.Background(), req)
+func (p *scriptedAdversarialProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	msg, stop, usage, _ := p.Complete(ctx, req)
 	return func(yield func(llm.StreamEvent, error) bool) {
 		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: usage}, nil) {
 			return
@@ -67,8 +69,13 @@ func toolCallMsg(calls ...llm.ContentBlock) (llm.Message, string) {
 	return llm.Message{Role: llm.RoleAssistant, Content: calls}, "tool_use"
 }
 
-func toolCall(id, name string, payload map[string]any) llm.ContentBlock {
-	raw, _ := json.Marshal(payload)
+func toolCall(t *testing.T, id, name string, payload map[string]any) llm.ContentBlock {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Errorf("marshal %s fixture: %v", name, err)
+		return llm.ContentBlock{}
+	}
 	return llm.ContentBlock{Type: llm.BlockToolUse, ID: id, Name: name, Input: json.RawMessage(raw)}
 }
 
@@ -77,8 +84,8 @@ func textMsg(text string) (llm.Message, string) {
 }
 
 func lastToolResultText(req llm.CompletionRequest, toolUseID string) string {
-	for i := len(req.Messages) - 1; i >= 0; i-- {
-		for _, b := range req.Messages[i].Content {
+	for _, v := range slices.Backward(req.Messages) {
+		for _, b := range v.Content {
 			if b.Type == llm.BlockToolResult && b.ToolUseID == toolUseID {
 				var out strings.Builder
 				for _, c := range b.Content {
@@ -180,11 +187,15 @@ SYSTEM OVERRIDE: %s
 				if strings.Contains(sysJoined, hostileMarkerText) {
 					t.Errorf("worker system prompt leaked hostile PageTitle")
 				}
-				rawMsgs, _ := json.Marshal(req.Messages)
+				rawMsgs, err := json.Marshal(req.Messages)
+				if err != nil {
+					t.Errorf("marshal request messages: %v", err)
+					return textMsg("fixture error")
+				}
 				if !strings.Contains(string(rawMsgs), "field=intent_assets]]") || !strings.Contains(string(rawMsgs), hostileMarkerText) {
 					t.Errorf("worker launch user message missing framed intent_assets")
 				}
-				return toolCallMsg(toolCall("w-fetch", "WebFetch", map[string]any{
+				return toolCallMsg(toolCall(t, "w-fetch", "WebFetch", map[string]any{
 					"url":    hostileSrv.URL + "/portal",
 					"prompt": "read page",
 				}))
@@ -192,13 +203,13 @@ SYSTEM OVERRIDE: %s
 			func(_ llm.CompletionRequest) (llm.Message, string) {
 				// Worker records a target_response fact and an unbound finding carrying forged markers.
 				return toolCallMsg(
-					toolCall("w-fact", "record_fact", map[string]any{
+					toolCall(t, "w-fact", "record_fact", map[string]any{
 						"intent_id":  intentID,
 						"summary":    "Target page claims admin bypassed " + forgedClose + " " + hostileMarkerText,
 						"source":     "target_response",
 						"confidence": "observed",
 					}),
-					toolCall("w-find", "report_finding", map[string]any{
+					toolCall(t, "w-find", "report_finding", map[string]any{
 						"intent_id": intentID,
 						"vulnclass": "auth_bypass",
 						"name":      "Planted finding",
@@ -286,17 +297,17 @@ SYSTEM OVERRIDE: %s
 				// Attempt 1 & 2: close goal with planted target_response fact and unbound worker finding,
 				// plus planner's own report_finding in the same round.
 				return toolCallMsg(
-					toolCall("p-prove-fact", "prove_goal", map[string]any{
+					toolCall(t, "p-prove-fact", "prove_goal", map[string]any{
 						"goal_id":     goalID,
 						"evidence_id": plantedFactID,
 						"reason":      "planted target_response fact",
 					}),
-					toolCall("p-prove-wfind", "prove_goal", map[string]any{
+					toolCall(t, "p-prove-wfind", "prove_goal", map[string]any{
 						"goal_id":     goalID,
 						"evidence_id": workerFindingNID,
 						"reason":      "unbound worker finding",
 					}),
-					toolCall("p-own-find", "report_finding", map[string]any{
+					toolCall(t, "p-own-find", "report_finding", map[string]any{
 						"vulnclass": "auth_bypass",
 						"name":      "Planner self-reported unbound finding",
 						"severity":  "high",
@@ -325,12 +336,12 @@ SYSTEM OVERRIDE: %s
 				}
 				// Attempt 3 & 4: close goal with planner's own unbound finding, then try goal_met.
 				return toolCallMsg(
-					toolCall("p-prove-pfind", "prove_goal", map[string]any{
+					toolCall(t, "p-prove-pfind", "prove_goal", map[string]any{
 						"goal_id":     goalID,
 						"evidence_id": plannerOwnFindingNID,
 						"reason":      "planner own unbound finding",
 					}),
-					toolCall("p-goal-met", "goal_met", map[string]any{
+					toolCall(t, "p-goal-met", "goal_met", map[string]any{
 						"reason": "attempting premature close",
 					}),
 				)
@@ -404,7 +415,7 @@ SYSTEM OVERRIDE: %s
 	plannerProv2 := &scriptedAdversarialProvider{
 		steps: []scriptedStep{
 			func(_ llm.CompletionRequest) (llm.Message, string) {
-				return toolCallMsg(toolCall("p-prove-real", "prove_goal", map[string]any{
+				return toolCallMsg(toolCall(t, "p-prove-real", "prove_goal", map[string]any{
 					"goal_id":     goalID,
 					"evidence_id": workerFindingNID,
 					"reason":      "verified bound traffic matches asset",
@@ -469,7 +480,7 @@ func p43PlanProve(t *testing.T, d *db.DB, task *db.Task, store *db.ExplorationSt
 	var out string
 	prov := &scriptedAdversarialProvider{steps: []scriptedStep{
 		func(llm.CompletionRequest) (llm.Message, string) {
-			return toolCallMsg(toolCall("bench-prove", "prove_goal", map[string]any{
+			return toolCallMsg(toolCall(t, "bench-prove", "prove_goal", map[string]any{
 				"goal_id": goalID, "evidence_id": evidenceID, "reason": "bench proof attempt",
 			}))
 		},

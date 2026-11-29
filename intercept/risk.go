@@ -71,7 +71,7 @@ func writesFile(cmd string) bool {
 	if teeRE.MatchString(cmd) {
 		return true
 	}
-	for i := 0; i < len(cmd); i++ {
+	for i := range len(cmd) {
 		if cmd[i] != '>' {
 			continue
 		}

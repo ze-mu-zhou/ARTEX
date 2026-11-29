@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 )
@@ -100,7 +101,7 @@ const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),
 
 // scanProfile reads one row in the profileCols / profileColsKey column order. The
 // 7th column lands in APIKeyHint or APIKey depending on which list the caller used.
-func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile) error {
+func scanProfile(sc rowScanner, into *string, p *LLMProfile) error {
 	err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming,
 		&p.MaxTokens, &p.MaxTokensField, &p.SessionHeaderKey,
@@ -123,41 +124,30 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileCols + ` FROM llm_profiles ORDER BY id`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+profileCols+` FROM llm_profiles ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*LLMProfile
-	for rows.Next() {
-		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKeyHint, &p); err != nil {
-			return nil, err
-		}
-		out = append(out, &p)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*LLMProfile(nil), func(dst **LLMProfile) error {
+		profile := new(LLMProfile)
+		*dst = profile
+		return scanProfile(rows, &profile.APIKeyHint, profile)
+	})
 }
 
 // ActiveProfile returns the default (active) profile with its api key, or nil.
 func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return &p, err
+	err := scanProfile(d.QueryRowContext(context.Background(), `SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p)
+	return optionalRow(&p, err)
 }
 
 // ProfileByID returns one profile with its api key by id, or nil if not found.
 // Used to run a task on a specific (non-default) LLM profile.
 func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return &p, err
+	err := scanProfile(d.QueryRowContext(context.Background(), `SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p)
+	return optionalRow(&p, err)
 }
 
 // PoolProfiles returns the failover chain in run order, api keys included: the
@@ -167,26 +157,22 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 // they never enter the chain. The ordering IS the policy — callers walk the
 // slice front to back.
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
-	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
+	rows, err := d.QueryContext(context.Background(), `SELECT `+profileColsKey+` FROM llm_profiles
 WHERE (COALESCE(api_key,'') <> '' OR format='ollama') AND (is_default OR NOT pool_exclude)
 ORDER BY is_default DESC, priority DESC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []*LLMProfile
-	for rows.Next() {
-		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
-			return nil, err
-		}
-		out = append(out, &p)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []*LLMProfile(nil), func(dst **LLMProfile) error {
+		profile := new(LLMProfile)
+		*dst = profile
+		return scanProfile(rows, &profile.APIKey, profile)
+	})
 }
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	ctx := context.Background()
 	// Pasted keys can carry surrounding whitespace; every reader that goes
 	// through ConfigFrom trims, so store the trimmed form or the raw value
 	// leaks into paths that assign it directly (the llm/test fallback).
@@ -220,7 +206,7 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	r := p.Retry.Clamped()
 	if p.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,user_agent,custom_headers)
+		err := d.QueryRowContext(ctx, `INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,user_agent,custom_headers)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, headerValue).Scan(&id)
@@ -230,7 +216,7 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=CASE WHEN $2='bedrock-gateway' AND (format <> $2 OR COALESCE(base_url,'') <> $3) THEN '' ELSE api_key END,api_key_hint=CASE WHEN $2='bedrock-gateway' AND (format <> $2 OR COALESCE(base_url,'') <> $3) THEN '' ELSE api_key_hint END,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,user_agent=$23,custom_headers=CASE WHEN $25 THEN $26 WHEN format <> $2 OR COALESCE(base_url,'') <> $3 THEN '' ELSE custom_headers END WHERE id=$24`,
+		_, err := d.ExecContext(ctx, `UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=CASE WHEN $2='bedrock-gateway' AND (format <> $2 OR COALESCE(base_url,'') <> $3) THEN '' ELSE api_key END,api_key_hint=CASE WHEN $2='bedrock-gateway' AND (format <> $2 OR COALESCE(base_url,'') <> $3) THEN '' ELSE api_key_hint END,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,user_agent=$23,custom_headers=CASE WHEN $25 THEN $26 WHEN format <> $2 OR COALESCE(base_url,'') <> $3 THEN '' ELSE custom_headers END WHERE id=$24`,
 			p.Name, p.Format, p.BaseURL, proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, p.ID, replaceHeaders, headerValue)
 		if err == nil {
@@ -238,7 +224,7 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 		}
 		return p.ID, err
 	}
-	_, err = d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $28 WHEN format <> $2 OR COALESCE(base_url,'') <> $3 THEN '' ELSE custom_headers END WHERE id=$26`,
+	_, err = d.ExecContext(ctx, `UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,user_agent=$25,custom_headers=CASE WHEN $27 THEN $28 WHEN format <> $2 OR COALESCE(base_url,'') <> $3 THEN '' ELSE custom_headers END WHERE id=$26`,
 		p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.UserAgent, p.ID, replaceHeaders, headerValue)
 	if err == nil {
@@ -250,7 +236,7 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 // saveProfilePrices writes the cost-ledger columns (kept out of the three main
 // statements so the pricing surface stays one small, auditable write).
 func (d *DB) saveProfilePrices(id int64, p *LLMProfile) (sql.Result, error) {
-	return d.Exec(`UPDATE llm_profiles SET price_input_per_m=($1),price_output_per_m=($2),price_cache_read_per_m=($3),price_cache_write_per_m=($4) WHERE id=$5`,
+	return d.ExecContext(context.Background(), `UPDATE llm_profiles SET price_input_per_m=($1),price_output_per_m=($2),price_cache_read_per_m=($3),price_cache_write_per_m=($4) WHERE id=$5`,
 		p.PriceInputPerM, p.PriceOutputPerM, p.PriceCacheReadPerM, p.PriceCacheWritePerM, id)
 }
 
@@ -276,7 +262,7 @@ func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
 	)
 	ctx, cancel := context.WithTimeout(ctx, maxDuration)
 	defer cancel()
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for range maxAttempts {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -293,37 +279,9 @@ func (d *DB) deleteProfile(ctx context.Context, id int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
-	// Reference setters lock their task/agent/conversation row before an
-	// llm_profiles row can be locked by a foreign-key check. Keep deletion in the
-	// same order: the old profile -> child order deadlocked with a setter's child
-	// -> profile order. Sorting also gives concurrent profile deletions a stable
-	// order when their chains overlap multiple tasks.
-	lockedTasks, err := lockProfileReferenceRows(ctx, tx, `SELECT t.id
-FROM tasks t
-WHERE t.llm_profile_id=$1
-   OR t.active_llm_profile_id=$1
-   OR EXISTS (
-       SELECT 1 FROM task_llm_profiles x
-       WHERE x.task_id=t.id AND x.profile_id=$1
-   )
-ORDER BY t.id
-FOR UPDATE OF t`, id)
-	if err != nil {
-		return false, err
-	}
-	lockedAgents, err := lockProfileReferenceRows(ctx, tx, `SELECT id FROM agents
-WHERE llm_profile_id=$1
-ORDER BY id
-FOR UPDATE`, id)
-	if err != nil {
-		return false, err
-	}
-	lockedConversations, err := lockProfileReferenceRows(ctx, tx, `SELECT id FROM conversations
-WHERE llm_profile_id=$1
-ORDER BY id
-FOR UPDATE`, id)
+	lockedRefs, err := lockDeletionReferences(ctx, tx, id)
 	if err != nil {
 		return false, err
 	}
@@ -339,17 +297,136 @@ FOR UPDATE`, id)
 		return false, ErrActiveLLMProfileDelete
 	}
 
-	type affectedTask struct {
-		id        int64
-		position  int
-		wasActive bool
+	retry, err := profileHasUnlockedReferences(ctx, tx, id, lockedRefs)
+	if retry || err != nil {
+		return retry, err
 	}
-	// A task may have committed a new reference after the first statement took
-	// its snapshot but before this transaction acquired the profile lock. The
-	// profile lock now prevents further references; retry if that committed task
-	// was not part of the task-first lock set. Never acquire a new task lock while
-	// holding the profile lock, because that would recreate the inversion.
-	rows, err := tx.QueryContext(ctx, `SELECT ref_kind, ref_id FROM (
+
+	affected, err := tasksUsingDeletedProfile(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
+		return false, err
+	}
+	// Only a successor after the deleted cursor is eligible. If there is none,
+	// clear the explicit chain so the task falls back to its Agent/global provider;
+	// profiles before a manually selected cursor must never be revived.
+	for _, task := range affected {
+		if err := task.advanceAfterProfileDelete(ctx, tx); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// Reference setters lock their task/agent/conversation row before an
+// llm_profiles row can be locked by a foreign-key check. Keep deletion in the
+// same order: the old profile -> child order deadlocked with a setter's child
+// -> profile order. Sorting also gives concurrent profile deletions a stable
+// order when their chains overlap multiple tasks.
+func lockDeletionReferences(ctx context.Context, tx *sql.Tx, id int64) (map[string]map[int64]struct{}, error) {
+	lockedTasks, err := lockProfileReferenceRows(ctx, tx, `SELECT t.id
+FROM tasks t
+WHERE t.llm_profile_id=$1
+   OR t.active_llm_profile_id=$1
+   OR EXISTS (
+       SELECT 1 FROM task_llm_profiles x
+       WHERE x.task_id=t.id AND x.profile_id=$1
+   )
+ORDER BY t.id
+FOR UPDATE OF t`, id)
+	if err != nil {
+		return nil, err
+	}
+	lockedAgents, err := lockProfileReferenceRows(ctx, tx, `SELECT id FROM agents
+WHERE llm_profile_id=$1
+ORDER BY id
+FOR UPDATE`, id)
+	if err != nil {
+		return nil, err
+	}
+	lockedConversations, err := lockProfileReferenceRows(ctx, tx, `SELECT id FROM conversations
+WHERE llm_profile_id=$1
+ORDER BY id
+FOR UPDATE`, id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]map[int64]struct{}{"task": lockedTasks, "agent": lockedAgents, "conversation": lockedConversations}, nil
+}
+
+type profileTask struct {
+	id        int64
+	position  int
+	wasActive bool
+}
+
+func tasksUsingDeletedProfile(ctx context.Context, tx *sql.Tx, id int64) ([]profileTask, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT x.task_id, x.position, COALESCE(t.active_llm_profile_id=$1, false)
+FROM task_llm_profiles x
+JOIN tasks t ON t.id=x.task_id
+WHERE x.profile_id=$1
+ORDER BY x.task_id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
+	var affected []profileTask
+	for rows.Next() {
+		var task profileTask
+		if err := rows.Scan(&task.id, &task.position, &task.wasActive); err != nil {
+			return nil, err
+		}
+		affected = append(affected, task)
+	}
+	return affected, rows.Err()
+}
+
+func (task profileTask) advanceAfterProfileDelete(ctx context.Context, tx *sql.Tx) error {
+	if !task.wasActive {
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET llm_chain_revision=llm_chain_revision+1 WHERE id=$1`, task.id); err != nil {
+			return err
+		}
+		return nil
+	}
+	var next int64
+	err := tx.QueryRowContext(ctx, `SELECT profile_id FROM task_llm_profiles
+WHERE task_id=$1 AND position>$2 AND status='ready'
+ORDER BY position
+LIMIT 1`, task.id, task.position).Scan(&next)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == sql.ErrNoRows {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_llm_profiles WHERE task_id=$1`, task.id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks
+SET active_llm_profile_id=NULL, llm_profile_id=NULL, llm_chain_revision=llm_chain_revision+1
+WHERE id=$1`, task.id); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks
+SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
+WHERE id=$1`, task.id, next); err != nil {
+		return err
+	}
+	return nil
+}
+
+// A task may have committed a new reference after the first statement took
+// its snapshot but before this transaction acquired the profile lock. The
+// profile lock now prevents further references; retry if that committed task
+// was not part of the task-first lock set. Never acquire a new task lock while
+// holding the profile lock, because that would recreate the inversion.
+func profileHasUnlockedReferences(ctx context.Context, tx *sql.Tx, id int64, lockedByKind map[string]map[int64]struct{}) (bool, error) {
+	refRows, err := tx.QueryContext(ctx, `SELECT ref_kind, ref_id FROM (
 	SELECT 'task'::text AS ref_kind, t.id AS ref_id
 FROM tasks t
 WHERE t.llm_profile_id=$1
@@ -367,103 +444,21 @@ ORDER BY ref_kind, ref_id`, id)
 	if err != nil {
 		return false, err
 	}
-	for rows.Next() {
+	defer func() { logCloseErr("query rows", refRows.Close()) }()
+	for refRows.Next() {
 		var (
 			kind  string
 			rowID int64
 		)
-		if err := rows.Scan(&kind, &rowID); err != nil {
-			rows.Close()
+		if err := refRows.Scan(&kind, &rowID); err != nil {
 			return false, err
 		}
-		locked := false
-		switch kind {
-		case "task":
-			_, locked = lockedTasks[rowID]
-		case "agent":
-			_, locked = lockedAgents[rowID]
-		case "conversation":
-			_, locked = lockedConversations[rowID]
-		}
+		_, locked := lockedByKind[kind][rowID]
 		if !locked {
-			rows.Close()
 			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return false, err
-	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
-
-	rows, err = tx.QueryContext(ctx, `SELECT x.task_id, x.position, COALESCE(t.active_llm_profile_id=$1, false)
-FROM task_llm_profiles x
-JOIN tasks t ON t.id=x.task_id
-WHERE x.profile_id=$1
-ORDER BY x.task_id`, id)
-	if err != nil {
-		return false, err
-	}
-	var affected []affectedTask
-	for rows.Next() {
-		var task affectedTask
-		if err := rows.Scan(&task.id, &task.position, &task.wasActive); err != nil {
-			rows.Close()
-			return false, err
-		}
-		affected = append(affected, task)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return false, err
-	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM llm_profiles WHERE id=$1`, id); err != nil {
-		return false, err
-	}
-	// Only a successor after the deleted cursor is eligible. If there is none,
-	// clear the explicit chain so the task falls back to its Agent/global provider;
-	// profiles before a manually selected cursor must never be revived.
-	for _, task := range affected {
-		if !task.wasActive {
-			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET llm_chain_revision=llm_chain_revision+1 WHERE id=$1`, task.id); err != nil {
-				return false, err
-			}
-			continue
-		}
-		var next int64
-		err := tx.QueryRowContext(ctx, `SELECT profile_id FROM task_llm_profiles
-WHERE task_id=$1 AND position>$2 AND status='ready'
-ORDER BY position
-LIMIT 1`, task.id, task.position).Scan(&next)
-		if err != nil && err != sql.ErrNoRows {
-			return false, err
-		}
-		if err == sql.ErrNoRows {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM task_llm_profiles WHERE task_id=$1`, task.id); err != nil {
-				return false, err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE tasks
-SET active_llm_profile_id=NULL, llm_profile_id=NULL, llm_chain_revision=llm_chain_revision+1
-WHERE id=$1`, task.id); err != nil {
-				return false, err
-			}
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks
-SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
-WHERE id=$1`, task.id, next); err != nil {
-			return false, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return false, nil
+	return false, refRows.Err()
 }
 
 func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, profileID int64) (map[int64]struct{}, error) {
@@ -471,7 +466,7 @@ func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, pro
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	locked := make(map[int64]struct{})
 	for rows.Next() {
 		var id int64
@@ -488,19 +483,24 @@ func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, pro
 
 // SetActiveProfile makes one profile the global default (single-default invariant).
 func (d *DB) SetActiveProfile(id int64) error {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
 		return err
 	}
-	res, err := tx.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
+	res, err := tx.ExecContext(ctx, `UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n != 1 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
 		return ErrLLMProfileNotFound
 	}
 	return tx.Commit()
@@ -538,7 +538,7 @@ type Agent struct {
 
 const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COALESCE(max_turns,0),COALESCE(run_seconds,600),COALESCE(web_search,false),COALESCE(interactive_shell,false),COALESCE(wrapup_prompt,''),COALESCE(wrapup_max_turns,0),COALESCE(task_timeout_wrapup_prompt,''),COALESCE(task_timeout_wrapup_max_turns,0),COALESCE(trigger_run_mode,'serial'),COALESCE(trigger_merge_mode,'all'),COALESCE(trigger_max_parallel,5),llm_profile_id`
 
-func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
+func scanAgent(sc rowScanner) (*Agent, error) {
 	var a Agent
 	var prof sql.NullInt64 // llm_profile_id is nullable: NULL when unbound
 	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof)
@@ -550,11 +550,11 @@ func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
 }
 
 func (d *DB) ListAgents() ([]*Agent, error) {
-	rows, err := d.Query(`SELECT ` + agentCols + ` FROM agents ORDER BY id`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+agentCols+` FROM agents ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []*Agent
 	for rows.Next() {
 		a, err := scanAgent(rows)
@@ -567,12 +567,9 @@ func (d *DB) ListAgents() ([]*Agent, error) {
 }
 
 func (d *DB) GetAgentByKey(key string) (*Agent, error) {
-	a, err := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+	a, err := scanAgent(d.QueryRowContext(context.Background(), `SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
 	if err != nil {
-		return nil, err
+		return optionalRow[Agent](nil, err)
 	}
 	return a, nil
 }
@@ -581,14 +578,15 @@ func (d *DB) GetAgentByKey(key string) (*Agent, error) {
 // (NO N+1): visible MCP servers and skills keyed by agent id, and bound tools
 // keyed by agent key (tools.agents is a JSONB array of agent keys). Missing keys
 // mean zero. Used to show "MCP N · Skill N · Tool N" on the agent cards.
-func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools map[string]int, err error) {
+func (d *DB) AgentBindingCounts() (mcp, skill map[int64]int, tools map[string]int, err error) {
+	ctx := context.Background()
 	mcp, skill, tools = map[int64]int{}, map[int64]int{}, map[string]int{}
 	byID := func(q string, into map[int64]int) error {
-		rows, e := d.Query(q)
+		rows, e := d.QueryContext(ctx, q)
 		if e != nil {
 			return e
 		}
-		defer rows.Close()
+		defer func() { logCloseErr("query rows", rows.Close()) }()
 		for rows.Next() {
 			var id int64
 			var n int
@@ -599,36 +597,36 @@ func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools
 		}
 		return rows.Err()
 	}
-	if err = byID(`SELECT agent_id, count(DISTINCT resource_id) FROM agent_visibility WHERE resource_kind='mcp' AND enabled GROUP BY agent_id`, mcp); err != nil {
-		return
+	if err := byID(`SELECT agent_id, count(DISTINCT resource_id) FROM agent_visibility WHERE resource_kind='mcp' AND enabled GROUP BY agent_id`, mcp); err != nil {
+		return mcp, skill, tools, err
 	}
-	if err = byID(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`, skill); err != nil {
-		return
+	if err := byID(`SELECT agent_id, count(*) FROM agent_skill_visibility WHERE enabled GROUP BY agent_id`, skill); err != nil {
+		return mcp, skill, tools, err
 	}
-	rows, e := d.Query(`SELECT elem, count(*) FROM tools, jsonb_array_elements_text(agents) AS elem GROUP BY elem`)
+	rows, e := d.QueryContext(ctx, `SELECT elem, count(*) FROM tools, jsonb_array_elements_text(agents) AS elem GROUP BY elem`)
 	if e != nil {
 		err = e
-		return
+		return mcp, skill, tools, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var k string
 		var n int
 		if e := rows.Scan(&k, &n); e != nil {
 			err = e
-			return
+			return mcp, skill, tools, err
 		}
 		tools[k] = n
 	}
 	err = rows.Err()
-	return
+	return mcp, skill, tools, err
 }
 
 // CreateAgent inserts a custom (builtin=false) conversational agent with role
 // 'assistant'. Returns the new row. Callers validate key/name upstream; the DB
 // enforces key charset + uniqueness and the role check constraint.
 func (d *DB) CreateAgent(key, name, description string) (*Agent, error) {
-	a, err := scanAgent(d.QueryRow(`
+	a, err := scanAgent(d.QueryRowContext(context.Background(), `
 INSERT INTO agents(key, name, description, role, builtin, enabled)
 VALUES ($1, $2, NULLIF($3,''), 'assistant', false, true)
 RETURNING `+agentCols, key, name, description))
@@ -641,7 +639,7 @@ RETURNING `+agentCols, key, name, description))
 // UpdateAgentMeta updates a custom agent's display name + description. Built-in
 // agents are left untouched (guarded by the caller / the builtin flag).
 func (d *DB) UpdateAgentMeta(key, name, description string) error {
-	_, err := d.Exec(`UPDATE agents SET name=$2, description=NULLIF($3,'') WHERE key=$1 AND builtin=false`, key, name, description)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET name=$2, description=NULLIF($3,'') WHERE key=$1 AND builtin=false`, key, name, description)
 	return err
 }
 
@@ -649,7 +647,7 @@ func (d *DB) UpdateAgentMeta(key, name, description string) error {
 // builtin=false guard. agent_prompts / agent_prompt_vars / visibility rows cascade
 // via FK; tools.agents bindings for the key are cleaned by the caller.
 func (d *DB) DeleteAgent(key string) error {
-	_, err := d.Exec(`DELETE FROM agents WHERE key=$1 AND builtin=false`, key)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM agents WHERE key=$1 AND builtin=false`, key)
 	return err
 }
 
@@ -658,7 +656,7 @@ func (d *DB) SetAgentMaxTurns(key string, maxTurns int) error {
 	if maxTurns < 0 {
 		maxTurns = 0
 	}
-	_, err := d.Exec(`UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
 	return err
 }
 
@@ -666,26 +664,33 @@ func (d *DB) SetAgentMaxTurns(key string, maxTurns int) error {
 // the binding (id == nil) so the agent follows the task/conversation pin, else the
 // global active profile. Precedence at runtime: agent binding → task/conv pin → active.
 func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
-	tx, err := d.Begin()
+	return d.updateLLMProfileReference(key, id,
+		`SELECT id FROM agents WHERE key=$1 FOR UPDATE`,
+		`UPDATE agents SET llm_profile_id=$2 WHERE id=$1`)
+}
+
+func (d *DB) updateLLMProfileReference(key any, profileID *int64, lockRow, updateRow string) error {
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	// DeleteProfile locks reference rows before the profile row. Keep the same
 	// order here so a concurrent rebind cannot form a child/profile deadlock.
-	var agentID int64
-	if err := tx.QueryRow(`SELECT id FROM agents WHERE key=$1 FOR UPDATE`, key).Scan(&agentID); err != nil {
+	var rowID int64
+	if err := tx.QueryRowContext(ctx, lockRow, key).Scan(&rowID); err != nil {
 		if err == sql.ErrNoRows {
 			// Preserve the previous UPDATE semantics: an unknown key is a no-op.
 			return tx.Commit()
 		}
 		return err
 	}
-	if err := lockLLMProfileForReference(tx, id); err != nil {
+	if err := lockLLMProfileForReference(tx, profileID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); err != nil {
+	if _, err := tx.ExecContext(ctx, updateRow, rowID, profileID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -698,7 +703,7 @@ func lockLLMProfileForReference(tx *sql.Tx, profileID *int64) error {
 		return nil
 	}
 	var lockedID int64
-	if err := tx.QueryRow(`SELECT id FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, *profileID).Scan(&lockedID); err != nil {
+	if err := tx.QueryRowContext(context.Background(), `SELECT id FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, *profileID).Scan(&lockedID); err != nil {
 		if err == sql.ErrNoRows {
 			return ErrLLMProfileNotFound
 		}
@@ -710,7 +715,7 @@ func lockLLMProfileForReference(tx *sql.Tx, profileID *int64) error {
 // SetAgentWebSearch toggles whether an agent uses network search (still gated by
 // the global web-search master switch + backend/key config).
 func (d *DB) SetAgentWebSearch(key string, on bool) error {
-	_, err := d.Exec(`UPDATE agents SET web_search=$1 WHERE key=$2`, on, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET web_search=$1 WHERE key=$2`, on, key)
 	return err
 }
 
@@ -718,21 +723,21 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 // (persistent PTY session) tool family + Bash prompt linkage (see
 // docs/interactive-shell-design.md §14.2).
 func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
-	_, err := d.Exec(`UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
 	return err
 }
 
 // SetAgentWrapupPrompt stores an agent's wrap-up (settlement) prompt. Empty string
 // means "use the code built-in default" — resolved at runtime by resolveWrapup.
 func (d *DB) SetAgentWrapupPrompt(key, prompt string) error {
-	_, err := d.Exec(`UPDATE agents SET wrapup_prompt=$1 WHERE key=$2`, prompt, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET wrapup_prompt=$1 WHERE key=$2`, prompt, key)
 	return err
 }
 
 // SetAgentWrapupMaxTurns stores the wrap-up phase's own turn budget. 0 means "use
 // the code built-in default" — resolved at runtime by resolveWrapupTurns.
 func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
-	_, err := d.Exec(`UPDATE agents SET wrapup_max_turns=$1 WHERE key=$2`, n, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET wrapup_max_turns=$1 WHERE key=$2`, n, key)
 	return err
 }
 
@@ -740,7 +745,7 @@ func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
 // use code built-in default; only worker/planner have one) and its turn budget
 // (0 = default). Resolved at runtime by resolveTaskTimeoutWrapup / …Turns.
 func (d *DB) SetAgentTaskTimeoutWrapup(key, prompt string, maxTurns int) error {
-	_, err := d.Exec(`UPDATE agents SET task_timeout_wrapup_prompt=$1, task_timeout_wrapup_max_turns=$2 WHERE key=$3`, prompt, maxTurns, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET task_timeout_wrapup_prompt=$1, task_timeout_wrapup_max_turns=$2 WHERE key=$3`, prompt, maxTurns, key)
 	return err
 }
 
@@ -749,7 +754,7 @@ func (d *DB) SetAgentRunSeconds(key string, runSecs int) error {
 	if runSecs < 0 {
 		runSecs = 0
 	}
-	_, err := d.Exec(`UPDATE agents SET run_seconds=$1 WHERE key=$2`, runSecs, key)
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET run_seconds=$1 WHERE key=$2`, runSecs, key)
 	return err
 }
 
@@ -771,7 +776,7 @@ func (d *DB) SetAgentTriggerBehavior(key, runMode, mergeMode string, maxParallel
 	if maxParallel < 0 {
 		maxParallel = 0
 	}
-	_, err := d.Exec(`UPDATE agents SET trigger_run_mode=$1, trigger_merge_mode=$2, trigger_max_parallel=$3 WHERE key=$4`,
+	_, err := d.ExecContext(context.Background(), `UPDATE agents SET trigger_run_mode=$1, trigger_merge_mode=$2, trigger_max_parallel=$3 WHERE key=$4`,
 		runMode, mergeMode, maxParallel, key)
 	return err
 }
@@ -784,26 +789,19 @@ type PromptVar struct {
 }
 
 func (d *DB) PromptVars(agentID int64) ([]PromptVar, error) {
-	rows, err := d.Query(`SELECT var_name,COALESCE(description,''),COALESCE(example,''),source FROM agent_prompt_vars WHERE agent_id=$1 ORDER BY var_name`, agentID)
+	rows, err := d.QueryContext(context.Background(), `SELECT var_name,COALESCE(description,''),COALESCE(example,''),source FROM agent_prompt_vars WHERE agent_id=$1 ORDER BY var_name`, agentID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []PromptVar{}
-	for rows.Next() {
-		var v PromptVar
-		if err := rows.Scan(&v.Name, &v.Description, &v.Example, &v.Source); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []PromptVar{}, func(v *PromptVar) error {
+		return rows.Scan(&v.Name, &v.Description, &v.Example, &v.Source)
+	})
 }
 
 // CurrentPrompt returns the agent's active template text ("" if none set yet).
 func (d *DB) CurrentPrompt(agentID int64) (string, error) {
 	var tmpl sql.NullString
-	err := d.QueryRow(`SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
+	err := d.QueryRowContext(context.Background(), `SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -816,7 +814,7 @@ func (d *DB) CurrentPrompt(agentID int64) (string, error) {
 // clobbered on restart. Idempotent — a no-op once any version exists.
 func (d *DB) SeedPromptIfEmpty(agentID int64, tmpl string) error {
 	var cur sql.NullInt64
-	if err := d.QueryRow(`SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&cur); err != nil {
+	if err := d.QueryRowContext(context.Background(), `SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&cur); err != nil {
 		return err
 	}
 	if cur.Valid {
@@ -834,21 +832,22 @@ func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
 
 // SavePrompt appends a new version and points current_prompt_id at it.
 func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var ver int
-	if err := tx.QueryRow(`SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(version),0)+1 FROM agent_prompts WHERE agent_id=$1`, agentID).Scan(&ver); err != nil {
 		return 0, err
 	}
 	var pid int64
-	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
+	if err := tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
 		agentID, ver, template, note, by).Scan(&pid); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
 		return 0, err
 	}
 	return ver, tx.Commit()
@@ -862,20 +861,13 @@ type PromptVersion struct {
 }
 
 func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
-	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
+	rows, err := d.QueryContext(context.Background(), `SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []PromptVersion{}
-	for rows.Next() {
-		var v PromptVersion
-		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []PromptVersion{}, func(v *PromptVersion) error {
+		return rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt)
+	})
 }
 
 // ---------- MCP servers ----------
@@ -898,7 +890,7 @@ type MCPServer struct {
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,COALESCE(timeout_seconds,120),last_connect_at,last_connect_ok,last_connect_err FROM mcp_servers ORDER BY id`)
+	rows, err := d.QueryContext(context.Background(), `SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,COALESCE(timeout_seconds,120),last_connect_at,last_connect_ok,last_connect_err FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -907,36 +899,39 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 		var m MCPServer
 		var args, env []byte
 		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &m.TimeoutSeconds, &m.LastConnectAt, &m.LastConnectOK, &m.LastConnectErr); err != nil {
-			rows.Close()
+			closeRows(rows)
 			return nil, err
 		}
 		plainEnv, err := openSecret(colMCPEnv, string(env))
 		if err != nil {
-			rows.Close()
+			closeRows(rows)
 			return nil, err
 		}
 		m.Args, m.Env = json.RawMessage(args), json.RawMessage(plainEnv)
 		out = append(out, &m)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		closeRows(rows)
 		return nil, err
 	}
-	rows.Close() // free the connection before the per-server tool-cache queries below
+	closeRows(rows) // free the connection before the per-server tool-cache queries below
 	// Attach each server's cached tool names (best-effort; empty until discovered).
 	for _, m := range out {
-		m.Tools, _ = d.MCPToolNames(m.ID)
+		m.Tools, err = d.MCPToolNames(m.ID)
+		if err != nil {
+			slog.Warn("failed to list cached MCP tools", "server_id", m.ID, "err", err)
+		}
 	}
 	return out, nil
 }
 
 // MCPToolNames returns the cached tool names for a server (empty until discovered).
 func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT tool_name FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	rows, err := d.QueryContext(context.Background(), `SELECT tool_name FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []string
 	for rows.Next() {
 		var n string
@@ -956,11 +951,11 @@ type MCPTool struct {
 
 // MCPToolsDetailed returns the cached tools (name + description) for a server.
 func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
-	rows, err := d.Query(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	rows, err := d.QueryContext(context.Background(), `SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []MCPTool
 	for rows.Next() {
 		var t MCPTool
@@ -974,16 +969,17 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 
 // SaveMCPTools replaces the cached tool list for a server (called after discovery).
 func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mcp_tools_cache WHERE server_id=$1`, serverID); err != nil {
 		return err
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
 ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
 			return err
 		}
@@ -994,7 +990,7 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 // UpdateMCPHealth records the outcome of one connect attempt. The WHERE clause
 // skips the write when nothing changed, so per-run wiring does not amplify writes.
 func (d *DB) UpdateMCPHealth(id int64, ok bool, errMsg string) error {
-	_, err := d.Exec(`UPDATE mcp_servers
+	_, err := d.ExecContext(context.Background(), `UPDATE mcp_servers
 		SET last_connect_at = now(), last_connect_ok = $2, last_connect_err = NULLIF($3, '')
 		WHERE id = $1
 		  AND (last_connect_ok IS DISTINCT FROM $2 OR last_connect_err IS DISTINCT FROM NULLIF($3, '') OR last_connect_at IS NULL)`,
@@ -1003,6 +999,7 @@ func (d *DB) UpdateMCPHealth(id int64, ok bool, errMsg string) error {
 }
 
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
+	ctx := context.Background()
 	args, env := string(m.Args), string(m.Env)
 	if args == "" {
 		args = "[]"
@@ -1020,25 +1017,26 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	}
 	if m.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure,timeout_seconds) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8,$9) RETURNING id`,
+		err := d.QueryRowContext(ctx, `INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure,timeout_seconds) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8,$9) RETURNING id`,
 			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, timeout).Scan(&id)
 		return id, err
 	}
-	_, err = d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,timeout_seconds=$9 WHERE id=$10`,
+	_, err = d.ExecContext(ctx, `UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,timeout_seconds=$9 WHERE id=$10`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, timeout, m.ID)
 	return m.ID, err
 }
 
 func (d *DB) DeleteMCP(id int64) error {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM mcp_servers WHERE id=$1`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM mcp_servers WHERE id=$1`, id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1048,11 +1046,11 @@ func (d *DB) DeleteMCP(id int64) error {
 
 // AgentSkillNames returns the skill directory names visible to an agent.
 func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
+	rows, err := d.QueryContext(context.Background(), `SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []string
 	for rows.Next() {
 		var name string
@@ -1066,20 +1064,11 @@ func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
 
 // SkillAgents returns the agent IDs that can see a skill.
 func (d *DB) SkillAgents(skillName string) ([]int64, error) {
-	rows, err := d.Query(`SELECT agent_id FROM agent_skill_visibility WHERE skill_name=$1 AND enabled`, skillName)
+	rows, err := d.QueryContext(context.Background(), `SELECT agent_id FROM agent_skill_visibility WHERE skill_name=$1 AND enabled`, skillName)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return collectIDs(rows, nil)
 }
 
 // SetAgentSkillVisibility replaces all skill visibility for an agent.
@@ -1091,16 +1080,17 @@ func (d *DB) SkillAgents(skillName string) ([]int64, error) {
 // DeleteSkillVisibility is the one place that still deletes, because there the
 // skill itself is gone from disk.
 func (d *DB) SetAgentSkillVisibility(agentID int64, names []string) error {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE agent_skill_visibility SET enabled=false WHERE agent_id=$1`, agentID); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `UPDATE agent_skill_visibility SET enabled=false WHERE agent_id=$1`, agentID); err != nil {
 		return err
 	}
 	for _, name := range names {
-		if _, err := tx.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); err != nil {
 			return err
 		}
@@ -1115,19 +1105,20 @@ ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); e
 // same to an insert-if-absent seed, or the builtin skill is resurrected on the
 // next start.
 func (d *DB) ToggleSkillVisibility(agentID int64, skillName string, on bool) error {
+	ctx := context.Background()
 	if on {
-		_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+		_, err := d.ExecContext(ctx, `INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, skillName)
 		return err
 	}
-	_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,false)
+	_, err := d.ExecContext(ctx, `INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,false)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=false`, agentID, skillName)
 	return err
 }
 
 // DeleteSkillVisibility removes all visibility rows for a skill (called on skill delete).
 func (d *DB) DeleteSkillVisibility(skillName string) error {
-	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
 	return err
 }
 
@@ -1135,54 +1126,37 @@ func (d *DB) DeleteSkillVisibility(skillName string) error {
 
 // AgentVisible returns the resource ids of a kind visible to an agent.
 func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
-	rows, err := d.Query(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
+	rows, err := d.QueryContext(context.Background(), `SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return collectIDs(rows, nil)
 }
 
 // ResourceAgents returns the agent ids that can see a resource.
 func (d *DB) ResourceAgents(kind string, resourceID int64) ([]int64, error) {
-	rows, err := d.Query(`SELECT agent_id FROM agent_visibility WHERE resource_kind=$1 AND resource_id=$2 AND enabled`, kind, resourceID)
+	rows, err := d.QueryContext(context.Background(), `SELECT agent_id FROM agent_visibility WHERE resource_kind=$1 AND resource_id=$2 AND enabled`, kind, resourceID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return collectIDs(rows, nil)
 }
 
 // SetAgentVisibilityKind replaces the full set of visible resources of a kind for
 // an agent (agent-side bulk write). Bidirectional with the resource-side view —
 // both read/write the same agent_visibility rows.
 func (d *DB) SetAgentVisibilityKind(agentID int64, kind string, resourceIDs []int64) error {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); err != nil {
+	defer rollbackTx(tx)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2`, agentID, kind); err != nil {
 		return err
 	}
 	for _, rid := range resourceIDs {
-		if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, rid); err != nil {
 			return err
 		}
@@ -1192,11 +1166,12 @@ ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET ena
 
 // ToggleVisibility sets one (agent, kind, resource) visibility on/off (idempotent).
 func (d *DB) ToggleVisibility(agentID int64, kind string, resourceID int64, on bool) error {
+	ctx := context.Background()
 	if on {
-		_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+		_, err := d.ExecContext(ctx, `INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID)
 		return err
 	}
-	_, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
+	_, err := d.ExecContext(ctx, `DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
 	return err
 }

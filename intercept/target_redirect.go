@@ -53,7 +53,10 @@ func RedirectCheck(toolName string) func(req *http.Request, via []*http.Request)
 // checkRedirectHop runs the gate decision on one hop, from the URL that
 // redirected (from) to the URL the client will request (hop).
 func checkRedirectHop(ctx context.Context, scope TargetScope, toolName, hop, from string) error {
-	input, _ := json.Marshal(map[string]string{"url": hop, "redirect_from": from})
+	input, err := json.Marshal(map[string]string{"url": hop, "redirect_from": from})
+	if err != nil {
+		return err
+	}
 	blocked := func(res TargetResult) error {
 		return &redirectError{res: res, from: from, hop: hop, scope: scope.scopeName()}
 	}
@@ -70,8 +73,8 @@ func checkRedirectHop(ctx context.Context, scope TargetScope, toolName, hop, fro
 		origin = o.String()
 	}
 	ctx = WithCall(ctx, toolName, input)
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: []string{hop}, redirectFrom: origin}
-	unpinned, res := c.run([]Target{t})
+	c := &targetCheck{i: i, scope: scope, tool: toolName, input: input, urls: []string{hop}, redirectFrom: origin}
+	unpinned, res := c.run(ctx, []Target{t})
 	if res.Code == "" && len(unpinned) > 0 {
 		// Wait bound 0: the request is found or created, and the call does not wait.
 		scope.WaitBound = 0

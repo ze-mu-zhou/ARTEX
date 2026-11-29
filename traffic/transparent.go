@@ -184,17 +184,11 @@ func isSelfRedirect(origIP net.IP, origPort int, localAddr net.Addr) bool {
 }
 
 type transparentServer struct {
+	*trackedListener
+
 	t   *Traffic
 	cfg TransparentTCPConfig
-	ln  net.Listener
 	sem chan struct{}
-
-	stopOnce sync.Once
-	stop     chan struct{}
-	wg       sync.WaitGroup
-
-	mu     sync.Mutex
-	active map[net.Conn]struct{}
 }
 
 // StartTransparentTCP binds and starts the opt-in Linux transparent TCP
@@ -212,30 +206,29 @@ func (t *Traffic) StartTransparentTCP(cfg TransparentTCPConfig) (string, error) 
 	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil && ip.To4() == nil {
 		return "", ErrTransparentTCPIPv6Unsupported
 	}
-	ln, err := net.Listen("tcp4", cfg.Addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp4", cfg.Addr)
 	if err != nil {
 		return "", fmt.Errorf("listen transparent TCP on %s: %w", cfg.Addr, err)
 	}
 	srv := &transparentServer{
-		t:      t,
-		cfg:    cfg,
-		ln:     ln,
-		sem:    make(chan struct{}, cfg.MaxConcurrent),
-		stop:   make(chan struct{}),
-		active: make(map[net.Conn]struct{}),
+		trackedListener: newTrackedListener(ln),
+		t:               t,
+		cfg:             cfg,
+		sem:             make(chan struct{}, cfg.MaxConcurrent),
 	}
 
 	t.transparentMu.Lock()
 	if t.transparent != nil {
 		t.transparentMu.Unlock()
-		_ = ln.Close()
+		closeAfterUse(ln)
 		return "", fmt.Errorf("transparent TCP listener already running on %s", t.transparent.ln.Addr().String())
 	}
 	t.transparent = srv
 	t.transparentMu.Unlock()
 
 	srv.wg.Add(1)
-	go srv.serve()
+	go srv.serve("[traffic/transparent] transparent proxy accept error", srv.handleConn)
 	return ln.Addr().String(), nil
 }
 
@@ -250,78 +243,11 @@ func (t *Traffic) TransparentTCPAddr() string {
 	return t.transparent.ln.Addr().String()
 }
 
-func (s *transparentServer) Close() error {
-	var err error
-	s.stopOnce.Do(func() {
-		close(s.stop)
-		err = s.ln.Close()
-		s.mu.Lock()
-		for c := range s.active {
-			_ = c.Close()
-		}
-		s.mu.Unlock()
-	})
-	s.wg.Wait()
-	return err
-}
-
-func (s *transparentServer) stopping() bool {
-	select {
-	case <-s.stop:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *transparentServer) trackConn(c net.Conn) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stopping() {
-		return false
-	}
-	s.active[c] = struct{}{}
-	return true
-}
-
-func (s *transparentServer) untrackConn(c net.Conn) {
-	s.mu.Lock()
-	delete(s.active, c)
-	s.mu.Unlock()
-}
-
-func (s *transparentServer) serve() {
-	defer s.wg.Done()
-	for {
-		conn, err := s.ln.Accept()
-		if err != nil {
-			if s.stopping() || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
-			}
-			slog.Error("[traffic/transparent] transparent proxy accept error", "err", err)
-			return
-		}
-		if !s.trackConn(conn) {
-			_ = conn.Close()
-			return
-		}
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			defer s.untrackConn(c)
-			defer c.Close()
-			s.handleConn(c)
-		}(conn)
-	}
-}
-
 func (s *transparentServer) handleConn(client net.Conn) {
 	// 1. Recover original IPv4 destination under HandshakeTimeout.
-	_ = client.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+	if err := client.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout)); err != nil {
+		return
+	}
 
 	origIP, origPort, err := s.recoverOriginalDst(client)
 	if err != nil {
@@ -347,48 +273,35 @@ func (s *transparentServer) handleConn(client net.Conn) {
 		return
 	}
 	if !s.trackConn(upstream) {
-		_ = upstream.Close()
+		closeAfterUse(upstream)
 		return
 	}
 	defer s.untrackConn(upstream)
-	defer upstream.Close()
+	defer closeAfterUse(upstream)
 
 	// Clear handshake deadline before starting the relay.
-	_ = client.SetDeadline(time.Time{})
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		return
+	}
 
 	// 4. Bidirectional half-close-aware relay with idle timeout and bounded capture.
-	startedAt := time.Now().UTC()
-	c2sCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
-	s2cCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
-
+	capture := newTCPStreamCapture(s.cfg.MaxBytesPerDir)
 	var relayWG sync.WaitGroup
 	relayWG.Add(2)
 	go func() {
 		defer relayWG.Done()
-		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout)
+		relayHalf(upstream, client, &capture.c2s, s.cfg.IdleTimeout)
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer relayWG.Done()
-		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout)
+		relayHalf(client, upstream, &capture.s2c, s.cfg.IdleTimeout)
 		closeWrite(client)
 	}()
 	relayWG.Wait()
-	endedAt := time.Now().UTC()
-
-	// 5. Record one raw_tcp_streams row in SQLite (never an HTTP exchanges row).
+	rec := capture.finish(host, origPort)
 	if s.t != nil {
-		if _, err := s.t.RecordRawTCPStream(RawTCPCapture{
-			Host:      host,
-			Port:      origPort,
-			StartedAt: startedAt,
-			EndedAt:   endedAt,
-			C2SBytes:  c2sCap.total,
-			S2CBytes:  s2cCap.total,
-			Truncated: c2sCap.truncated || s2cCap.truncated,
-			C2SData:   c2sCap.buf,
-			S2CData:   s2cCap.buf,
-		}, s.cfg.PreviewBytes); err != nil {
+		if _, err := s.t.RecordRawTCPStream(rec, s.cfg.PreviewBytes); err != nil {
 			slog.Error("[traffic/transparent] failed to record raw TCP stream", "target", targetAddr, "err", err)
 		}
 	}
@@ -419,7 +332,7 @@ func (s *transparentServer) recoverOriginalDst(client net.Conn) (net.IP, int, er
 			return nil, 0, fmt.Errorf("invalid original destination port %d", r.port)
 		}
 		if r.ip.To4().IsUnspecified() {
-			return nil, 0, fmt.Errorf("unspecified original destination IP")
+			return nil, 0, errors.New("unspecified original destination IP")
 		}
 		return r.ip.To4(), r.port, nil
 	case <-timer.C:

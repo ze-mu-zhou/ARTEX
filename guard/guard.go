@@ -11,6 +11,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net"
 	"regexp"
 	"strconv"
@@ -18,8 +20,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
+
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // AuditEntry records one gated tool call.
@@ -107,13 +110,17 @@ func toolAuditCommand(ev hook.Event) string {
 		var in struct {
 			Command string `json:"command"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
+		if err := json.Unmarshal(ev.Input, &in); err != nil {
+			slog.Debug("decode tool audit input", "tool", ev.ToolName, "err", err)
+		}
 		return in.Command
 	case "shell_send":
 		var in struct {
 			Text string `json:"text"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
+		if err := json.Unmarshal(ev.Input, &in); err != nil {
+			slog.Debug("decode tool audit input", "tool", ev.ToolName, "err", err)
+		}
 		return in.Text
 	}
 	return ""
@@ -168,19 +175,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	var dec intercept.Decision
-	matched := false
-	if persist {
-		dec, matched = g.interceptor.MatchPersistence(ev.ToolName, ev.Input)
-	}
-	if !matched && rules {
-		dec, matched = g.interceptor.Match(ev.ToolName, ev.Input)
-		if !matched {
-			// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
-			// or unwired, keep current behavior and allow.
-			dec, _ = g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
-		}
-	}
+	dec := g.interceptDecision(ctx, ev, persist, rules)
 	if dec.Action == "deny" {
 		// Note: a deny hit does not block for approval; it directly logs a denied entry (visible on the history / task interception pages).
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
@@ -217,16 +212,29 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 			ask = nil
 		}
 	}
-	if ask != nil {
-		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), cmd)
-		}
+	if ask != nil && !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
+		return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), cmd)
 	}
 	if err := intercept.CheckStatefulTool(ctx, ev.ToolName, ev.Input, "", ""); err != nil {
 		return g.block(ev.ToolName, systemBlockMessage(err.Error()), cmd)
 	}
 	return hook.Result{}
+}
+
+func (g *Guard) interceptDecision(ctx context.Context, ev hook.Event, persist, rules bool) intercept.Decision {
+	if persist {
+		if dec, matched := g.interceptor.MatchPersistence(ev.ToolName, ev.Input); matched {
+			return dec
+		}
+	}
+	if !rules {
+		return intercept.Decision{}
+	}
+	if dec, matched := g.interceptor.Match(ev.ToolName, ev.Input); matched {
+		return dec
+	}
+	dec, _ := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+	return dec
 }
 
 // requestTargets asks for the approval of the targets no pin covers, waits for
@@ -235,7 +243,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 // ask was carried by a request this call created, so it needs no prompt of its
 // own.
 func (g *Guard) requestTargets(ctx context.Context, scope intercept.TargetScope, ev hook.Event, unpinned []intercept.TargetRequest, ask *intercept.Decision) (res intercept.TargetResult, merged bool) {
-	for pass := 0; pass < targetPasses; pass++ {
+	for range targetPasses {
 		if res = g.gate.RequestTargets(ctx, scope, ev.ToolName, ev.Input, unpinned, ask); res.Code != "" {
 			return res, merged
 		}
@@ -350,9 +358,7 @@ func (g *Guard) Attributions() map[string]int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[string]int, len(g.attrib))
-	for k, v := range g.attrib {
-		out[k] = v
-	}
+	maps.Copy(out, g.attrib)
 	return out
 }
 

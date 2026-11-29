@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"log/slog"
 	"sync"
 	"time"
@@ -48,12 +49,17 @@ func newFTSQueue(t *Traffic) *ftsQueue {
 }
 
 // resume queues the entries a previous process committed but never indexed.
-func (q *ftsQueue) resume() {
-	rows, err := q.t.db.Query(`SELECT rowid, id FROM ex_fts_pending ORDER BY rowid`)
+func (q *ftsQueue) resume(ctx context.Context) {
+	rows, err := q.t.db.QueryContext(ctx, `SELECT rowid, id FROM ex_fts_pending ORDER BY rowid`)
 	if err != nil {
 		slog.Error("[traffic] failed to read pending full-text entries", "err", err)
 		return
 	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			slog.Error("[traffic] close pending full-text entries", "err", err)
+		}
+	}()
 	var jobs []ftsJob
 	for rows.Next() {
 		var j ftsJob
@@ -61,7 +67,9 @@ func (q *ftsQueue) resume() {
 			jobs = append(jobs, j)
 		}
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Error("[traffic] read pending full-text entries", "err", err)
+	}
 	if len(jobs) > 0 {
 		slog.Info("[traffic] indexing exchanges left unindexed by the last run", "count", len(jobs))
 	}
@@ -117,6 +125,7 @@ func (q *ftsQueue) close() {
 }
 
 func (q *ftsQueue) run() {
+	ctx := context.Background()
 	defer close(q.exited)
 	for {
 		q.mu.Lock()
@@ -131,7 +140,7 @@ func (q *ftsQueue) run() {
 		q.jobs = q.jobs[1:]
 		q.mu.Unlock()
 
-		q.index(j)
+		q.index(ctx, j)
 
 		q.mu.Lock()
 		q.done++
@@ -143,22 +152,22 @@ func (q *ftsQueue) run() {
 // index moves one entry from ex_fts_pending into ex_fts. The join skips an
 // exchange deleted after it was queued, or whose rowid now belongs to another
 // exchange.
-func (q *ftsQueue) index(j ftsJob) {
+func (q *ftsQueue) index(ctx context.Context, j ftsJob) {
 	q.t.wmu.Lock()
 	defer q.t.wmu.Unlock()
-	tx, err := q.t.db.Begin()
+	tx, err := q.t.db.BeginTx(ctx, nil)
 	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
 		return
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content)
+	defer rollbackUnlessCommitted(tx)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO ex_fts(rowid,content)
 SELECT p.rowid, p.content FROM ex_fts_pending p JOIN exchanges e ON e.rowid=p.rowid AND e.id=p.id
 WHERE p.rowid=? AND p.id=?`, j.rowid, j.id); err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
 		return
 	}
-	if _, err := tx.Exec(`DELETE FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id); err != nil {
 		slog.Error("[traffic] failed to clear pending full-text entry", "exchange", j.id, "err", err)
 		return
 	}

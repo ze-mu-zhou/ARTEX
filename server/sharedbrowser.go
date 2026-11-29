@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -211,7 +212,7 @@ func (b *sharedBrowser) profileDirFor(scope string) string {
 // certSPKIHash computes the base64 SHA-256 SubjectPublicKeyInfo hash of a PEM
 // certificate for Chromium's --ignore-certificate-errors-spki-list flag.
 func certSPKIHash(pemPath string) (string, error) {
-	raw, err := os.ReadFile(pemPath)
+	raw, err := readFileInRoot(filepath.Dir(pemPath), filepath.Base(pemPath))
 	if err != nil {
 		return "", err
 	}
@@ -268,20 +269,25 @@ func findChromium() (string, error) {
 	}
 	var cands []cand
 	for _, root := range roots {
-		dirs, _ := filepath.Glob(filepath.Join(root, "chromium-*"))
+		installation, err := os.OpenRoot(root)
+		if err != nil {
+			continue
+		}
+		dirs, _ := fs.Glob(installation.FS(), "chromium-*")
 		for _, d := range dirs {
-			rev, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(d), "chromium-"))
+			rev, err := strconv.Atoi(strings.TrimPrefix(d, "chromium-"))
 			if err != nil {
 				continue // chromium_headless_shell-* and friends
 			}
 			for _, r := range rel {
 				p := filepath.Join(d, r)
-				if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-					cands = append(cands, cand{rev, p})
+				if fi, err := installation.Stat(p); err == nil && fi.Mode().IsRegular() {
+					cands = append(cands, cand{rev, filepath.Join(root, p)})
 					break
 				}
 			}
 		}
+		closeQuietly(installation, "browser installation root")
 	}
 	if len(cands) > 0 {
 		sort.Slice(cands, func(i, j int) bool { return cands[i].rev > cands[j].rev })
@@ -419,7 +425,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS)
-	cmd := exec.Command(exe, args...)
+	cmd := exec.CommandContext(context.Background(), exe, args...) //nolint:gosec // Chromium is selected by server configuration or local installation. Flags are passed as argv with the configured executor credentials.
 	cmd.Env = agentProcessEnv(b.cfg.Priv)
 	applyExecCredential(cmd, b.cfg.Priv) // after Env: runs as the executor, HOME in its home
 	cmd.Stdout = nil
@@ -451,7 +457,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	return nil
 }
 
-func drainBrowserLog(r interface{ Read([]byte) (int, error) }) {
+func drainBrowserLog(r interface{ Read(p []byte) (int, error) }) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	n := 0
@@ -460,33 +466,6 @@ func drainBrowserLog(r interface{ Read([]byte) (int, error) }) {
 		if n < 20 {
 			log.Printf("[browser] %s", sc.Text())
 			n++
-		}
-	}
-}
-
-// waitDevToolsPort waits for Chromium to write DevToolsActivePort: the port on the
-// first line, the browser websocket path on the second.
-func waitDevToolsPort(ctx context.Context, profileDir string, exited <-chan struct{}) (string, string, error) {
-	file := filepath.Join(profileDir, "DevToolsActivePort")
-	deadline := time.NewTimer(20 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if raw, err := os.ReadFile(file); err == nil {
-			lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-			if len(lines) >= 2 {
-				return strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1]), nil
-			}
-		}
-		select {
-		case <-tick.C:
-		case <-exited:
-			return "", "", errors.New("the browser exited during startup (see the [browser] log lines)")
-		case <-deadline.C:
-			return "", "", errors.New("the browser did not open its DevTools port within 20s")
-		case <-ctx.Done():
-			return "", "", ctx.Err()
 		}
 	}
 }
@@ -664,8 +643,12 @@ func (b *sharedBrowser) onEvent(method, sessionID string, params json.RawMessage
 		if !current {
 			return
 		}
-		ev, _ := json.Marshal(map[string]any{"type": "frame", "data": p.Data,
+		ev, err := json.Marshal(map[string]any{"type": "frame", "data": p.Data,
 			"width": p.Metadata.DeviceWidth, "height": p.Metadata.DeviceHeight})
+		if err != nil {
+			logIgnoredErr("encode browser frame", err)
+			return
+		}
 		b.mu.Lock()
 		b.last = ev
 		b.mu.Unlock()

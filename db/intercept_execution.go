@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -22,6 +23,7 @@ type InterceptExecution struct {
 }
 
 func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
+	ctx := context.Background()
 	approval, err := d.GetInterceptDetail(id)
 	if err != nil || approval == nil {
 		return nil, err
@@ -32,16 +34,17 @@ func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
 	}
 	var query string
 	var scope any
-	if approval.ConversationID != nil {
+	switch {
+	case approval.ConversationID != nil:
 		scope = *approval.ConversationID
 		query = `SELECT id, NULL::bigint, COALESCE(worker,''), kind, COALESCE(tool,''), tool_use_id, is_error, COALESCE(summary,''), created_at, NULL::integer FROM conversation_activities WHERE conversation_id=$1`
-	} else if approval.TaskID != nil {
+	case approval.TaskID != nil:
 		taskID, parseErr := strconv.ParseInt(*approval.TaskID, 10, 64)
 		if parseErr != nil || taskID <= 0 {
 			return nil, ErrInterceptExecutionUnavailable
 		}
 		var exists bool
-		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND archived_at IS NULL AND deleted_at IS NULL)`, taskID).Scan(&exists); err != nil {
+		if err := d.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND archived_at IS NULL AND deleted_at IS NULL)`, taskID).Scan(&exists); err != nil {
 			return nil, err
 		}
 		if !exists {
@@ -49,15 +52,15 @@ func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
 		}
 		scope = taskID
 		query = `SELECT id, node_id, COALESCE(worker,''), kind, COALESCE(tool,''), tool_use_id, is_error, COALESCE(summary,''), created_at, main_seg FROM activity WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1 AND archived_at IS NULL AND deleted_at IS NULL)`
-	} else {
+	default:
 		return nil, ErrInterceptExecutionUnavailable
 	}
 	// Three matches suffice to detect duplicate IDs without loading a transcript.
-	rows, err := d.Query(query+` AND tool_use_id=$2 AND kind IN ('tool_use','tool_result') ORDER BY id LIMIT 3`, scope, audit.ToolUseID)
+	rows, err := d.QueryContext(ctx, query+` AND tool_use_id=$2 AND kind IN ('tool_use','tool_result') ORDER BY id LIMIT 3`, scope, audit.ToolUseID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := &InterceptExecution{ConversationID: approval.ConversationID, TaskID: approval.TaskID}
 	for rows.Next() {
 		var a Activity
@@ -69,6 +72,10 @@ func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	return out.correlateActivities(approval)
+}
+
+func (out *InterceptExecution) correlateActivities(approval *InterceptDetail) (*InterceptExecution, error) {
 	if len(out.Items) == 0 {
 		return nil, ErrInterceptSessionDeleted
 	}

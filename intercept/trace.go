@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -87,9 +88,9 @@ func (t *Trace) Start(id, tool string, input []byte) {
 // WithCall claims the event before model review starts, so subsequent tools
 // cannot change this approval's context while the judge is running.
 func WithCall(ctx context.Context, tool string, input []byte) context.Context {
-	t, _ := ctx.Value(traceKey{}).(*Trace)
+	t, ok := ctx.Value(traceKey{}).(*Trace)
 	a := db.InterceptAudit{Correlation: "unavailable", InputDigest: digestInput(input), CapturedAt: time.Now().UTC()}
-	if t != nil {
+	if ok && t != nil {
 		t.mu.Lock()
 		var candidates []*tracedCall
 		for _, c := range t.calls {
@@ -181,13 +182,24 @@ func auditFor(ctx context.Context, dec Decision, input []byte, status string) *d
 }
 
 func (i *Interceptor) bindResult(ctx context.Context, id int64, audit *db.InterceptAudit) {
-	t, _ := ctx.Value(traceKey{}).(*Trace)
-	if t == nil || audit.Correlation != "exact" || audit.ToolUseID == "" {
+	t, ok := ctx.Value(traceKey{}).(*Trace)
+	if !ok || t == nil || audit.Correlation != "exact" || audit.ToolUseID == "" {
 		return
 	}
 	t.bind(audit.ToolUseID, func(status, output string, cut bool) {
-		_ = i.db.CompleteIntercept(id, audit.RunID, audit.ToolUseID, status, output, cut)
+		if err := i.db.CompleteIntercept(id, audit.RunID, audit.ToolUseID, status, output, cut); err != nil {
+			slog.Error("complete intercept audit", "id", id, "err", err)
+		}
 	})
+}
+
+func configDigest(config any) string {
+	data, err := json.Marshal(config)
+	if err != nil {
+		slog.Error("encode intercept configuration for audit", "err", err)
+		return ""
+	}
+	return digestInput(data)
 }
 
 func digestInput(input []byte) string {

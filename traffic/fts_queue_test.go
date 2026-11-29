@@ -20,7 +20,7 @@ func TestBodySearchSeesJustRecordedExchange(t *testing.T) {
 		}
 		tr.record(newFlow("app.example", "GET", "/static/app.js", nil, body))
 	}
-	got, err := tr.query("", "", "AKIAEXAMPLE123", 0, 10)
+	got, err := tr.query(t.Context(), "", "", "AKIAEXAMPLE123", 0, 10)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("body search = %d results, %v; want 1", len(got), err)
 	}
@@ -36,7 +36,7 @@ func TestQueuedIndexSkipsDeletedExchange(t *testing.T) {
 	if _, err := tr.db.Exec(`INSERT INTO ex_fts_pending(rowid,id,content) VALUES(4242,'gone','orphan-marker-xyz')`); err != nil {
 		t.Fatal(err)
 	}
-	tr.ftsq.index(ftsJob{rowid: 4242, id: "gone"})
+	tr.ftsq.index(t.Context(), ftsJob{rowid: 4242, id: "gone"})
 	var indexed, pending int
 	if err := tr.db.QueryRow(`SELECT count(*) FROM ex_fts WHERE ex_fts MATCH '"orphan-marker-xyz"'`).Scan(&indexed); err != nil || indexed != 0 {
 		t.Fatalf("orphan index rows = %d, %v; want 0", indexed, err)
@@ -67,7 +67,7 @@ func TestPendingIndexSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	got, err := tr.query("", "", "restart-marker-77", 0, 10)
+	got, err := tr.query(t.Context(), "", "", "restart-marker-77", 0, 10)
 	if err != nil || len(got) != 1 {
 		t.Fatalf("body search after restart = %d results, %v; want 1", len(got), err)
 	}

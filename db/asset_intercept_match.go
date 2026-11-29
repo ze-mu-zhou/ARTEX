@@ -58,55 +58,43 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
-		for _, d := range domains {
-			if strings.EqualFold(strings.TrimSpace(d), p) {
-				return d, true
-			}
-		}
+		return firstMatchingCandidate(domains, func(v string) bool { return strings.EqualFold(strings.TrimSpace(v), p) })
 	case "exact_ip":
-		for _, ip := range ips {
-			if strings.TrimSpace(ip) == p {
-				return ip, true
-			}
-		}
+		return exactCandidate(ips, p)
 	case "exact_url":
-		for _, u := range urls {
-			if strings.TrimSpace(u) == p {
-				return u, true
-			}
-		}
+		return exactCandidate(urls, p)
 	case "fuzzy_domain":
-		lp := strings.ToLower(p)
-		for _, d := range domains {
-			if d != "" && strings.Contains(strings.ToLower(d), lp) {
-				return d, true
-			}
-		}
-	case "fuzzy_ip":
-		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
-				return ip, true
-			}
-		}
+		return fuzzyCandidateFold(domains, p)
 	case "fuzzy_url":
-		lp := strings.ToLower(p)
-		for _, u := range urls {
-			if u != "" && strings.Contains(strings.ToLower(u), lp) {
-				return u, true
-			}
-		}
+		return fuzzyCandidateFold(urls, p)
+	case "fuzzy_ip":
+		return firstMatchingCandidate(ips, func(v string) bool { return strings.Contains(v, p) })
 	case "cidr":
 		_, ipnet, err := net.ParseCIDR(p)
 		if err != nil {
 			return "", false
 		}
-		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
-				return ip, true
-			}
+		return firstMatchingCandidate(ips, func(v string) bool { ip := net.ParseIP(strings.TrimSpace(v)); return ip != nil && ipnet.Contains(ip) })
+	}
+	return "", false
+}
+
+func firstMatchingCandidate(values []string, matches func(string) bool) (string, bool) {
+	for _, v := range values {
+		if matches(v) {
+			return v, true
 		}
 	}
 	return "", false
+}
+
+func exactCandidate(values []string, p string) (string, bool) {
+	return firstMatchingCandidate(values, func(v string) bool { return strings.TrimSpace(v) == p })
+}
+
+func fuzzyCandidateFold(values []string, pattern string) (string, bool) {
+	p := strings.ToLower(pattern)
+	return firstMatchingCandidate(values, func(v string) bool { return strings.Contains(strings.ToLower(v), p) })
 }
 
 // MatchAssetInterceptRules returns the first enabled rule matching the given
@@ -140,16 +128,15 @@ func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
 	}
 	add(&ips, a.IP)
 	add(&urls, a.URL)
-	if a.URL != "" {
-		if u, err := url.Parse(a.URL); err == nil {
-			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
-					add(&ips, h)
-				} else {
-					add(&domains, h)
-				}
-			}
-		}
+	u, err := url.Parse(a.URL)
+	if err != nil || u.Hostname() == "" {
+		return domains, ips, urls
+	}
+	h := u.Hostname()
+	if net.ParseIP(h) != nil {
+		add(&ips, h)
+	} else {
+		add(&domains, h)
 	}
 	return domains, ips, urls
 }

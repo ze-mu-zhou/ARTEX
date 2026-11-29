@@ -1,8 +1,10 @@
 package notify
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -73,16 +75,21 @@ func MaskConfig(kind string, cfg map[string]any) map[string]any {
 	return out
 }
 
-// ErrDestinationChangedWithoutCredentials means "the destination address
+// DestinationChangedWithoutCredentialsError means "the destination address
 // changed, but the caller did not take a position on the credential fields".
 // Returning it instead of silently allowing or silently dropping credentials —
 // see PrepareConfigUpdate for the rationale.
-type ErrDestinationChangedWithoutCredentials struct {
+type DestinationChangedWithoutCredentialsError struct {
 	Changed []string // destination keys that changed
 	Missing []string // credential keys not explicitly declared
 }
 
-func (e *ErrDestinationChangedWithoutCredentials) Error() string {
+// ErrDestinationChangedWithoutCredentials is the original name for DestinationChangedWithoutCredentialsError.
+//
+// Deprecated: use DestinationChangedWithoutCredentialsError.
+type ErrDestinationChangedWithoutCredentials = DestinationChangedWithoutCredentialsError //nolint:errname // Exported compatibility alias.
+
+func (e *DestinationChangedWithoutCredentialsError) Error() string {
 	return "destination address (" + strings.Join(e.Changed, ", ") + ") has changed; please also re-fill the credential fields (" +
 		strings.Join(e.Missing, ", ") + "): enter a new value, or explicitly leave it empty to indicate the credential is no longer needed. " +
 		"The original credential is only valid for the old address; continuing to use it amounts to handing it to the new address."
@@ -179,7 +186,7 @@ func PrepareConfigUpdate(kind string, stored, incoming map[string]any) (map[stri
 		}
 	}
 	if len(missing) > 0 {
-		return nil, &ErrDestinationChangedWithoutCredentials{Changed: changed, Missing: missing}
+		return nil, &DestinationChangedWithoutCredentialsError{Changed: changed, Missing: missing}
 	}
 	return MergeConfig(stored, incoming), nil
 }
@@ -240,7 +247,7 @@ func sameConfigValue(a, b any) bool {
 	if errA != nil || errB != nil {
 		return false
 	}
-	return string(ra) == string(rb)
+	return bytes.Equal(ra, rb)
 }
 
 // isBlankConfigValue decides whether a configuration value is "empty".
@@ -275,9 +282,7 @@ func isBlankConfigValue(v any) bool {
 // provided" from "provided empty", but the UI does not use that distinction).
 func MergeConfig(stored, incoming map[string]any) map[string]any {
 	out := make(map[string]any, len(stored)+len(incoming))
-	for k, v := range stored {
-		out[k] = v
-	}
+	maps.Copy(out, stored)
 	for k, v := range incoming {
 		if s, ok := v.(string); ok {
 			if IsMasked(s) {

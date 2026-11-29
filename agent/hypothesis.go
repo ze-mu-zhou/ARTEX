@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type hypothesisPayload struct {
@@ -79,7 +80,7 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 				n, err := t.ts.GetNode(id)
 				p, ok := isHypothesisNode(n)
 				if err != nil || !ok {
-					return actool.Errorf(fmt.Sprintf("hypothesis #%d not found", id)), nil
+					return toolFailure(fmt.Sprintf("hypothesis #%d not found", id))
 				}
 				if status == "closed" && isRouteExhaustionClaim(claimContext+" "+p.Hypothesis+" "+p.Direction) {
 					if gerr := missingDiscoveryCoverageErrorForClaim(t.ts, claimContext+" "+p.Hypothesis+" "+p.Direction); gerr != nil {
@@ -139,7 +140,10 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 func (t *ToolSet) updateHypothesisNode(id int64, p hypothesisPayload, status string) error {
 	p.Subtype = db.FactSubtypeHypothesis
 	p.Status = status
-	raw, _ := json.Marshal(p)
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
 	return t.ts.UpdateNodePayload(id, raw)
 }
 
@@ -148,8 +152,8 @@ func (t *ToolSet) checkClosedHypothesis(it intentItem) error {
 		return nil
 	}
 	nodes, err := t.ts.ListByKind(db.KindFact, 500)
-	if err != nil || len(nodes) == 0 {
-		return nil
+	if err != nil {
+		return fmt.Errorf("read hypothesis facts: %w", err)
 	}
 	hypID := pid(it.HypothesisID)
 	intentDir := normalizeDirection(it.Summary)
@@ -185,7 +189,7 @@ func (t *ToolSet) checkClosedHypothesis(it intentItem) error {
 	}
 	matchedPayload.NewEvidence = strings.TrimSpace(it.NewEvidence)
 	matchedPayload.ReopenReason = strings.TrimSpace(it.ReopenReason)
-	_ = t.updateHypothesisNode(matched.ID, matchedPayload, "open")
+	logIgnoredErr("reopen hypothesis node", t.updateHypothesisNode(matched.ID, matchedPayload, "open"))
 	return nil
 }
 

@@ -37,14 +37,14 @@ var sharedBrowserStaleLockFiles = []string{
 //   - Stale Chromium lock files are removed via unlinkat on scopeFD.
 func prepareSharedBrowserProfileDir(root, scope string, priv ExecPrivilege) (string, error) {
 	scope = sanitizeProfileScope(scope)
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o750); err != nil {
 		return "", err
 	}
 	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", fmt.Errorf("open profile root %q: %w", root, err)
 	}
-	defer unix.Close(rootFD)
+	defer func() { _ = unix.Close(rootFD) }()
 
 	if priv.Enabled {
 		// Keep root owned by root:root 0755 so the executor can traverse to its
@@ -64,7 +64,7 @@ func prepareSharedBrowserProfileDir(root, scope string, priv ExecPrivilege) (str
 	if err != nil {
 		return "", fmt.Errorf("open profile scope %q (symlink refused): %w", scope, err)
 	}
-	defer unix.Close(scopeFD)
+	defer func() { _ = unix.Close(scopeFD) }()
 
 	if priv.Enabled {
 		// Fchown ONLY the verified scope directory descriptor; Chromium runs as

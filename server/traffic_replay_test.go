@@ -70,7 +70,7 @@ func replayServer(t *testing.T, trafficOn, live bool) (*Server, func(body string
 		t.Fatal(err)
 	}
 	return s, func(body string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest("POST", "/api/traffic/replay", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "/api/traffic/replay", strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
@@ -117,7 +117,7 @@ func TestTrafficReplayRouteEndToEnd(t *testing.T) {
 	}))
 	t.Cleanup(target.Close)
 	url := target.URL + "/replayed?x=1"
-	req, _ := json.Marshal(map[string]any{
+	req := mustJSON(map[string]any{
 		"method": "PUT", "url": url,
 		"headers": []map[string]string{{"name": "X-Custom", "value": "edited"}},
 		"body":    base64.StdEncoding.EncodeToString([]byte("payload")), "body_base64": true,
@@ -167,7 +167,7 @@ func TestGetTrafficExposesRewriteStats(t *testing.T) {
 	// Traffic disabled: rewrite object still present with zero counters.
 	sOff := &Server{m: &Manager{}}
 	wOff := httptest.NewRecorder()
-	sOff.getTraffic(wOff, httptest.NewRequest(http.MethodGet, "/api/traffic", nil))
+	sOff.getTraffic(wOff, httptest.NewRequest(http.MethodGet, "/api/traffic", http.NoBody))
 	if wOff.Code != http.StatusOK {
 		t.Fatalf("getTraffic(off) status = %d", wOff.Code)
 	}
@@ -193,7 +193,7 @@ func TestGetTrafficExposesRewriteStats(t *testing.T) {
 	t.Cleanup(func() { tr.Close() })
 	sOn := &Server{m: &Manager{traffic: tr}}
 	wOn := httptest.NewRecorder()
-	sOn.getTraffic(wOn, httptest.NewRequest(http.MethodGet, "/api/traffic", nil))
+	sOn.getTraffic(wOn, httptest.NewRequest(http.MethodGet, "/api/traffic", http.NoBody))
 	if wOn.Code != http.StatusOK {
 		t.Fatalf("getTraffic(on) status = %d", wOn.Code)
 	}
@@ -226,14 +226,14 @@ func TestTrafficReplayRouteApplyRulesToggle(t *testing.T) {
 	s.m.Traffic().SetRewriteRules(set)
 
 	// Default (apply_rules absent -> false): bypasses rule.
-	reqOff, _ := json.Marshal(map[string]any{"method": "GET", "url": target.URL + "/toggle-off"})
+	reqOff := mustJSON(map[string]any{"method": "GET", "url": target.URL + "/toggle-off"})
 	wOff := replay(string(reqOff))
 	if wOff.Code != 200 || strings.Contains(wOff.Body.String(), `"X-Seen-Rule","value":"on"`) {
 		t.Fatalf("default replay applied rewrite rule: %d %s", wOff.Code, wOff.Body.String())
 	}
 
 	// Opt-in (apply_rules: true): applies rule.
-	reqOn, _ := json.Marshal(map[string]any{"method": "GET", "url": target.URL + "/toggle-on", "apply_rules": true})
+	reqOn := mustJSON(map[string]any{"method": "GET", "url": target.URL + "/toggle-on", "apply_rules": true})
 	wOn := replay(string(reqOn))
 	if wOn.Code != 200 || !strings.Contains(wOn.Body.String(), `"value":"on"`) {
 		t.Fatalf("apply_rules=true did not apply rewrite rule: %d %s", wOn.Code, wOn.Body.String())

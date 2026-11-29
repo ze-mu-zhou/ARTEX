@@ -2,8 +2,8 @@ package intercept
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
@@ -109,13 +109,8 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 	if err != nil {
 		return TargetResult{Code: TargetGateUnavailable, Reason: err.Error()}
 	}
-	// An approval pins the addresses the request displays, so a request without
-	// any is never opened: approving it would pin nothing.
-	for _, t := range targets {
-		if len(t.ResolvedIPs) == 0 {
-			return TargetResult{Code: TargetResolveFailed, Host: t.Host, Port: t.Port,
-				Reason: "no address was resolved for " + targetName(t) + ", and an approval never pins an empty address list"}
-		}
+	if res := validateTargetRequests(targets); res.Code != "" {
+		return res
 	}
 	if scope.WaitBound <= 0 {
 		// A call that never waits cannot own a call-bound row.
@@ -146,52 +141,28 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		}
 		waiters = append(waiters, w)
 	}
+	reopen := func(t TargetRequest) (*targetWaiter, error) {
+		return i.openTargetRequest(ctx, ref, scope, toolName, input, t, nil)
+	}
+	return i.awaitTargetDecisions(ctx, scope.WaitBound, waiters, merged, mergedAsk, res, reopen)
+}
+
+func (i *Interceptor) awaitTargetDecisions(ctx context.Context, waitBound time.Duration, waiters []*targetWaiter, merged *targetWaiter,
+	mergedAsk Decision, res TargetResult, reopen func(TargetRequest) (*targetWaiter, error)) TargetResult {
 	if len(waiters) == 0 {
 		return res
 	}
 
-	blocked := func(w *targetWaiter, code, reason string) TargetResult {
-		res.Code, res.Host, res.Port, res.PendingID, res.Reason = code, w.target.Host, w.target.Port, w.id, reason
-		return res
+	if waitBound <= 0 {
+		return res.blocked(waiters[0], TargetApprovalPending, "this call does not wait for approvals; the request stays open")
 	}
-	if scope.WaitBound <= 0 {
-		return blocked(waiters[0], TargetApprovalPending, "this call does not wait for approvals; the request stays open")
-	}
-	bound := time.NewTimer(scope.WaitBound)
+	bound := time.NewTimer(waitBound)
 	defer bound.Stop()
 
 	// The merged row first: its rule timeout runs from the creation of the row.
 	if merged != nil {
-		var ruleTimeout <-chan time.Time
-		if mergedAsk.TimeoutEnabled {
-			secs := mergedAsk.TimeoutSeconds
-			if secs <= 0 {
-				secs = 60
-			}
-			timer := time.NewTimer(time.Duration(secs) * time.Second)
-			defer timer.Stop()
-			ruleTimeout = timer.C
-		}
-		status, reason := "", ""
-		switch st := i.awaitTarget(ctx, merged.id, bound.C, ruleTimeout); st {
-		case "allowed":
-		case waitRuleTimeout:
-			status, reason = "timeout", "approval timed out"
-			if mergedAsk.TimeoutAction == "allow" {
-				reason += `; the timeout action "allow" was overridden, because a timeout cannot pin a target`
-			}
-		case waitElapsed:
-			status, reason = "timeout", "no approval within the wait bound"
-		case waitCancelled:
-			status, reason = "denied", "work cancelled"
-		case waitGone:
-			return blocked(merged, TargetGateUnavailable, "the approval request no longer exists")
-		default:
-			return blocked(merged, TargetDenied, "the request was denied")
-		}
-		// A human decision that lands while the call is leaving still counts.
-		if status != "" && (i.settleMerged(merged.id, status, reason) || !i.targetAllowed(merged.id)) {
-			return blocked(merged, TargetDenied, reason)
+		if outcome := i.awaitMergedTarget(ctx, merged, mergedAsk, bound.C, res); outcome.Code != "" {
+			return outcome
 		}
 	}
 
@@ -199,32 +170,91 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		if w == merged || w.id == 0 {
 			continue
 		}
-		st := i.awaitTarget(ctx, w.id, bound.C, nil)
-		if (st == "denied" || st == "timeout") && !w.created && i.wasMerged(w.id) {
-			// The row this call attached to was bound to another call and closed
-			// with it. That says nothing about the host: ask once more, with a
-			// plain request.
-			retry, err := i.openTargetRequest(ctx, ref, scope, toolName, input, w.target, nil)
-			if err != nil {
-				return blocked(w, TargetGateUnavailable, err.Error())
-			}
-			if retry.id == 0 {
-				continue
-			}
-			w = retry
-			st = i.awaitTarget(ctx, w.id, bound.C, nil)
+		if outcome := i.awaitPlainTarget(ctx, w, bound.C, res, reopen); outcome.Code != "" {
+			return outcome
 		}
-		switch st {
-		case "allowed":
-		case waitElapsed:
-			return blocked(w, TargetApprovalPending, "no approval within the wait bound; the request stays open")
-		case waitCancelled:
-			return blocked(w, TargetApprovalPending, "work cancelled; the request stays open")
-		case waitGone:
-			return blocked(w, TargetGateUnavailable, "the approval request no longer exists")
-		default:
-			return blocked(w, TargetDenied, "the request was denied")
+	}
+	return res
+}
+
+func validateTargetRequests(targets []TargetRequest) TargetResult {
+	// An approval pins the addresses the request displays, so a request without
+	// any is never opened: approving it would pin nothing.
+	for _, t := range targets {
+		if len(t.ResolvedIPs) == 0 {
+			return TargetResult{Code: TargetResolveFailed, Host: t.Host, Port: t.Port,
+				Reason: "no address was resolved for " + targetName(t) + ", and an approval never pins an empty address list"}
 		}
+	}
+	return TargetResult{}
+}
+
+func (res TargetResult) blocked(w *targetWaiter, code, reason string) TargetResult {
+	res.Code, res.Host, res.Port, res.PendingID, res.Reason = code, w.target.Host, w.target.Port, w.id, reason
+	return res
+}
+
+func (i *Interceptor) awaitMergedTarget(ctx context.Context, merged *targetWaiter, mergedAsk Decision, bound <-chan time.Time, res TargetResult) TargetResult {
+	var ruleTimeout <-chan time.Time
+	if mergedAsk.TimeoutEnabled {
+		secs := mergedAsk.TimeoutSeconds
+		if secs <= 0 {
+			secs = 60
+		}
+		timer := time.NewTimer(time.Duration(secs) * time.Second)
+		defer timer.Stop()
+		ruleTimeout = timer.C
+	}
+	status, reason := "", ""
+	switch st := i.awaitTarget(ctx, merged.id, bound, ruleTimeout); st {
+	case "allowed":
+	case waitRuleTimeout:
+		status, reason = "timeout", "approval timed out"
+		if mergedAsk.TimeoutAction == "allow" {
+			reason += `; the timeout action "allow" was overridden, because a timeout cannot pin a target`
+		}
+	case waitElapsed:
+		status, reason = "timeout", "no approval within the wait bound"
+	case waitCancelled:
+		status, reason = "denied", "work cancelled"
+	case waitGone:
+		return res.blocked(merged, TargetGateUnavailable, "the approval request no longer exists")
+	default:
+		return res.blocked(merged, TargetDenied, "the request was denied")
+	}
+	// A human decision that lands while the call is leaving still counts.
+	if status != "" && (i.settleMerged(merged.id, status, reason) || !i.targetAllowed(merged.id)) {
+		return res.blocked(merged, TargetDenied, reason)
+	}
+	return res
+}
+
+func (i *Interceptor) awaitPlainTarget(ctx context.Context, w *targetWaiter, bound <-chan time.Time, res TargetResult, reopen func(TargetRequest) (*targetWaiter, error)) TargetResult {
+	st := i.awaitTarget(ctx, w.id, bound, nil)
+	if (st == "denied" || st == "timeout") && !w.created && i.wasMerged(w.id) {
+		// The row this call attached to was bound to another call and closed
+		// with it. That says nothing about the host: ask once more, with a
+		// plain request.
+		retry, err := reopen(w.target)
+		if err != nil {
+			return res.blocked(w, TargetGateUnavailable, err.Error())
+		}
+		if retry.id == 0 {
+			return res
+		}
+		w = retry
+		st = i.awaitTarget(ctx, w.id, bound, nil)
+	}
+	switch st {
+	case "allowed":
+	case waitElapsed:
+		return res.blocked(w, TargetApprovalPending, "no approval within the wait bound; the request stays open")
+	case waitCancelled:
+		return res.blocked(w, TargetApprovalPending, "work cancelled; the request stays open")
+	case waitGone:
+		return res.blocked(w, TargetGateUnavailable, "the approval request no longer exists")
+	default:
+		return res.blocked(w, TargetDenied, "the request was denied")
 	}
 	return res
 }
@@ -274,18 +304,15 @@ func (i *Interceptor) openTargetRequest(ctx context.Context, ref db.TargetScopeR
 		// Call-bound like a classic ask: the result of this call belongs to the row.
 		i.bindResult(ctx, id, audit)
 	}
-	detail, _ := json.Marshal(map[string]any{
-		"pending_id": id,
-		"tool":       toolName,
-		"input":      json.RawMessage(input),
-	})
 	activity := db.Activity{
 		Kind:    "intercept_request",
 		Summary: fmt.Sprintf("tool %s requests approval for target %s (#%d)", toolName, targetName(t), id),
-		Detail:  string(detail),
+		Detail:  approvalDetail(id, toolName, input),
 	}
 	if scope.ConversationID != 0 {
-		_, _ = i.db.AppendConvActivity(scope.ConversationID, activity)
+		if _, err := i.db.AppendConvActivity(scope.ConversationID, activity); err != nil {
+			slog.Error("append approval activity", "id", id, "err", err)
+		}
 	} else if emit := taskEmitFromCtx(ctx); emit != nil {
 		emit(activity)
 	}

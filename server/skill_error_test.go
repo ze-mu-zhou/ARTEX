@@ -35,7 +35,7 @@ func TestSkillEndpointsHideDriverErrors(t *testing.T) {
 		},
 		{
 			name: "missing",
-			req:  httptest.NewRequest(http.MethodGet, "/api/skills/missing", nil),
+			req:  httptest.NewRequest(http.MethodGet, "/api/skills/missing", http.NoBody),
 			h:    s.fsMissingSkills,
 			want: "failed to load missing skills",
 		},
@@ -73,7 +73,7 @@ func TestSkillEndpointsHideDriverErrors(t *testing.T) {
 func skillErrReq(method, target, key, val, jsonBody string) *http.Request {
 	var r *http.Request
 	if jsonBody == "" {
-		r = httptest.NewRequest(method, target, nil)
+		r = httptest.NewRequest(method, target, http.NoBody)
 	} else {
 		r = httptest.NewRequest(method, target, strings.NewReader(jsonBody))
 	}

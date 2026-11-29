@@ -23,7 +23,7 @@ const testAssetPath = "_next/static/chunks/app.js"
 func TestServeWebAssetGzipAndValidators(t *testing.T) {
 	fsys := webuiTestFS()
 
-	req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+	req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
 	rec := httptest.NewRecorder()
 	if !serveWebAsset(rec, req, fsys, testAssetPath, true) {
@@ -67,7 +67,7 @@ func TestServeWebAssetGzipAndValidators(t *testing.T) {
 	// request; the identity representation carries a different one (covered in
 	// TestServeWebAssetPerRepresentationETag).
 	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 	req2.Header.Set("Accept-Encoding", "gzip")
 	serveWebAsset(rec2, req2, fsys, testAssetPath, true)
 	if got := rec2.Result().Header.Get("ETag"); got != etag {
@@ -79,13 +79,13 @@ func TestServeWebAssetConditional(t *testing.T) {
 	fsys := webuiTestFS()
 
 	rec := httptest.NewRecorder()
-	serveWebAsset(rec, httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil), fsys, testAssetPath, true)
+	serveWebAsset(rec, httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody), fsys, testAssetPath, true)
 	etag := rec.Result().Header.Get("ETag")
 	if etag == "" {
 		t.Fatal("no ETag to revalidate against")
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+	req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 	req.Header.Set("If-None-Match", etag)
 	rec304 := httptest.NewRecorder()
 	serveWebAsset(rec304, req, fsys, testAssetPath, true)
@@ -101,7 +101,7 @@ func TestServeWebAssetHonoursEncodingAndCachePolicy(t *testing.T) {
 	fsys := webuiTestFS()
 
 	// A client that does not accept gzip gets the raw bytes.
-	req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+	req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 	req.Header.Set("Accept-Encoding", "identity")
 	rec := httptest.NewRecorder()
 	serveWebAsset(rec, req, fsys, testAssetPath, true)
@@ -114,7 +114,7 @@ func TestServeWebAssetHonoursEncodingAndCachePolicy(t *testing.T) {
 	}
 
 	// gzip;q=0 must be treated as a refusal.
-	req0 := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+	req0 := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 	req0.Header.Set("Accept-Encoding", "gzip;q=0")
 	rec0 := httptest.NewRecorder()
 	serveWebAsset(rec0, req0, fsys, testAssetPath, true)
@@ -124,7 +124,7 @@ func TestServeWebAssetHonoursEncodingAndCachePolicy(t *testing.T) {
 
 	// HTML is revalidate-only, never immutable.
 	recHTML := httptest.NewRecorder()
-	serveWebAsset(recHTML, httptest.NewRequest(http.MethodGet, "/index.html", nil), fsys, "index.html", false)
+	serveWebAsset(recHTML, httptest.NewRequest(http.MethodGet, "/index.html", http.NoBody), fsys, "index.html", false)
 	if got := recHTML.Result().Header.Get("Cache-Control"); got != revalidateValue {
 		t.Errorf("html Cache-Control = %q, want %q", got, revalidateValue)
 	}
@@ -142,7 +142,7 @@ func TestServeWebAssetHonoursEncodingAndCachePolicy(t *testing.T) {
 func bothRepresentations(t *testing.T, fsys fstest.MapFS) (rawETag, gzETag string, rawBody, gzBody []byte) {
 	t.Helper()
 	for _, enc := range []string{"identity", "gzip"} {
-		req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+		req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 		req.Header.Set("Accept-Encoding", enc)
 		rec := httptest.NewRecorder()
 		if !serveWebAsset(rec, req, fsys, testAssetPath, true) {
@@ -196,7 +196,7 @@ func TestServeWebAssetPerRepresentationETag(t *testing.T) {
 		{"range on gzip, raw etag", "gzip", rawETag, http.StatusOK, gzBody},
 	}
 	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+		req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 		req.Header.Set("Accept-Encoding", tc.enc)
 		req.Header.Set("Range", "bytes=0-9")
 		req.Header.Set("If-Range", tc.ifRange)
@@ -241,7 +241,7 @@ func TestServeWebAssetConditionalIsPerRepresentation(t *testing.T) {
 		{"gzip against raw etag", "gzip", rawETag, http.StatusOK},
 	}
 	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, nil)
+		req := httptest.NewRequest(http.MethodGet, "/"+testAssetPath, http.NoBody)
 		req.Header.Set("Accept-Encoding", tc.enc)
 		req.Header.Set("If-None-Match", tc.validator)
 		rec := httptest.NewRecorder()
@@ -256,7 +256,7 @@ func TestServeWebAssetConditionalIsPerRepresentation(t *testing.T) {
 }
 
 func TestServeWebAssetMissing(t *testing.T) {
-	if serveWebAsset(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/nope.js", nil), webuiTestFS(), "nope.js", false) {
+	if serveWebAsset(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/nope.js", http.NoBody), webuiTestFS(), "nope.js", false) {
 		t.Error("missing asset reported as served")
 	}
 }

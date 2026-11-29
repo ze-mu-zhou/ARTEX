@@ -8,14 +8,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
@@ -142,7 +143,7 @@ func validChatSessionID(id string) bool {
 	if id == "" || len(id) > maxChatSessionID {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
+	for i := range len(id) {
 		c := id[i]
 		switch {
 		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
@@ -176,17 +177,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		ws.Enabled = false
 	}
 
-	if !validChatSessionID(sessionID) {
-		return "", fmt.Errorf("invalid session id %q", sessionID)
+	sessionWorkDir, err := c.prepareSessionDir(sessionID)
+	if err != nil {
+		return "", err
 	}
-	// Per-session working directory: <workDir>/sessions/<sessionID>/
-	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
-	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
-	if !sessionDirInside(c.workDir, sessionWorkDir) {
-		return "", fmt.Errorf("invalid session id %q", sessionID)
-	}
-	// A run directory like the task ones, created the same way (makeRunDir).
-	makeRunDir(c.workDir, sessionWorkDir)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
 	// Execution chat agents start with DefaultTools + WebFetch; orchestration
@@ -242,6 +236,40 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
+	ctx = c.configureSession(ctx, &opts, sessionID)
+	s := agentcore.NewSession(opts)
+	defer closeAfterUse(s)
+	// reload prior conversation so the agent has context across turns (each Chat is
+	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
+	// A corrupt or unreadable transcript stops the turn before any model or tool call.
+	if c.tx != nil {
+		if err := resumeSession(s, opts.SessionID); err != nil {
+			return "", err
+		}
+	}
+	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
+	// revealed tools stay callable across the fresh session.
+	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	text, _, err := captureRunSession(ctx, s, message, chatActivityEmitter(agentKey, emit))
+	return text, err
+}
+
+func (c *ChatAgent) prepareSessionDir(sessionID string) (string, error) {
+	if !validChatSessionID(sessionID) {
+		return "", fmt.Errorf("invalid session id %q", sessionID)
+	}
+	// Per-session working directory: <workDir>/sessions/<sessionID>/
+	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
+	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
+	if !sessionDirInside(c.workDir, sessionWorkDir) {
+		return "", fmt.Errorf("invalid session id %q", sessionID)
+	}
+	// A run directory like the task ones, created the same way (makeRunDir).
+	makeRunDir(c.workDir, sessionWorkDir)
+	return sessionWorkDir, nil
+}
+
+func (c *ChatAgent) configureSession(ctx context.Context, opts *agentcore.Options, sessionID string) context.Context {
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()
 	}
@@ -254,26 +282,15 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		opts.Transcript = c.tx
 	}
 	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
-	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
-	defer s.Close()
-	// reload prior conversation so the agent has context across turns (each Chat is
-	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
-	// A corrupt or unreadable transcript stops the turn before any model or tool call.
-	if c.tx != nil {
-		if err := resumeSession(s, opts.SessionID); err != nil {
-			return "", err
-		}
-	}
-	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
-	// revealed tools stay callable across the fresh session.
-	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
+	enableNoa(opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	return attachSideCapture(ctx, opts)
+}
+
+func chatActivityEmitter(agentKey string, emit func(db.Activity)) func(db.Activity) {
+	return func(r db.Activity) {
 		if emit != nil {
 			r.Worker = agentKey
 			emit(r)
 		}
-	})
-	return text, err
+	}
 }

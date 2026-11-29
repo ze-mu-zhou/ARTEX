@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -22,7 +23,7 @@ type readyTestConnector struct {
 }
 
 func (c readyTestConnector) Connect(context.Context) (driver.Conn, error) {
-	return readyTestConn{ping: c.ping}, nil
+	return readyTestConn(c), nil
 }
 
 func (c readyTestConnector) Driver() driver.Driver { return readyTestDriver{} }
@@ -53,9 +54,9 @@ func newReadyServer(t *testing.T, ping func(context.Context) error) (*Server, *s
 	return &Server{m: &Manager{pg: &db.DB{DB: sqlDB}}}, sqlDB
 }
 
-func readyRequest(h http.Handler, method, path string) *httptest.ResponseRecorder {
+func readyRequest(h http.Handler, path string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 	return rec
 }
 
@@ -81,11 +82,11 @@ func TestReadyRouteAvailabilityAndCompatibility(t *testing.T) {
 	})
 	h := s.Handler()
 
-	assertReadyResponse(t, readyRequest(h, http.MethodGet, "/api/ready"), http.StatusOK, true)
-	if got := readyRequest(h, http.MethodGet, "/api/health"); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"ok":true}` {
+	assertReadyResponse(t, readyRequest(h, "/api/ready"), http.StatusOK, true)
+	if got := readyRequest(h, "/api/health"); got.Code != http.StatusOK || strings.TrimSpace(got.Body.String()) != `{"ok":true}` {
 		t.Fatalf("unauthenticated health = %d %s, want 200 {\"ok\":true}", got.Code, got.Body.String())
 	}
-	if got := readyRequest(h, http.MethodGet, "/api/stats"); got.Code != http.StatusUnauthorized {
+	if got := readyRequest(h, "/api/stats"); got.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated stats = %d, want %d", got.Code, http.StatusUnauthorized)
 	}
 	if got := calls.Load(); got != 1 {
@@ -105,7 +106,7 @@ func TestReadyOutageRecoveryAndErrorRedaction(t *testing.T) {
 	})
 	h := s.Handler()
 
-	first := readyRequest(h, http.MethodGet, "/api/ready")
+	first := readyRequest(h, "/api/ready")
 	assertReadyResponse(t, first, http.StatusServiceUnavailable, false)
 	if strings.Contains(first.Body.String(), "secret") {
 		t.Fatalf("readiness response exposed database error: %s", first.Body.String())
@@ -115,7 +116,7 @@ func TestReadyOutageRecoveryAndErrorRedaction(t *testing.T) {
 	s.readyPG.mu.Lock()
 	s.readyPG.checked = time.Now().Add(-2 * readyCacheTTL)
 	s.readyPG.mu.Unlock()
-	assertReadyResponse(t, readyRequest(h, http.MethodGet, "/api/ready"), http.StatusOK, true)
+	assertReadyResponse(t, readyRequest(h, "/api/ready"), http.StatusOK, true)
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("database ping count = %d, want outage and recovery checks", got)
 	}
@@ -126,7 +127,7 @@ func TestReadyClosedDatabaseReturnsUnavailable(t *testing.T) {
 	if err := sqlDB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertReadyResponse(t, readyRequest(s.Handler(), http.MethodGet, "/api/ready"), http.StatusServiceUnavailable, false)
+	assertReadyResponse(t, readyRequest(s.Handler(), "/api/ready"), http.StatusServiceUnavailable, false)
 }
 
 func TestReadyPingTimeout(t *testing.T) {
@@ -147,50 +148,40 @@ func TestReadyPingTimeout(t *testing.T) {
 	}
 }
 
-type readyWaitContext struct {
-	context.Context
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (c *readyWaitContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
-}
-
 func TestReadyCanceledWaiterDoesNotCancelSharedPing(t *testing.T) {
-	var cache readyCache
-	started := make(chan struct{})
-	release := make(chan struct{})
-	pingResult := make(chan bool, 1)
-	go func() {
-		pingResult <- cache.check(context.Background(), func(context.Context) error {
-			close(started)
-			<-release
-			return nil
-		})
-	}()
-	<-started
+	synctest.Test(t, func(t *testing.T) {
+		var cache readyCache
+		started := make(chan struct{})
+		release := make(chan struct{})
+		pingResult := make(chan bool, 1)
+		go func() {
+			pingResult <- cache.check(context.Background(), func(context.Context) error {
+				close(started)
+				<-release
+				return nil
+			})
+		}()
+		<-started
 
-	waitCtx, cancel := context.WithCancel(context.Background())
-	waitingCtx := &readyWaitContext{Context: waitCtx, waiting: make(chan struct{})}
-	waiterResult := make(chan bool, 1)
-	go func() { waiterResult <- cache.check(waitingCtx, func(context.Context) error { return nil }) }()
-	<-waitingCtx.waiting
-	cancel()
-	select {
-	case ready := <-waiterResult:
-		if ready {
-			t.Fatal("canceled waiter reported ready")
+		waitCtx, cancel := context.WithCancel(context.Background())
+		waiterResult := make(chan bool, 1)
+		go func() { waiterResult <- cache.check(waitCtx, func(context.Context) error { return nil }) }()
+		synctest.Wait()
+		cancel()
+		select {
+		case ready := <-waiterResult:
+			if ready {
+				t.Fatal("canceled waiter reported ready")
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("canceled waiter did not return promptly")
 		}
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("canceled waiter did not return promptly")
-	}
 
-	close(release)
-	if ready := <-pingResult; !ready {
-		t.Fatal("canceling a waiter canceled the shared ping")
-	}
+		close(release)
+		if ready := <-pingResult; !ready {
+			t.Fatal("canceling a waiter canceled the shared ping")
+		}
+	})
 }
 
 func TestReadyConcurrentRequestsShareOnePing(t *testing.T) {
@@ -198,21 +189,19 @@ func TestReadyConcurrentRequestsShareOnePing(t *testing.T) {
 	var calls atomic.Int32
 	started := make(chan struct{})
 	release := make(chan struct{})
-	ping := func(context.Context) error {
+	ping := func(ctx context.Context) error {
 		calls.Add(1)
 		close(started)
 		<-release
-		return nil
+		return ctx.Err()
 	}
 
 	const callers = 20
 	results := make([]bool, callers)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		results[0] = cache.check(context.Background(), ping)
-	}()
+	})
 	<-started
 
 	for i := 1; i < callers; i++ {

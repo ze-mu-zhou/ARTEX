@@ -1,7 +1,6 @@
 package intercept
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -15,7 +14,7 @@ import (
 
 func TestExtractDeclaredURLs(t *testing.T) {
 	raw := func(v any) []byte {
-		b, _ := json.Marshal(v)
+		b := mustMarshal(v)
 		return b
 	}
 	for _, c := range []struct {

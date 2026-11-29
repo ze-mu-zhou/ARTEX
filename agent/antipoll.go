@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 )
@@ -16,8 +18,8 @@ var ErrPollLoopDetected = errors.New("polling loop detected: repeated identical 
 const pollLoopRepeatThreshold = 3
 
 var (
-	bashSleepRe      = regexp.MustCompile(`(?i)(?:^|[;&|\s])sleep\s+[0-9]+`)
-	bashOnlySleepRe  = regexp.MustCompile(`(?i)^\s*(?:sleep\s+[0-9]+(?:\s*[;&|]+\s*)?)+\s*$`)
+	bashSleepRe      = regexp.MustCompile(`(?i)(?:^|[;&|\s])sleep\s+\d+`)
+	bashOnlySleepRe  = regexp.MustCompile(`(?i)^\s*(?:sleep\s+\d+(?:\s*[;&|]+\s*)?)+\s*$`)
 	bashMutateHintRe = regexp.MustCompile(`(?i)(?:^|\s)(?:-X|--request)\s*=*\s*["']?(?:POST|PUT|PATCH|DELETE)\b|(?:-d|--data|--data-raw|--data-binary|-F|--form)(?:\s|=)`)
 	untrustedFenceRe = regexp.MustCompile(`(?m)^<<<(?:END_)?UNTRUSTED_OUTPUT [^\r\n]+>>>>\r?\n?`)
 )
@@ -46,7 +48,9 @@ func (d *pollLoopDetector) onToolUse(toolUseID, toolName, inputJSON string) {
 		var in struct {
 			Command string `json:"command"`
 		}
-		_ = json.Unmarshal([]byte(inputJSON), &in)
+		if err := json.Unmarshal([]byte(inputJSON), &in); err != nil {
+			slog.Debug("could not decode all polling detector input fields", "tool", toolName, "error_type", fmt.Sprintf("%T", err))
+		}
 		cmd := strings.TrimSpace(in.Command)
 		if bashSleepRe.MatchString(cmd) {
 			d.sawSleep = true
@@ -66,7 +70,9 @@ func (d *pollLoopDetector) onToolUse(toolUseID, toolName, inputJSON string) {
 			URL    string `json:"url"`
 			Method string `json:"method"`
 		}
-		_ = json.Unmarshal([]byte(inputJSON), &in)
+		if err := json.Unmarshal([]byte(inputJSON), &in); err != nil {
+			slog.Debug("could not decode all polling detector input fields", "tool", toolName, "error_type", fmt.Sprintf("%T", err))
+		}
 		m := strings.ToUpper(strings.TrimSpace(in.Method))
 		if m != "" && m != "GET" && m != "HEAD" {
 			d.reset()

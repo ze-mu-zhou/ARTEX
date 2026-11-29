@@ -16,7 +16,7 @@ func TestBuildCoverageLedgerGaps(t *testing.T) {
 		name       string
 		entries    []CoverageEntry
 		mandatory  []string
-		want       []string // CoverageGap.String()
+		want       []string // Expected string representation of each gap.
 		unexamined []string
 	}{
 		{"mandatory class with no entry is unexamined, never clean", nil, []string{"SQLi"},
@@ -82,7 +82,7 @@ func TestCoverageCompletenessFor(t *testing.T) {
 // The GET coverage document carries entries, gaps and completeness at top level.
 func TestCoverageJSONCarriesLedger(t *testing.T) {
 	l := BuildCoverageLedger(nil, []string{"sqli"}, CoverageCompletenessFor("timeout", false, false, true))
-	b, _ := json.Marshal(&Coverage{Enabled: true, ByType: []CoverageByType{}, CoverageLedger: l})
+	b := mustMarshalJSON(t, &Coverage{Enabled: true, ByType: []CoverageByType{}, CoverageLedger: l})
 	var m map[string]json.RawMessage
 	_ = json.Unmarshal(b, &m)
 	for _, k := range []string{"entries", "gaps", "unexamined", "completeness", "by_type"} {

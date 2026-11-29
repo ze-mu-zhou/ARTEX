@@ -55,7 +55,7 @@ LIMIT $2`, kind, limit, string(chats), groups)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []ChatBridgePush
 	for rows.Next() {
 		var p ChatBridgePush
@@ -116,11 +116,8 @@ WHERE kind=$1 AND chat_id=$2 AND message_id=$3 AND message_id<>'' AND nonce_hash
   AND closed_at IS NULL AND expires_at > NOW()
 RETURNING id, kind, chat_id, pending_id, message_id, message_text, expires_at`,
 		kind, chatID, messageID, nonceHash, by).Scan(&a.ID, &a.Kind, &a.ChatID, &a.PendingID, &a.MessageID, &a.MessageText, &a.ExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[ChatBridgeApproval](nil, err)
 	}
 	return &a, nil
 }
@@ -141,7 +138,7 @@ LIMIT $2`, kind, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []ChatBridgeApproval
 	for rows.Next() {
 		var a ChatBridgeApproval
@@ -160,6 +157,6 @@ func (d *DB) CloseChatBridgeApproval(ctx context.Context, id int64, by string) (
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }

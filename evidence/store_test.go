@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -83,8 +83,8 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
 	large := bytes.Repeat([]byte{0, 1, 2, 255, 'a', 'b'}, 180000)
-	for i := 0; i < 3; i++ {
-		seedExchange(t, s, fmt.Sprint(i), large, i == 2)
+	for i := range 3 {
+		seedExchange(t, s, strconv.Itoa(i), large, i == 2)
 	}
 	refs := []db.TrafficRef{{TrafficID: "0", Role: "baseline", Note: "normal"}, {TrafficID: "1", Role: "proof", Note: "proof"}, {TrafficID: "2", Role: "verification", Note: "binary"}}
 	r, err := s.Record(ctx, in, refs)
@@ -238,13 +238,11 @@ func TestEvidenceConcurrentBindAndDelete(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 10)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			_, err := s.Bind(ctx, r.FindingID, []db.TrafficRef{{TrafficID: "race"}})
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -297,10 +295,11 @@ func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 	if err = s.Collect(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	path, err := hashPath(s.Dir, snap.RespHash)
+	rel, err := hashPath(snap.RespHash)
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Join(s.Dir, rel)
 	if err = s.Collect(ctx, now.Add(23*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +422,7 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
 	for _, path := range []string{"/rewritten", "/plain"} {
-		req, err := http.NewRequest(http.MethodGet, target.URL+path, nil)
+		req, err := http.NewRequest(http.MethodGet, target.URL+path, http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -495,5 +494,41 @@ func TestEvidenceBindingRewrittenExchange(t *testing.T) {
 	}
 	if _, err := store.prepare(ctx, []db.TrafficRef{{TrafficID: plainID, Role: "proof"}}); err == nil || !strings.Contains(err.Error(), "rewrite provenance") {
 		t.Fatalf("prepare with broken exchange_rewrites = %v, want rewrite provenance error", err)
+	}
+}
+
+func TestEvidenceBodyRootConfinement(t *testing.T) {
+	store := &Store{Dir: t.TempDir()}
+	const body = "local evidence"
+	hash, err := store.writeBody(strings.NewReader(body), int64(len(body)), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := db.TrafficEvidenceSnapshot{ReqHash: hash, ReqLen: int64(len(body))}
+	f, _, err := store.OpenBody(snap, "request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(f)
+	f.Close()
+	if err != nil || string(got) != body {
+		t.Fatalf("read verified evidence = %q, %v", got, err)
+	}
+
+	// A matching hash in a sibling directory must not permit a read or write there.
+	blobs := filepath.Join(store.Dir, "blobs")
+	outside := filepath.Join(t.TempDir(), "blobs")
+	if err := os.Rename(blobs, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, blobs); err != nil {
+		t.Fatal(err)
+	}
+	if f, _, err := store.OpenBody(snap, "request"); err == nil {
+		f.Close()
+		t.Fatal("opened evidence through a symlink outside the store")
+	}
+	if _, err := store.writeBody(strings.NewReader("new"), 3, ""); err == nil {
+		t.Fatal("wrote evidence through a symlink outside the store")
 	}
 }

@@ -52,8 +52,8 @@ func TestSchedulerFramesDerivedEventData(t *testing.T) {
 }
 
 func TestToolTriggerDataRemainsBounded(t *testing.T) {
-	message := toolCallTriggerContext(db.TaskEvent{Tool: "WebFetch", ToolInput: strings.Repeat("入", 10000), ToolOutput: strings.Repeat("出", 10000)})
-	if strings.Count(message, "入") != 1500 || strings.Count(message, "出") != 1500 {
+	message := toolCallTriggerContext(db.TaskEvent{Tool: "WebFetch", ToolInput: strings.Repeat("\u5165", 10000), ToolOutput: strings.Repeat("\u51fa", 10000)})
+	if strings.Count(message, "\u5165") != 1500 || strings.Count(message, "\u51fa") != 1500 {
 		t.Fatal("tool input/output are not truncated before framing")
 	}
 }

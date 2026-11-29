@@ -147,12 +147,12 @@ func TestRunHTTPTool(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
-		w.WriteHeader(201)
+		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer srv.Close()
 
-	execRaw, _ := json.Marshal(map[string]any{
+	execRaw := mustJSON(map[string]any{
 		"method":  "POST",
 		"url":     srv.URL + "/submit?flag={flag}",
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
@@ -205,7 +205,7 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
+	execRaw := mustJSON(map[string]any{"method": "GET", "url": srv.URL})
 	res, err := (&Server{}).runHTTPTool(context.Background(), "probe", execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)

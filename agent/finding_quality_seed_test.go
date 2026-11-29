@@ -1,7 +1,9 @@
 package agent
 
-import "strings"
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The finding quality gates (attacker-goal proof standard, measured impact,
 // proof basis, bounded testing) must stay in the executor agents' default

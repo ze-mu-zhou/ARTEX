@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,7 +80,7 @@ func canonicalFindingAssetKey(assetIDs []int64, corpus string) string {
 			}
 		}
 		if len(ids) > 0 {
-			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			slices.Sort(ids)
 			parts := make([]string, len(ids))
 			for i, id := range ids {
 				parts[i] = strconv.FormatInt(id, 10)
@@ -182,7 +183,7 @@ func sortedQueryParamNames(rawQuery string) []string {
 		return nil
 	}
 	var names []string
-	for _, pair := range strings.Split(rawQuery, "&") {
+	for pair := range strings.SplitSeq(rawQuery, "&") {
 		if pair == "" {
 			continue
 		}
@@ -235,21 +236,7 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		slog.Warn("[dedup] fingerprint lookup skipped: failed to list findings", "err", err)
 		return findingFingerprintMatch{}, false
 	}
-	if len(in.AssetIDs) > 0 {
-		if cross, err := t.ts.FindingsSharingAssets(in.AssetIDs, t.taskID, 100); err == nil {
-			seen := make(map[int64]bool, len(nodes))
-			for _, n := range nodes {
-				if n != nil {
-					seen[n.ID] = true
-				}
-			}
-			for _, n := range cross {
-				if n != nil && !seen[n.ID] {
-					nodes = append(nodes, n)
-				}
-			}
-		}
-	}
+	nodes = t.appendFindingsSharingAssets(nodes, in.AssetIDs)
 	if len(nodes) == 0 {
 		return findingFingerprintMatch{}, false
 	}
@@ -271,6 +258,10 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		slog.Warn("[dedup] fingerprint lookup skipped: load finding metadata failed", "err", err)
 		return findingFingerprintMatch{}, false
 	}
+	return newestFingerprintMatch(nodes, meta, candFP)
+}
+
+func newestFingerprintMatch(nodes []*db.Node, meta map[int64]db.FindingDedupMeta, candFP string) (findingFingerprintMatch, bool) {
 	// Check newest first for deterministic match selection.
 	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].ID > nodes[j].ID })
 	for _, n := range nodes {
@@ -314,4 +305,26 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		}
 	}
 	return findingFingerprintMatch{}, false
+}
+
+func (t *ToolSet) appendFindingsSharingAssets(nodes []*db.Node, assetIDs []int64) []*db.Node {
+	if len(assetIDs) == 0 {
+		return nodes
+	}
+	cross, err := t.ts.FindingsSharingAssets(assetIDs, t.taskID, 100)
+	if err != nil {
+		return nodes
+	}
+	seen := make(map[int64]bool, len(nodes))
+	for _, n := range nodes {
+		if n != nil {
+			seen[n.ID] = true
+		}
+	}
+	for _, n := range cross {
+		if n != nil && !seen[n.ID] {
+			nodes = append(nodes, n)
+		}
+	}
+	return nodes
 }

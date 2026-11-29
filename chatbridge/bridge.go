@@ -75,6 +75,11 @@ type Identity struct {
 
 // Transport is one chat app.
 type Transport interface {
+	transportConfig
+	transportMessaging
+}
+
+type transportConfig interface {
 	// Kind is the stable identifier stored in chat_bridges.kind.
 	Kind() string
 	// Validate checks a configuration before it is saved or used.
@@ -89,6 +94,9 @@ type Transport interface {
 	ValidateChatID(id string) error
 	// ValidateUserID checks one user allowlist entry.
 	ValidateUserID(id string) error
+}
+
+type transportMessaging interface {
 	// Identity asks the chat app which bot the configuration belongs to.
 	Identity(ctx context.Context, cfg map[string]any) (Identity, error)
 	// Poll returns the updates after cursor offset. It may block up to the
@@ -146,7 +154,7 @@ func NormalizeAllowedUsers(t Transport, ids []string) ([]string, error) {
 	return normalizeIDs(ids, "user", t.ValidateUserID, MaxAllowedUsers)
 }
 
-func normalizeIDs(ids []string, what string, validate func(string) error, max int) ([]string, error) {
+func normalizeIDs(ids []string, what string, validate func(string) error, limit int) ([]string, error) {
 	out := make([]string, 0, len(ids))
 	seen := map[string]bool{}
 	for _, raw := range ids {
@@ -160,8 +168,8 @@ func normalizeIDs(ids []string, what string, validate func(string) error, max in
 		seen[id] = true
 		out = append(out, id)
 	}
-	if len(out) > max {
-		return nil, fmt.Errorf("at most %d %ss can be allowed", max, what)
+	if len(out) > limit {
+		return nil, fmt.Errorf("at most %d %ss can be allowed", limit, what)
 	}
 	return out, nil
 }

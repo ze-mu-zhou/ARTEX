@@ -9,7 +9,7 @@ import (
 // FindingRecorder is injected by the host; agents never synthesize or copy
 // evidence bodies themselves. Its implementation owns the atomic write.
 type FindingRecorder interface {
-	Record(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.RecordedFinding, error)
+	Record(ctx context.Context, input db.RecordFindingInput, refs []db.TrafficRef) (*db.RecordedFinding, error)
 }
 
 // TrafficCaptureChecker is implemented by a FindingRecorder that owns the live

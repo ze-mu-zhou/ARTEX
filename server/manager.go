@@ -10,12 +10,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
@@ -26,7 +29,6 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/traffic/rewrite"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Task is one engagement: a description + goal + its own exploration store,
@@ -178,8 +180,8 @@ func cloneInt64Ptr(value *int64) *int64 {
 	if value == nil {
 		return nil
 	}
-	copy := *value
-	return &copy
+	cloned := *value
+	return &cloned
 }
 
 func (t *Task) llmStateSnapshot() taskLLMState {
@@ -399,7 +401,7 @@ func (m *Manager) Workers() int {
 // SetWorkers persists the concurrent work-agent count. Values <=0 are rejected.
 func (m *Manager) SetWorkers(n int) error {
 	if n <= 0 {
-		return fmt.Errorf("workers must be >0")
+		return errors.New("workers must be >0")
 	}
 	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
 }
@@ -423,7 +425,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirExecutorReadable(dir); err != nil {
 		return nil, err
 	}
 	dsn, source, err := pgdb.DSN()
@@ -441,7 +443,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		id, _ := strconv.ParseInt(taskID, 10, 64) // validated when the config was loaded
 		task, err := pg.GetTask(id)
 		if err != nil {
-			pg.Close()
+			closeQuietly(pg, "database")
 			return nil, fmt.Errorf("check task_user_agents task ID %s: %w", taskID, err)
 		}
 		if task == nil {
@@ -451,11 +453,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	// Before anything reads a stored secret: load the key, encrypt legacy plaintext.
 	if err := pg.InitSecrets(config.KeyDir()); err != nil {
-		pg.Close()
+		closeQuietly(pg, "database")
 		return nil, fmt.Errorf("secrets at rest: %w", err)
 	}
 	if err := pg.RecoverFindingRetests(); err != nil {
-		pg.Close()
+		closeQuietly(pg, "database")
 		return nil, fmt.Errorf("recover finding retests: %w", err)
 	}
 	egress.SetProfile(startupNoiseProfile(pg))
@@ -494,8 +496,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 				return task == nil, nil
 			})
 			if err != nil {
-				_ = tr.Close()
-				_ = pg.Close()
+				closeQuietly(tr, "traffic store")
+				closeQuietly(pg, "database")
 				return nil, fmt.Errorf("recover traffic delete staging: %w", err)
 			}
 		}
@@ -668,29 +670,28 @@ func (m *Manager) SetLLMPoolBindFallback(on bool) error {
 // Brave, Tavily and Keenable API keys (each empty unless set), and the
 // dedicated egress proxy (empty = direct). The Keenable key is optional: empty
 // selects the keyless public endpoint.
-func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, keenableKey, proxy string) {
+func (m *Manager) WebSearch() agent.WebSearchOpts {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	backend = m.webSearchBackend
+	backend := m.webSearchBackend
 	if backend == "" {
 		backend = defaultWebSearchBackend
 	}
-	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.keenableKey, m.webSearchProxy
+	return agent.WebSearchOpts{Enabled: m.webSearchOn, Backend: backend, BraveKey: m.braveKey, TavilyKey: m.tavilyKey, KeenableKey: m.keenableKey, Proxy: m.webSearchProxy}
 }
 
 // WebSearchOpts returns the config as the agent-package struct the server pushes
 // into each agent. Disabled when off, or when a keyed backend is selected without
 // its key (so a half-configured backend never silently drops the tool at session build).
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
-	on, backend, braveKey, tavilyKey, keenableKey, proxy := m.WebSearch()
-	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
-		on = false
+	o := m.WebSearch()
+	if o.Enabled && o.Backend == "brave-free" && strings.TrimSpace(o.BraveKey) == "" {
+		o.Enabled = false
 	}
-	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
-		on = false
+	if o.Enabled && o.Backend == "tavily" && strings.TrimSpace(o.TavilyKey) == "" {
+		o.Enabled = false
 	}
-	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, KeenableKey: keenableKey, Proxy: proxy}
-	if backend == deepSeekWebSearchBackend {
+	if o.Backend == deepSeekWebSearchBackend {
 		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
 	}
 	return o
@@ -854,7 +855,7 @@ func stripProxyArgs(args []string) []string {
 func decodeStrSlice(raw json.RawMessage) []string {
 	var out []string
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &out)
+		logIgnoredErr("decode string list", json.Unmarshal(raw, &out))
 	}
 	return out
 }
@@ -991,7 +992,7 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
-		m.traffic.Close()
+		return errors.Join(m.traffic.Close(), m.pg.Close())
 	}
 	return m.pg.Close()
 }
@@ -1078,31 +1079,36 @@ func (m *Manager) targetGateEndpoints() []string {
 	for _, p := range profiles {
 		out = append(out, p.BaseURL, p.Proxy)
 	}
-	on, backend, _, _, _, searchProxy := m.WebSearch()
-	if on {
-		out = append(out, searchBackendEndpoints[backend])
+	search := m.WebSearch()
+	if search.Enabled {
+		out = append(out, searchBackendEndpoints[search.Backend])
 	}
-	return append(out, searchProxy, m.ProxyAddr(), m.GlobalProxy())
+	return append(out, search.Proxy, m.ProxyAddr(), m.GlobalProxy())
 }
 
 // UpdateTaskMetadata changes list-only task metadata without interrupting any
 // planner, main-agent, or worker call.
 func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task, error) {
+	task, _, err := m.updateTaskMetadata(taskID, patch)
+	return task, err
+}
+
+func (m *Manager) updateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task, bool, error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || id <= 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	updated, err := m.pg.UpdateTask(id, patch)
 	if err != nil || updated == nil {
-		return nil, err
+		return nil, false, err
 	}
 	m.mu.RLock()
 	task := m.tasks[taskID]
 	m.mu.RUnlock()
 	if task == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
@@ -1112,7 +1118,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	// planning round (edge or heartbeat) already respects the new value.
 	task.PlanQuietMode = updated.PlanQuietMode
 	task.targetGate.Store(updated.TargetGate)
-	return task, nil
+	return task, true, nil
 }
 
 // CreateTask creates a task + its exploration and makes it active.
@@ -1402,7 +1408,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 
 	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
 	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(context.Background(), `UPDATE tasks
 	SET status=$2,
 	    completed_at=CASE
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
@@ -1491,7 +1497,7 @@ func (m *Manager) ApplyTaskPause(id string) error {
 		return err
 	}
 	var mode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(context.Background(), `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL, paused_at=now()
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
@@ -1528,7 +1534,7 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 	}
 	var queuedAt time.Time
 	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	err = m.pg.QueryRowContext(context.Background(), `UPDATE tasks
 		SET queued=true,
 		    queued_at=CASE WHEN queued THEN COALESCE(queued_at, now()) ELSE now() END,
 		    queue_mode=CASE
@@ -1829,6 +1835,17 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 	m.mu.Unlock()
 }
 
+// ensureTaskFileParent restores the original directory layout for task files
+// moved by archive or deletion. Workspaces and spill directories both live
+// under a tasks directory. Only the server needs access to transcripts.
+func ensureTaskFileParent(path string) error {
+	parent := filepath.Dir(path)
+	if filepath.Base(parent) == "tasks" {
+		return mkdirExecutorReadable(parent)
+	}
+	return os.MkdirAll(parent, 0o750)
+}
+
 type stagedTaskPath struct {
 	source string
 	staged string
@@ -1914,8 +1931,7 @@ func (s *taskFileDeleteStage) rollback() error {
 		return nil
 	}
 	var errs []error
-	for i := len(s.moves) - 1; i >= 0; i-- {
-		move := s.moves[i]
+	for _, move := range slices.Backward(s.moves) {
 		if _, err := os.Lstat(move.source); err == nil {
 			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
 			continue
@@ -1923,7 +1939,7 @@ func (s *taskFileDeleteStage) rollback() error {
 			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.source, err))
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(move.source), 0o755); err != nil {
+		if err := ensureTaskFileParent(move.source); err != nil {
 			errs = append(errs, fmt.Errorf("create restore parent for %s: %w", move.source, err))
 			continue
 		}
@@ -2007,8 +2023,8 @@ func (m *Manager) List() []*Task {
 		if iState.PinnedAt != jState.PinnedAt {
 			return iState.PinnedAt > jState.PinnedAt
 		}
-		ai, _ := strconv.ParseInt(out[i].ID, 10, 64)
-		aj, _ := strconv.ParseInt(out[j].ID, 10, 64)
+		ai := optionalInt64(out[i].ID)
+		aj := optionalInt64(out[j].ID)
 		return ai > aj
 	})
 	return out

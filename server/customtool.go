@@ -15,8 +15,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
@@ -24,8 +28,6 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/notify"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // This file implements the custom tool executor (docs/custom-tool-design.md). tools rows
@@ -272,8 +274,8 @@ var toolExecFlags = []string{"headers_set", "proxy_set", "body_set"}
 // maskToolExec is what the API shows of a custom tool's exec: every header value,
 // the proxy and the body become the placeholder, each with a *_set flag.
 func maskToolExec(raw json.RawMessage) json.RawMessage {
-	var e map[string]any
-	if json.Unmarshal(raw, &e) != nil || e == nil {
+	e := secretFields(raw)
+	if e == nil {
 		return raw
 	}
 	if h, ok := e["headers"].(map[string]any); ok {
@@ -290,8 +292,7 @@ func maskToolExec(raw json.RawMessage) json.RawMessage {
 			e[k], e[k+"_set"] = maskedSecret(s), s != ""
 		}
 	}
-	out, _ := json.Marshal(e)
-	return out
+	return encodeMaskedFields(e)
 }
 
 // unmaskToolExec puts the stored value back for every header, proxy or body sent
@@ -301,11 +302,11 @@ func maskToolExec(raw json.RawMessage) json.RawMessage {
 // a stored secret is only kept for the destination it was configured for: when
 // the url (exact string) or the kind changes, a placeholder is refused.
 func unmaskToolExec(storedKind string, stored json.RawMessage, kind string, in json.RawMessage) (json.RawMessage, error) {
-	var e, old map[string]any
-	if json.Unmarshal(in, &e) != nil || e == nil {
+	e := secretFields(in)
+	if e == nil {
 		return in, nil // not an object: stored or refused as before
 	}
-	_ = json.Unmarshal(stored, &old)
+	old := secretFields(stored)
 	changed, kept := false, false
 	for _, k := range toolExecFlags {
 		if _, ok := e[k]; ok {
@@ -313,37 +314,43 @@ func unmaskToolExec(storedKind string, stored json.RawMessage, kind string, in j
 			changed = true
 		}
 	}
-	oldHeaders, _ := old["headers"].(map[string]any)
-	headers, _ := e["headers"].(map[string]any)
-	for k, v := range headers {
-		if s, ok := v.(string); !ok || !isMaskedSecret(s) {
-			continue
+	if headers, ok := e["headers"].(map[string]any); ok {
+		for k, v := range headers {
+			if s, ok := v.(string); !ok || !isMaskedSecret(s) {
+				continue
+			}
+			oldHeaders, hasHeaders := old["headers"].(map[string]any)
+			prev, ok := oldHeaders[k]
+			if !hasHeaders || !ok {
+				return nil, fmt.Errorf("header %q: masked value but nothing stored to keep", k)
+			}
+			headers[k], changed, kept = prev, true, true
 		}
-		prev, ok := oldHeaders[k]
-		if !ok {
-			return nil, fmt.Errorf("header %q: masked value but nothing stored to keep", k)
-		}
-		headers[k], changed, kept = prev, true, true
 	}
 	for _, k := range []string{"proxy", "body"} {
 		if s, ok := e[k].(string); !ok || !isMaskedSecret(s) {
 			continue
 		}
-		prev, _ := old[k].(string)
-		if prev == "" {
+		prev, ok := old[k].(string)
+		if !ok || prev == "" {
 			return nil, fmt.Errorf("%s: masked value but nothing stored to keep", k)
 		}
 		e[k], changed, kept = prev, true, true
 	}
-	oldURL, _ := old["url"].(string)
-	newURL, _ := e["url"].(string)
+	oldURL := toolURLField(old)
+	newURL := toolURLField(e)
 	if kept && (oldURL != newURL || storedKind != kind) {
-		return nil, fmt.Errorf("destination changed (url or kind) while a stored secret was kept: re-enter the masked header/proxy/body or clear it; stored secrets are not sent to a new destination")
+		return nil, errors.New("destination changed (url or kind) while a stored secret was kept: re-enter the masked header/proxy/body or clear it; stored secrets are not sent to a new destination")
 	}
 	if !changed {
 		return in, nil
 	}
 	return json.Marshal(e)
+}
+
+func toolURLField(fields map[string]any) string {
+	rawURL, _ := fields["url"].(string)
+	return rawURL
 }
 
 func timeoutOr(ms, def int) time.Duration {
@@ -458,7 +465,7 @@ func (s *Server) runCommandTool(ctx context.Context, key string, execRaw json.Ra
 	}
 	// Reuse the low-level run Bash also uses (via the Bash CoreTool.Call): it
 	// automatically inherits the safety floor/timeout/proxy env/output overflow. The tool is a peer of Bash sharing that low level, not routed through the Bash tool for the model to call.
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	bashIn := encodeJSON(map[string]string{"command": cmd})
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
@@ -491,7 +498,10 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
-	rawParams, _ := json.Marshal(params)
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return actool.Result{}, fmt.Errorf("invalid script parameters: %w", err)
+	}
 	if err := intercept.CheckStatefulTool(ctx, key, rawParams, spec.Code, ""); err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
@@ -516,7 +526,7 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 			return "", errors.New("the executor script directory is not prepared")
 		}
 		toolsDir = priv.ScriptDir
-	} else if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+	} else if err := os.MkdirAll(toolsDir, 0o750); err != nil {
 		return "", err
 	}
 	f, err := os.CreateTemp(toolsDir, key+"-*.py")
@@ -524,19 +534,22 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		return "", err
 	}
 	tmp := f.Name()
-	defer os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
 	if _, err := f.WriteString(code); err != nil {
-		f.Close()
+		_ = f.Close()
 		return "", err
 	}
-	f.Close()
-	if err := prepareExecScript(priv, tmp); err != nil {
+	if err := prepareExecScript(priv, f); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
 		return "", err
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
+	c := exec.CommandContext(runCtx, interp, tmp) //nolint:gosec // The configured interpreter receives a server-created script path as one argument and runs with the configured executor credentials.
 	c.Dir = workDir
 	// The allowlist as the executor (execenv_unix.go), then the session proxy env.
 	c.Env = append(agentProcessEnv(priv), sessionEnv...)
@@ -546,7 +559,10 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		}
 	}
 	applyExecCredential(c, priv) // after c.Env: it sets the executor's HOME there
-	pj, _ := json.Marshal(params)
+	pj, err := json.Marshal(params)
+	if err != nil {
+		return "", err
+	}
 	c.Stdin = bytes.NewReader(pj) // parameter JSON goes via stdin
 	out, err := c.CombinedOutput()
 	body := string(out)
@@ -602,7 +618,7 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// The current egress governor paces every request and redirect hop per host
 	// under the noise profile (off by default: the base transport itself). It is
 	// resolved per request, so a changed profile applies to the next call.
-	var base http.RoundTripper = http.DefaultTransport
+	base := http.DefaultTransport
 	if tr := s.httpToolTransport(ctx, key, spec); tr != nil {
 		base = tr
 	}
@@ -611,11 +627,14 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	if err != nil {
 		return actool.Errorf("request failed: " + err.Error()), nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	intercept.RecordStatefulReadOnly(ctx, key, nil, rawURL, method)
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
-	b, _ := json.Marshal(out)
+	b, err := json.Marshal(out)
+	if err != nil {
+		return actool.Result{}, fmt.Errorf("encode response: %w", err)
+	}
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
@@ -680,7 +699,7 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	if caFile != "" {
 		// Keep recorded HTTP requests on separate connections across redirects.
 		tr.DisableKeepAlives = true
-		if pem, err := os.ReadFile(caFile); err == nil {
+		if pem, err := readFileInRoot(filepath.Dir(caFile), filepath.Base(caFile)); err == nil {
 			pool := x509.NewCertPool()
 			if pool.AppendCertsFromPEM(pem) {
 				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
@@ -744,8 +763,7 @@ func valToStr(v any) string {
 	if sv, ok := scalarStr(v); ok {
 		return sv
 	}
-	b, _ := json.Marshal(v)
-	return string(b)
+	return string(encodeJSON(v))
 }
 
 // scalarStr returns (string, true) for scalar values, ("", false) for arrays/objects.
@@ -754,10 +772,10 @@ func scalarStr(v any) (string, bool) {
 	case string:
 		return x, true
 	case bool:
-		return fmt.Sprintf("%t", x), true
+		return strconv.FormatBool(x), true
 	case float64:
 		if x == float64(int64(x)) {
-			return fmt.Sprintf("%d", int64(x)), true
+			return strconv.FormatInt(int64(x), 10), true
 		}
 		return fmt.Sprintf("%g", x), true
 	case nil:

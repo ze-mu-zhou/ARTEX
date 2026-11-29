@@ -1,7 +1,7 @@
 package db
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -92,22 +92,20 @@ type InterceptTarget struct {
 
 type InterceptDetail struct {
 	InterceptApprovalRow
+
 	Audit *InterceptAudit `json:"audit"`
 }
 
 func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	var out InterceptDetail
 	var raw []byte
-	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
+	err := d.QueryRowContext(context.Background(), approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
 		&out.DecisionSource, &out.DecidedBy, &out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
 	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[InterceptDetail](nil, err)
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &out.Audit); err != nil {
@@ -152,11 +150,10 @@ func (d *DB) ResolveInterceptBy(id int64, status, action, reason, decidedBy, app
 	if err != nil {
 		return false, err
 	}
-	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(), decided_by=$5,
+	r, err := d.ExecContext(context.Background(), `UPDATE intercept_pending SET status=$2, decided_at=NOW(), decided_by=$5,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
-        THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action, decidedBy)
+        THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END WHERE id=$1 AND status='pending'`, id, status, patch, action, decidedBy)
 	if err != nil {
 		return false, err
 	}
@@ -174,7 +171,7 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(`UPDATE intercept_pending SET audit=audit || $4::jsonb
+	_, err = d.ExecContext(context.Background(), `UPDATE intercept_pending SET audit=audit || $4::jsonb
 		WHERE id=$1 AND audit->>'run_id'=$2 AND audit->>'tool_use_id'=$3
 		AND audit->>'effective_action'='allow' AND audit->>'execution_status'='awaiting_result'`,
 		id, runID, toolUseID, patch)

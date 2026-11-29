@@ -29,7 +29,8 @@ func openClaimInstances(t *testing.T) (*DB, *ExplorationStore, *ExplorationStore
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { a.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
-	return a, a.Exploration(expID), b.Exploration(expID)
+	first, second := a.Exploration(expID), b.Exploration(expID)
+	return a, first, second
 }
 
 func addClaimIntent(t *testing.T, store *ExplorationStore) int64 {
@@ -293,7 +294,7 @@ func TestIntentClaimTakeoverRacesHeartbeatAtomically(t *testing.T) {
 	token := claimIntentToken(t, a, id, "work#1")
 
 	var renewed, takenOver int
-	for round := 0; round < 40; round++ {
+	for round := range 40 {
 		ageClaimHeartbeat(t, d, id, IntentClaimTTL+time.Second)
 		var heartbeatErr, resetErr error
 		var reclaimed int64
@@ -349,7 +350,7 @@ func TestIntentClaimColumnsMigrateIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback() //nolint:errcheck // the test never commits
+	defer tx.Rollback()
 
 	if _, err := tx.Exec(`ALTER TABLE exploration_nodes DROP COLUMN IF EXISTS last_heartbeat_at, DROP COLUMN IF EXISTS unclaim_token`); err != nil {
 		t.Fatalf("simulate old table: %v", err)

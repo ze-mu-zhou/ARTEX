@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -67,9 +68,10 @@ var appTarget = intercept.TargetRequest{Host: "app.example.com", Port: 443, Kind
 
 const fetchApp = `{"url":"https://app.example.com/login"}`
 
-func gateOn(ctx context.Context, taskID string, wait time.Duration) context.Context {
+func gateOn(ctx context.Context) context.Context {
+	const taskID = "7"
 	return intercept.WithTargetScope(intercept.WithTaskContext(ctx, taskID, "worker", nil),
-		intercept.TargetScope{TaskID: taskID, Enabled: func() bool { return true }, WaitBound: wait})
+		intercept.TargetScope{TaskID: taskID, Enabled: func() bool { return true }, WaitBound: time.Minute})
 }
 
 func pre(g *Guard, ctx context.Context, tool, input string) (bool, string) {
@@ -87,7 +89,7 @@ func TestTargetGateRunsOutsideEnabledToolSet(t *testing.T) {
 		{"my_custom_tool", `{"url":"https://app.example.com/"}`},
 		{"WebFetch", fetchApp},
 	}
-	ctx := gateOn(context.Background(), "7", time.Minute)
+	ctx := gateOn(context.Background())
 	for name, g := range map[string]*Guard{"guard without rules": New(), "target-only guard": NewTargetOnly(nil)} {
 		gate := &fakeGate{t: t}
 		g.gate = gate
@@ -135,13 +137,13 @@ func TestTargetOnlyGuardRecordsBlocksOnly(t *testing.T) {
 	g := NewTargetOnly(nil)
 	gate := &fakeGate{t: t}
 	g.gate = gate
-	ctx := gateOn(context.Background(), "7", time.Minute)
+	ctx := gateOn(context.Background())
 	calls := []struct{ tool, input string }{
 		{"Bash", `{"command":"curl https://app.example.com/"}`}, {"WebFetch", fetchApp}, {"TodoWrite", `{"todos":[]}`},
 		{"add_intent", `{"summary":"probe https://app.example.com/"}`}, {"shell_send", `{"text":"nc 203.0.113.7 22\n"}`},
 		{"ExecuteExtraTool", `{"tool_name":"mcp__scan__run","params":{"target":"203.0.113.7"}}`},
 	}
-	for round := 0; round < 50; round++ {
+	for range 50 {
 		for _, c := range calls {
 			if block, msg := pre(g, ctx, c.tool, c.input); block {
 				t.Fatalf("%s blocked: %s", c.tool, msg)
@@ -202,7 +204,7 @@ func TestTargetRequestLoopIsBoundedToThreePasses(t *testing.T) {
 	g.gate = gate
 	done := make(chan string, 1)
 	go func() {
-		_, msg := pre(g, gateOn(context.Background(), "7", time.Minute), "WebFetch", fetchApp)
+		_, msg := pre(g, gateOn(context.Background()), "WebFetch", fetchApp)
 		done <- msg
 	}()
 	var msg string
@@ -226,7 +228,7 @@ func TestTargetRequestLoopIsBoundedToThreePasses(t *testing.T) {
 		return nil, intercept.TargetResult{Code: intercept.TargetResolveFailed, Host: "app.example.com", Port: 443, Reason: "the platform could not resolve app.example.com (no such host)"}
 	}}
 	g.gate = gate
-	if block, msg := pre(g, gateOn(context.Background(), "7", time.Minute), "WebFetch", fetchApp); !block || !strings.Contains(msg, intercept.TargetResolveFailed) || len(gate.asked) != 1 {
+	if block, msg := pre(g, gateOn(context.Background()), "WebFetch", fetchApp); !block || !strings.Contains(msg, intercept.TargetResolveFailed) || len(gate.asked) != 1 {
 		t.Fatalf("block=%v msg=%q requests=%d", block, msg, len(gate.asked))
 	}
 }
@@ -375,11 +377,8 @@ func (g *gateDB) judge(action string) {
 }
 
 // ctx is the context of a worker call of the task, gate on or off.
-func (g *gateDB) ctx(gate bool, wait time.Duration) context.Context {
+func (g *gateDB) ctx(wait time.Duration) context.Context {
 	ctx := intercept.WithTaskContext(context.Background(), g.task, "worker", nil)
-	if !gate {
-		return ctx
-	}
 	return intercept.WithTargetScope(ctx, intercept.TargetScope{TaskID: g.task, Enabled: func() bool { return true }, WaitBound: wait, Interceptor: g.ic})
 }
 
@@ -408,6 +407,9 @@ FROM intercept_pending WHERE task_id=$1 ORDER BY id`, g.task)
 			g.t.Fatal(err)
 		}
 		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		g.t.Fatal(err)
 	}
 	return out
 }
@@ -491,7 +493,7 @@ func (g *gateDB) decide(id int64, allowed bool) {
 // call and approves it.
 func (g *gateDB) approve(guard *Guard, url string) {
 	g.t.Helper()
-	ch := call(guard, g.ctx(true, time.Minute), "WebFetch", `{"url":"`+url+`"}`)
+	ch := call(guard, g.ctx(time.Minute), "WebFetch", `{"url":"`+url+`"}`)
 	g.decide(g.onePending(ch).id, true)
 	if r := g.result(ch); r.block {
 		g.t.Fatalf("approved call blocked: %s", r.msg)
@@ -499,6 +501,7 @@ func (g *gateDB) approve(guard *Guard, url string) {
 }
 
 func marker(t *testing.T) string {
+	t.Helper()
 	return fmt.Sprintf("guard-gate-%s-%d", strings.ToLower(t.Name()), time.Now().UnixNano())
 }
 
@@ -596,7 +599,7 @@ func TestDenyRuleWinsBeforeTargetRequest(t *testing.T) {
 	guard := NewWithInterceptor(g.ic)
 	gate := &fakeGate{t: t, check: unpinnedOnce}
 	guard.gate = gate
-	block, msg := pre(guard, g.ctx(true, time.Minute), "Bash", `{"command":"curl https://app.example.com/ # `+m+`"}`)
+	block, msg := pre(guard, g.ctx(time.Minute), "Bash", `{"command":"curl https://app.example.com/ # `+m+`"}`)
 	if !block || msg != systemBlockMessage("deny by the guard test") {
 		t.Fatalf("block=%v msg=%q", block, msg)
 	}
@@ -609,7 +612,7 @@ func TestDenyRuleWinsBeforeTargetRequest(t *testing.T) {
 
 	// The same with the real gate: no request, no pin.
 	guard = NewWithInterceptor(g.ic)
-	if block, _ := pre(guard, g.ctx(true, time.Minute), "Bash", `{"command":"curl https://app.example.com/ # `+m+`"}`); !block {
+	if block, _ := pre(guard, g.ctx(time.Minute), "Bash", `{"command":"curl https://app.example.com/ # `+m+`"}`); !block {
 		t.Fatal("deny did not block")
 	}
 	if len(g.pending()) != 0 || len(g.pins()) != 0 || g.res.lookups() != 0 {
@@ -623,7 +626,7 @@ func TestDenyRuleWinsBeforeTargetRequest(t *testing.T) {
 	guard = NewWithInterceptor(g.ic)
 	guard.gate = gate
 	before := len(g.rows())
-	if block, msg := pre(guard, g.ctx(true, time.Minute), "Bash", input); !block || !strings.Contains(msg, "judge says deny") || strings.Contains(msg, "TARGET_") {
+	if block, msg := pre(guard, g.ctx(time.Minute), "Bash", input); !block || !strings.Contains(msg, "judge says deny") || strings.Contains(msg, "TARGET_") {
 		t.Fatalf("judge deny: block=%v msg=%q", block, msg)
 	}
 	if gate.checks != 0 || len(gate.asked) != 0 {
@@ -633,7 +636,7 @@ func TestDenyRuleWinsBeforeTargetRequest(t *testing.T) {
 		t.Fatalf("judge deny: rows = %+v, want the denied judge row only", rows)
 	}
 	guard = NewWithInterceptor(g.ic)
-	if block, _ := pre(guard, g.ctx(true, time.Minute), "Bash", input); !block {
+	if block, _ := pre(guard, g.ctx(time.Minute), "Bash", input); !block {
 		t.Fatal("judge deny did not block")
 	}
 	if len(g.pending()) != 0 || len(g.pins()) != 0 || g.res.lookups() != 0 {
@@ -670,7 +673,7 @@ func TestBlockRuleWinsOverAllowAndAsk(t *testing.T) {
 					g.judge(v.action)
 				}
 				guard := NewWithInterceptor(g.ic)
-				r := g.result(call(guard, g.ctx(true, time.Minute), "Bash", fmt.Sprintf(input, m)))
+				r := g.result(call(guard, g.ctx(time.Minute), "Bash", fmt.Sprintf(input, m)))
 				if !r.block || !strings.Contains(r.msg, intercept.TargetRuleBlocked+": ") || !strings.Contains(r.msg, block.pattern) {
 					t.Fatalf("block=%v msg=%q, want %s", r.block, r.msg, intercept.TargetRuleBlocked)
 				}
@@ -710,7 +713,7 @@ func allowDoesNotSatisfyGate(t *testing.T, g *gateDB, input, decidedBy string) {
 		return intercept.TargetResult{Code: intercept.TargetDenied, Host: "app.example.com", Port: 443, Reason: "the request was denied"}
 	}}
 	guard.gate = gate
-	block, msg := pre(guard, g.ctx(true, time.Minute), "Bash", input)
+	block, msg := pre(guard, g.ctx(time.Minute), "Bash", input)
 	if !block || !strings.Contains(msg, "TARGET_DENIED: target app.example.com:443: the request was denied") {
 		t.Fatalf("block=%v msg=%q, want the target denial", block, msg)
 	}
@@ -723,7 +726,7 @@ func allowDoesNotSatisfyGate(t *testing.T, g *gateDB, input, decidedBy string) {
 
 	// Real gate: the call waits for a human although the allow was logged.
 	guard = NewWithInterceptor(g.ic)
-	ch := call(guard, g.ctx(true, time.Minute), "Bash", input)
+	ch := call(guard, g.ctx(time.Minute), "Bash", input)
 	row := g.onePending(ch)
 	if row.targetKey != "app.example.com:443" || row.source != "target" || row.ruleID != 0 {
 		t.Fatalf("open row = %+v, want a plain target request", row)
@@ -749,7 +752,7 @@ func TestAskAndUnpinnedTargetCreateOneRequest(t *testing.T) {
 	input := `{"command":"curl https://app.example.com/ # ` + m + `"}`
 	guard := NewWithInterceptor(g.ic)
 
-	ch := call(guard, g.ctx(true, time.Minute), "Bash", input)
+	ch := call(guard, g.ctx(time.Minute), "Bash", input)
 	row := g.onePending(ch)
 	if row.ruleID != askRule.ID || row.targetKey != "app.example.com:443" || row.source != "target" {
 		t.Fatalf("open row = %+v, want one row with the rule and the target", row)
@@ -776,7 +779,7 @@ func TestAskAndUnpinnedTargetCreateOneRequest(t *testing.T) {
 
 	// Denied: the call is refused and nothing is pinned.
 	g.answer(nil, "203.0.113.99")
-	ch = call(guard, g.ctx(true, time.Minute), "Bash", input)
+	ch = call(guard, g.ctx(time.Minute), "Bash", input)
 	row = g.onePending(ch)
 	g.decide(row.id, false)
 	if r := g.result(ch); !r.block || !strings.Contains(r.msg, "TARGET_DENIED") {
@@ -792,7 +795,7 @@ func TestAskAndUnpinnedTargetCreateOneRequest(t *testing.T) {
 		return intercept.TargetResult{AskMerged: false}
 	}}
 	guard.gate = gate
-	ch = call(guard, g.ctx(true, time.Minute), "Bash", input)
+	ch = call(guard, g.ctx(time.Minute), "Bash", input)
 	row = g.onePending(ch)
 	if row.ruleID != askRule.ID || row.targetKey != "" || row.source != "rule" {
 		t.Fatalf("row = %+v, want the classic ask of the rule", row)
@@ -809,7 +812,7 @@ func TestAskAndUnpinnedTargetCreateOneRequest(t *testing.T) {
 		return intercept.TargetResult{AskMerged: true}
 	}}
 	guard.gate = gate
-	if block, msg := pre(guard, g.ctx(true, time.Minute), "Bash", input); block || len(g.pending()) != 0 {
+	if block, msg := pre(guard, g.ctx(time.Minute), "Bash", input); block || len(g.pending()) != 0 {
 		t.Fatalf("merged ask: block=%v msg=%q pending=%+v", block, msg, g.pending())
 	}
 }
@@ -828,7 +831,7 @@ func TestAskAloneIsUnchanged(t *testing.T) {
 		"pinned target": `{"command":"curl https://app.example.com/ # ` + m + `"}`,
 	} {
 		for _, allowed := range []bool{true, false} {
-			ch := call(guard, g.ctx(true, time.Minute), "Bash", input)
+			ch := call(guard, g.ctx(time.Minute), "Bash", input)
 			row := g.onePending(ch)
 			if row.ruleID != askRule.ID || row.targetKey != "" || row.source != "rule" {
 				t.Fatalf("%s: row = %+v, want a classic ask", name, row)
@@ -854,7 +857,7 @@ func TestAskAloneIsUnchanged(t *testing.T) {
 		t.Fatalf("%d classic asks and %d pins, want 4 and 1", classic, len(g.pins()))
 	}
 	// A cancelled call is blocked before any row is written, as before.
-	ctx, cancel := context.WithCancel(g.ctx(true, time.Minute))
+	ctx, cancel := context.WithCancel(g.ctx(time.Minute))
 	cancel()
 	before := len(g.rows())
 	if block, msg := pre(guard, ctx, "Bash", `{"command":"id # `+m+`"}`); !block || !strings.Contains(msg, "work cancelled") || len(g.rows()) != before {
@@ -867,7 +870,7 @@ func TestAskAloneIsUnchanged(t *testing.T) {
 func TestTargetGateThroughHook(t *testing.T) {
 	g := newGateDB(t)
 	guard := NewWithInterceptor(g.ic)
-	ctx := g.ctx(true, time.Minute)
+	ctx := g.ctx(time.Minute)
 
 	// Unpinned: the call waits on one request; the approval pins and lets it run.
 	ch := call(guard, ctx, "WebFetch", fetchApp)
@@ -919,7 +922,7 @@ func TestTargetGateThroughHook(t *testing.T) {
 	}
 
 	// A name that does not resolve blocks at once, without a request.
-	g.answer(fmt.Errorf("no such host"))
+	g.answer(errors.New("no such host"))
 	before := requests()
 	block, msg := pre(guard, ctx, "WebFetch", fetchApp)
 	if !block || !strings.Contains(msg, "TARGET_RESOLVE_FAILED: the platform could not resolve app.example.com (no such host), so it cannot compare the address with the approved pin (v1: 203.0.113.7)") {
@@ -933,7 +936,7 @@ func TestTargetGateThroughHook(t *testing.T) {
 	// blocked at once and the request stays open for a later approval.
 	g.answer(nil, "203.0.113.50")
 	start := time.Now()
-	block, msg = pre(guard, g.ctx(true, 0), "WebFetch", `{"url":"https://other.example.com/"}`)
+	block, msg = pre(guard, g.ctx(0), "WebFetch", `{"url":"https://other.example.com/"}`)
 	if !block || !strings.Contains(msg, "TARGET_APPROVAL_PENDING: target other.example.com:443: ") || time.Since(start) > 5*time.Second {
 		t.Fatalf("wait bound 0: block=%v msg=%q after %s", block, msg, time.Since(start))
 	}
@@ -943,7 +946,7 @@ func TestTargetGateThroughHook(t *testing.T) {
 	}
 	// Approved later: the next call passes.
 	g.decide(open[0].id, true)
-	if block, msg := pre(guard, g.ctx(true, 0), "WebFetch", `{"url":"https://other.example.com/"}`); block {
+	if block, msg := pre(guard, g.ctx(0), "WebFetch", `{"url":"https://other.example.com/"}`); block {
 		t.Fatalf("after the late approval: blocked: %s", msg)
 	}
 
@@ -974,7 +977,7 @@ func TestProxySetAfterApprovalNeitherBlocksNorAsks(t *testing.T) {
 	for _, c := range []struct{ tool, input string }{
 		{"WebFetch", fetchApp}, {"Bash", `{"command":"curl https://app.example.com/"}`},
 	} {
-		r := g.result(call(guard, g.ctx(true, time.Minute), c.tool, c.input))
+		r := g.result(call(guard, g.ctx(time.Minute), c.tool, c.input))
 		if r.block {
 			t.Fatalf("%s behind the proxy: blocked: %s", c.tool, r.msg)
 		}
@@ -994,7 +997,7 @@ func TestProxySetAfterApprovalNeitherBlocksNorAsks(t *testing.T) {
 
 	// Control: the same call without the proxy waits for a human.
 	proxy = ""
-	ch := call(guard, g.ctx(true, time.Minute), "WebFetch", fetchApp)
+	ch := call(guard, g.ctx(time.Minute), "WebFetch", fetchApp)
 	row := g.onePending(ch)
 	g.decide(row.id, false)
 	if r := g.result(ch); !r.block {
@@ -1075,7 +1078,7 @@ func TestTargetGateConversationScope(t *testing.T) {
 	if len(g.pins()) != 0 {
 		t.Fatalf("the task got pins: %+v", g.pins())
 	}
-	block, msg := pre(guard, g.ctx(true, 0), "WebFetch", fetchApp)
+	block, msg := pre(guard, g.ctx(0), "WebFetch", fetchApp)
 	if !block || !strings.Contains(msg, "TARGET_APPROVAL_PENDING") {
 		t.Fatalf("the task passed on the conversation's pin: block=%v msg=%q", block, msg)
 	}

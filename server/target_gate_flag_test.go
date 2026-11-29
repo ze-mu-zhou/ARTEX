@@ -14,10 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // Target-gate opt-in flag, pins and decisions over the real mux and the real
@@ -197,7 +198,7 @@ func ruleLines(t *testing.T, as *db.AssetStore, taskID string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []string
+	out := make([]string, 0, len(rules))
 	for _, r := range rules {
 		out = append(out, fmt.Sprintf("%s %s %s enabled=%v %q", r.Action, r.Kind, r.Pattern, r.Enabled, r.Note))
 	}
@@ -255,27 +256,27 @@ func TestSpawnedTaskInheritsGateFromCaller(t *testing.T) {
 	t.Cleanup(func() { _ = g.m.pg.DeleteConversation(conv.ID) })
 	gatedChat := intercept.TargetScope{ConversationID: conv.ID, Enabled: func() bool { return true },
 		WaitBound: intercept.DefaultTargetWaitBound, Interceptor: g.m.interceptor}
-	scoped := func(s intercept.TargetScope) context.Context {
-		return intercept.WithTargetScope(context.Background(), s)
-	}
 	blockOnly := []string{
 		`block exact_domain blocked.example.com enabled=true "out of scope"`,
 		`block cidr 198.51.100.0/24 enabled=false ""`,
 	}
 
+	gatedScope := gated.targetScope(intercept.DefaultTargetWaitBound)
+	gatedNoWait := gated.targetScope(0)
+	openScope := open.targetScope(0)
 	for _, tc := range []struct {
 		name      string
-		ctx       context.Context
+		scope     *intercept.TargetScope
 		parentRef string
 		gate      bool
 		rules     []string
 	}{
-		{"gated task", scoped(gated.targetScope(intercept.DefaultTargetWaitBound)), "", true, blockOnly},
-		{"gated task, parent_ref names a gate-off task", scoped(gated.targetScope(0)), open.ID, true, blockOnly},
-		{"gated conversation", scoped(gatedChat), "", true, nil},
-		{"gate-off task", scoped(open.targetScope(0)), "", false, nil},
-		{"gate-off task, parent_ref names a gated task", scoped(open.targetScope(0)), gated.ID, false, nil},
-		{"no scope, parent_ref names a gated task", context.Background(), gated.ID, false, nil},
+		{"gated task", &gatedScope, "", true, blockOnly},
+		{"gated task, parent_ref names a gate-off task", &gatedNoWait, open.ID, true, blockOnly},
+		{"gated conversation", &gatedChat, "", true, nil},
+		{"gate-off task", &openScope, "", false, nil},
+		{"gate-off task, parent_ref names a gated task", &openScope, gated.ID, false, nil},
+		{"no scope, parent_ref names a gated task", nil, gated.ID, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := map[string]any{"description": "spawned child", "goal": gateTestGoal}
@@ -283,7 +284,11 @@ func TestSpawnedTaskInheritsGateFromCaller(t *testing.T) {
 				args["parent_ref"] = tc.parentRef
 			}
 			in, _ := json.Marshal(args)
-			res, err := g.s.toolSpawnTask().Call(tc.ctx, in, nil)
+			ctx := t.Context()
+			if tc.scope != nil {
+				ctx = intercept.WithTargetScope(ctx, *tc.scope)
+			}
+			res, err := g.s.toolSpawnTask().Call(ctx, in, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -710,6 +715,9 @@ func TestClaimLostEndsGateWait(t *testing.T) {
 			}
 			ids = append(ids, id)
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
 		return ids
 	}
 	waitUntil(t, "the gate request", func() bool { return len(openRows()) == 1 })
@@ -744,8 +752,8 @@ func TestClaimLostEndsGateWait(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the gate wait did not end after the claim was lost")
 	}
-	if cause := context.Cause(ctx); !errors.Is(cause, agent.AbortWorkClaimLost) {
-		t.Fatalf("cancel cause=%v, want AbortWorkClaimLost", cause)
+	if cause := context.Cause(ctx); !errors.Is(cause, agent.ErrAbortWorkClaimLost) {
+		t.Fatalf("cancel cause=%v, want ErrAbortWorkClaimLost", cause)
 	}
 	if res.Code != intercept.TargetApprovalPending || res.PendingID != request {
 		t.Fatalf("stale call: %+v, want %s on request %d", res, intercept.TargetApprovalPending, request)

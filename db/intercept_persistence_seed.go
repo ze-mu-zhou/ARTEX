@@ -1,6 +1,9 @@
 package db
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 // seedPersistenceApprovalRules inserts the built-in approval rules for the platform
 // tools that store something the agents load or run later (custom tools, MCP
@@ -8,8 +11,12 @@ import "fmt"
 // in the console. Seeded once, behind its own settings flag, like the other built-in
 // seeds, so a later disable by the operator is never undone on restart. No agent tool
 // reads or edits intercept rules, so an agent cannot lower them.
-func (d *DB) seedPersistenceApprovalRules() error {
-	if v, _, _ := d.GetSetting("intercept_persistence_rules_v1"); v == "done" {
+func (d *DB) seedPersistenceApprovalRules(ctx context.Context) error {
+	v, _, err := d.getSetting(ctx, "intercept_persistence_rules_v1")
+	if err != nil {
+		return err
+	}
+	if v == "done" {
 		return nil
 	}
 	rules := []struct {
@@ -37,7 +44,7 @@ func (d *DB) seedPersistenceApprovalRules() error {
 	// is conditional on the name instead. A start that stopped between these inserts
 	// and SetSetting re-runs them without duplicating a rule.
 	for _, r := range rules {
-		if _, err := d.Exec(`
+		if _, err := d.ExecContext(ctx, `
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 SELECT $1, true, 95, 'tool_name', 'regex', $2, 'ask', $3, false, 60, 'deny'
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
@@ -46,5 +53,5 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 			return fmt.Errorf("rule %q: %w", r.name, err)
 		}
 	}
-	return d.SetSetting("intercept_persistence_rules_v1", "done")
+	return d.setSetting(ctx, "intercept_persistence_rules_v1", "done")
 }

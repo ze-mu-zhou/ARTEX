@@ -48,7 +48,7 @@ func TestCompressedResponseIsSearchable(t *testing.T) {
 	host := strings.TrimPrefix(target.URL, "http://")
 	var rows []ExchangeMeta
 	for deadline := time.Now().Add(5 * time.Second); len(rows) == 0 && time.Now().Before(deadline); {
-		rows, _ = tr.query(host, "", "", 0, 10)
+		rows, _ = tr.query(t.Context(), host, "", "", 0, 10)
 		time.Sleep(10 * time.Millisecond)
 	}
 	if len(rows) != 1 {
@@ -58,7 +58,7 @@ func TestCompressedResponseIsSearchable(t *testing.T) {
 		t.Fatalf("test needs a gzip capture, got response %q", r)
 	}
 
-	hits, err := tr.query(host, "", "root:x:0", 0, 10)
+	hits, err := tr.query(t.Context(), host, "", "root:x:0", 0, 10)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("body search for text of a gzip response: %d rows, err=%v; want 1", len(hits), err)
 	}
@@ -87,7 +87,7 @@ func TestCompressedBodyIndexEncodings(t *testing.T) {
 			f.Response.Header.Set("Content-Type", "text/html")
 			f.Response.Header.Set("Content-Encoding", tc.enc)
 			tr.record(f)
-			hits, err := tr.query("api.example.com", "", "root:x:0", 0, 10)
+			hits, err := tr.query(t.Context(), "api.example.com", "", "root:x:0", 0, 10)
 			if err != nil || len(hits) != 1 {
 				t.Fatalf("body search for text of a %s response: %d rows, err=%v; want 1", tc.enc, len(hits), err)
 			}
@@ -102,7 +102,7 @@ func TestDecodeBodyIsBounded(t *testing.T) {
 	gz := gzip.NewWriter(&buf)
 	gz.Write(make([]byte, 4*maxIndexBody))
 	gz.Close()
-	out, ok := decodeBody(http.Header{"Content-Encoding": {"gzip"}}, buf.Bytes(), maxIndexBody)
+	out, ok := decodeBody(http.Header{"Content-Encoding": {"gzip"}}, buf.Bytes())
 	if !ok || len(out) != maxIndexBody {
 		t.Fatalf("decodeBody returned %d bytes, ok=%v; want %d", len(out), ok, maxIndexBody)
 	}
@@ -125,7 +125,7 @@ func TestTruncatedCompressedBodyIsIndexed(t *testing.T) {
 	f.Response.Header.Set("Content-Type", "text/html")
 	f.Response.Header.Set("Content-Encoding", "gzip")
 	tr.record(f)
-	hits, err := tr.query("api.example.com", "", "root:x:0", 0, 10)
+	hits, err := tr.query(t.Context(), "api.example.com", "", "root:x:0", 0, 10)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("body search for text of a truncated gzip response: %d rows, err=%v; want 1", len(hits), err)
 	}
@@ -160,7 +160,7 @@ func TestTrafficGetShowsDecodedResponse(t *testing.T) {
 	f.Response.Header.Set("Content-Type", "text/html")
 	f.Response.Header.Set("Content-Encoding", "gzip")
 	tr.record(f)
-	hits, err := tr.query("api.example.com", "", "root:x:0", 0, 10)
+	hits, err := tr.query(t.Context(), "api.example.com", "", "root:x:0", 0, 10)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("body search: %d rows, err=%v; want 1", len(hits), err)
 	}
@@ -178,7 +178,7 @@ func TestDecodeBodyKeepsTextOnBadGzipChecksum(t *testing.T) {
 	gz.Close()
 	b := buf.Bytes()
 	b[len(b)-8] ^= 0xff
-	out, ok := decodeBody(http.Header{"Content-Encoding": {"gzip"}}, b, maxIndexBody)
+	out, ok := decodeBody(http.Header{"Content-Encoding": {"gzip"}}, b)
 	if !ok || string(out) != compressedPage {
 		t.Fatalf("decodeBody on a bad gzip checksum = (%q, %v), want the decoded text", out, ok)
 	}

@@ -1,7 +1,6 @@
 package intercept
 
 import (
-	"encoding/json"
 	"slices"
 	"testing"
 
@@ -28,7 +27,7 @@ func TestArgvAllowDenylist(t *testing.T) {
 
 func TestAlwaysAllowPrefix(t *testing.T) {
 	bash := func(cmd string) []byte {
-		b, _ := json.Marshal(map[string]string{"command": cmd})
+		b := mustMarshal(map[string]string{"command": cmd})
 		return b
 	}
 	if got, err := AlwaysAllowPrefix("Bash", bash("gh pr list --limit 5")); err != nil || !slices.Equal(got, []string{"gh", "pr", "list"}) {
@@ -95,7 +94,7 @@ func TestArgvDenylistAtMatching(t *testing.T) {
 		argv(4, `["/usr/bin/env"]`, "allow"), argv(5, `["nmap"]`, "allow"), ask,
 	})
 	for _, cmd := range []string{"python x.py", "python3.11 -c 'import os'", "find . -name x", "/usr/bin/env"} {
-		input, _ := json.Marshal(map[string]string{"command": cmd})
+		input := mustMarshal(map[string]string{"command": cmd})
 		dec, ok := ic.Match("Bash", input)
 		if !ok || dec.Action != "ask" || dec.RuleID != 99 {
 			t.Errorf("%q: %+v %v, want the fallback ask rule", cmd, dec, ok)

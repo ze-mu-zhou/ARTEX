@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -108,7 +109,10 @@ func ValidSeverity(s string) bool {
 // nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
 // vulnclass). Returns the new finding id.
 func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
-	aidsJSON, _ := json.Marshal(assetIDs)
+	aidsJSON, err := json.Marshal(assetIDs)
+	if err != nil {
+		return 0, err
+	}
 	if assetIDs == nil {
 		aidsJSON = []byte("[]")
 	}
@@ -120,7 +124,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 		nid = &nodeID
 	}
 	var id int64
-	err := d.QueryRow(
+	err = d.QueryRowContext(context.Background(),
 		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
@@ -138,11 +142,7 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
 // scanFindings materializes rows selected via findingSelectCols.
-func scanFindings(rows interface {
-	Next() bool
-	Scan(...any) error
-	Err() error
-}) ([]*DBFinding, error) {
+func scanFindings(rows *sql.Rows) ([]*DBFinding, error) {
 	var out []*DBFinding
 	for rows.Next() {
 		f := &DBFinding{}
@@ -151,7 +151,7 @@ func scanFindings(rows interface {
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		decodeOptionalJSON([]byte(aidsJSON), &f.AssetIDs, "finding asset IDs")
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -163,7 +163,7 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 		SELECT `+findingSelectCols+`
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
@@ -172,7 +172,7 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	return scanFindings(rows)
 }
 
@@ -244,6 +244,26 @@ func (f FindingFilter) where() (string, []any) {
 		args = append(args, tid)
 		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
 	}
+	conds, args = f.appendOwnershipFilters(conds, args)
+	if query := strings.TrimSpace(f.Query); query != "" {
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
+		args = append(args, "%"+escaped+"%")
+		placeholder := fmt.Sprintf("$%d", len(args))
+		conds = append(conds, fmt.Sprintf(`(
+			COALESCE(f.name, '') ILIKE %s ESCAPE '\' OR
+			f.vulnclass ILIKE %s ESCAPE '\' OR
+			f.summary ILIKE %s ESCAPE '\' OR
+			f.evidence ILIKE %s ESCAPE '\' OR
+			COALESCE(f.report, '') ILIKE %s ESCAPE '\'
+		)`, placeholder, placeholder, placeholder, placeholder, placeholder))
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+func (f FindingFilter) appendOwnershipFilters(conds []string, args []any) ([]string, []any) {
 	// Asset filter: asset_ids is a jsonb array; @> ANY(...) can use
 	// idx_findings_asset_ids.
 	switch {
@@ -290,22 +310,7 @@ func (f FindingFilter) where() (string, []any) {
 				WHERE ts.task_id = f.task_id AND ts.kind = 'company' AND ts.company_id = $%d
 			)))`, anchored, len(args)))
 	}
-	if query := strings.TrimSpace(f.Query); query != "" {
-		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
-		args = append(args, "%"+escaped+"%")
-		placeholder := fmt.Sprintf("$%d", len(args))
-		conds = append(conds, fmt.Sprintf(`(
-			COALESCE(f.name, '') ILIKE %s ESCAPE '\' OR
-			f.vulnclass ILIKE %s ESCAPE '\' OR
-			f.summary ILIKE %s ESCAPE '\' OR
-			f.evidence ILIKE %s ESCAPE '\' OR
-			COALESCE(f.report, '') ILIKE %s ESCAPE '\'
-		)`, placeholder, placeholder, placeholder, placeholder, placeholder))
-	}
-	if len(conds) == 0 {
-		return "", args
-	}
-	return " WHERE " + strings.Join(conds, " AND "), args
+	return conds, args
 }
 
 // ListFindingsPage returns one page of findings matching the filter, plus the
@@ -324,7 +329,8 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 	where, args := f.where()
 
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM findings f LEFT JOIN tasks t ON f.task_id=t.id`+where, args...).Scan(&total); err != nil {
+	ctx := context.Background()
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM findings f LEFT JOIN tasks t ON f.task_id=t.id`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	// Avoid overflowing (page-1)*pageSize for an arbitrarily large page number.
@@ -341,11 +347,11 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 		LEFT JOIN tasks t ON f.task_id = t.id%s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d`, findingSelectCols, where, order, len(args)+1, len(args)+2)
-	rows, err := d.Query(q, pageArgs...)
+	rows, err := d.QueryContext(ctx, q, pageArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out, err := scanFindings(rows)
 	return out, total, err
 }
@@ -367,11 +373,11 @@ func (d *DB) ListFindingsFiltered(f FindingFilter, limit int) ([]*DBFinding, err
 		LEFT JOIN tasks t ON f.task_id = t.id%s
 		ORDER BY %s
 		LIMIT $%d`, findingSelectCols, where, f.orderBy(), len(args)+1)
-	rows, err := d.Query(q, append(args, limit)...)
+	rows, err := d.QueryContext(context.Background(), q, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	return scanFindings(rows)
 }
 
@@ -421,7 +427,8 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 	var groupTotal, findingTotal int
 	countQuery := `SELECT COUNT(*), COALESCE(SUM(finding_count),0) FROM (` +
 		`SELECT COUNT(*) AS finding_count` + grouped + `) grouped_findings`
-	if err := d.QueryRow(countQuery, args...).Scan(&groupTotal, &findingTotal); err != nil {
+	ctx := context.Background()
+	if err := d.QueryRowContext(ctx, countQuery, args...).Scan(&groupTotal, &findingTotal); err != nil {
 		return nil, 0, 0, err
 	}
 	if groupTotal == 0 || page > (groupTotal-1)/pageSize+1 {
@@ -447,26 +454,34 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		COUNT(*) FILTER (WHERE f.severity='low'),
 		MAX(f.created_at)%s
 		ORDER BY %s LIMIT $%d OFFSET $%d`, grouped, order, len(args)+1, len(args)+2)
-	rows, err := d.Query(query, pageArgs...)
+	rows, err := d.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	groups := []FindingGroup{}
 	for rows.Next() {
-		var group FindingGroup
-		var taskID sql.NullInt64
-		if err := rows.Scan(&taskID, &group.TaskName, &group.TaskDescription, &group.TaskStatus, &group.Count,
-			&group.Critical, &group.High, &group.Medium, &group.Low, &group.LastFoundAt); err != nil {
+		group, err := scanFindingGroup(rows)
+		if err != nil {
 			return nil, 0, 0, err
-		}
-		if taskID.Valid {
-			id := taskID.Int64
-			group.TaskID = &id
 		}
 		groups = append(groups, group)
 	}
 	return groups, groupTotal, findingTotal, rows.Err()
+}
+
+func scanFindingGroup(rows *sql.Rows) (FindingGroup, error) {
+	var group FindingGroup
+	var taskID sql.NullInt64
+	if err := rows.Scan(&taskID, &group.TaskName, &group.TaskDescription, &group.TaskStatus, &group.Count,
+		&group.Critical, &group.High, &group.Medium, &group.Low, &group.LastFoundAt); err != nil {
+		return group, err
+	}
+	if taskID.Valid {
+		id := taskID.Int64
+		group.TaskID = &id
+	}
+	return group, nil
 }
 
 // ErrFindingOriginUnavailable means a retained finding no longer has a live
@@ -479,47 +494,27 @@ var ErrFindingOriginUnavailable = errors.New("finding origin is no longer availa
 // The returned activity is the committed row and can be broadcast as-is without
 // calling AppendActivity again.
 func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int64, description string, audit Activity) (int64, Activity, error) {
-	tx, err := s.db.Begin()
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, Activity{}, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
-	var liveNodeID int64
-	err = tx.QueryRow(`SELECT n.id
-		FROM findings f
-		JOIN tasks t ON t.id=f.task_id
-		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
-		WHERE f.id=$1 AND f.node_id=$2 AND t.exploration_id=$3 AND n.kind='finding'
-		FOR SHARE OF f, t, n`, findingID, findingNodeID, s.expID).Scan(&liveNodeID)
-	if err == sql.ErrNoRows {
-		return 0, Activity{}, ErrFindingOriginUnavailable
-	}
+	liveNodeID, err := s.lockFindingOrigin(ctx, tx, findingID, findingNodeID)
 	if err != nil {
 		return 0, Activity{}, err
 	}
 
 	anchors := []int64{}
-	anchorRows, err := tx.Query(`SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, liveNodeID)
+	anchorRows, err := tx.QueryContext(ctx, `SELECT asset_id FROM exploration_anchors WHERE node_id=$1 ORDER BY asset_id`, liveNodeID)
 	if err != nil {
 		return 0, Activity{}, err
 	}
-	for anchorRows.Next() {
-		var assetID int64
-		if err := anchorRows.Scan(&assetID); err != nil {
-			anchorRows.Close()
-			return 0, Activity{}, err
-		}
-		anchors = append(anchors, assetID)
-	}
-	if err := anchorRows.Err(); err != nil {
-		anchorRows.Close()
+	anchors, err = collectIDs(anchorRows, anchors)
+	if err != nil {
 		return 0, Activity{}, err
 	}
-	if err := anchorRows.Close(); err != nil {
-		return 0, Activity{}, err
-	}
-
 	payload := map[string]any{
 		"summary":                description,
 		"source_finding_id":      findingID,
@@ -533,20 +528,45 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 		return 0, Activity{}, err
 	}
 	var intentID int64
-	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
+	if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
 		return 0, Activity{}, err
 	}
-	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_anchors(node_id,asset_id)
 		SELECT $1, asset_id FROM exploration_anchors WHERE node_id=$2
 		ON CONFLICT DO NOTHING`, intentID, liveNodeID); err != nil {
 		return 0, Activity{}, err
 	}
-	if _, err := tx.Exec(`INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
 		VALUES ($1,$2,$3,$4)`, s.expID, liveNodeID, RelDerivedFrom, intentID); err != nil {
 		return 0, Activity{}, err
 	}
 
+	audit, err = s.recordFollowUpActivity(ctx, tx, intentID, audit)
+	if err != nil {
+		return 0, Activity{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, Activity{}, err
+	}
+	return intentID, audit, nil
+}
+
+func (s *ExplorationStore) lockFindingOrigin(ctx context.Context, tx *sql.Tx, findingID, findingNodeID int64) (int64, error) {
+	var liveNodeID int64
+	err := tx.QueryRowContext(ctx, `SELECT n.id
+		FROM findings f
+		JOIN tasks t ON t.id=f.task_id
+		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
+		WHERE f.id=$1 AND f.node_id=$2 AND t.exploration_id=$3 AND n.kind='finding'
+		FOR SHARE OF f, t, n`, findingID, findingNodeID, s.expID).Scan(&liveNodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrFindingOriginUnavailable
+	}
+	return liveNodeID, err
+}
+
+func (s *ExplorationStore) recordFollowUpActivity(ctx context.Context, tx *sql.Tx, intentID int64, audit Activity) (Activity, error) {
 	audit.NodeID = &intentID
 	if summary := strings.TrimSpace(audit.Summary); summary != "" {
 		audit.Summary = fmt.Sprintf("%s #%d", summary, intentID)
@@ -557,19 +577,16 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
 	}
-	if err := tx.QueryRow(`
+	if err := tx.QueryRowContext(ctx, `
 INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14)
 RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8Clean(audit.Kind), utf8Clean(audit.Tool), utf8Clean(audit.ToolUseID), audit.IsError,
 		utf8Clean(audit.Summary), utf8Clean(audit.Detail), metadata, audit.InputTokens, audit.OutputTokens, audit.CacheReadTokens, audit.CacheWriteTokens).
 		Scan(&audit.ID, &audit.CreatedAt); err != nil {
-		return 0, Activity{}, err
+		return Activity{}, err
 	}
 	audit.Metadata = metadata
-	if err := tx.Commit(); err != nil {
-		return 0, Activity{}, err
-	}
-	return intentID, audit, nil
+	return audit, nil
 }
 
 // ListFindingsForExport returns findings for the findings page's export
@@ -608,11 +625,11 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		args = wargs
 	}
 
-	rows, err := d.Query(q, args...)
+	rows, err := d.QueryContext(context.Background(), q, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 
 	var out []*DBFinding
 	for rows.Next() {
@@ -623,7 +640,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.Report); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+		decodeOptionalJSON([]byte(aidsJSON), &f.AssetIDs, "finding asset IDs")
 		out = append(out, f)
 	}
 	return out, rows.Err()
@@ -678,7 +695,8 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		and = where + " AND "
 	}
 	const from = ` FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`
-	err = d.QueryRow(`SELECT
+	ctx := context.Background()
+	err = d.QueryRowContext(ctx, `SELECT
 		COUNT(*),
 		COUNT(*) FILTER (WHERE f.status = 'pending'),
 		COUNT(*) FILTER (WHERE f.report_state = 'submitted'),
@@ -690,40 +708,7 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := d.Query(`SELECT DISTINCT f.vulnclass`+from+and+`f.vulnclass <> '' ORDER BY f.vulnclass`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var vc string
-		if err := rows.Scan(&vc); err != nil {
-			return nil, err
-		}
-		st.VulnClasses = append(st.VulnClasses, vc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	// Task dropdown: tasks that have findings, with description (empty after the
-	// task is deleted; the frontend falls back to the id) and count, the most
-	// recently found first.
-	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)`+from+and+`f.task_id IS NOT NULL
-		GROUP BY f.task_id, t.name, t.description
-		ORDER BY MAX(f.created_at) DESC`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer trows.Close()
-	for trows.Next() {
-		var opt FindingTaskOption
-		if err := trows.Scan(&opt.ID, &opt.Name, &opt.Description, &opt.Count); err != nil {
-			return nil, err
-		}
-		st.Tasks = append(st.Tasks, opt)
-	}
-	if err := trows.Err(); err != nil {
+	if err := d.loadFindingFilterOptions(ctx, from+and, args, st); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(company) != "" {
@@ -733,6 +718,48 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.mergeArchivedStats(archived)
+	return st, nil
+}
+
+func (d *DB) loadFindingFilterOptions(ctx context.Context, fromWhere string, args []any, st *FindingStats) error {
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT f.vulnclass`+fromWhere+`f.vulnclass <> '' ORDER BY f.vulnclass`, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
+	for rows.Next() {
+		var vc string
+		if err := rows.Scan(&vc); err != nil {
+			return err
+		}
+		st.VulnClasses = append(st.VulnClasses, vc)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// Task dropdown: tasks that have findings, with description (empty after the
+	// task is deleted; the frontend falls back to the id) and count, the most
+	// recently found first.
+	trows, err := d.QueryContext(ctx, `SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)`+fromWhere+`f.task_id IS NOT NULL
+		GROUP BY f.task_id, t.name, t.description
+		ORDER BY MAX(f.created_at) DESC`, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { logCloseErr("query rows", trows.Close()) }()
+	for trows.Next() {
+		var opt FindingTaskOption
+		if err := trows.Scan(&opt.ID, &opt.Name, &opt.Description, &opt.Count); err != nil {
+			return err
+		}
+		st.Tasks = append(st.Tasks, opt)
+	}
+	return trows.Err()
+}
+
+func (st *FindingStats) mergeArchivedStats(archived []taskArchiveAggregate) {
 	vulnclasses := make(map[string]bool, len(st.VulnClasses))
 	for _, vulnclass := range st.VulnClasses {
 		vulnclasses[vulnclass] = true
@@ -758,7 +785,6 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 		st.VulnClasses = append(st.VulnClasses, vulnclass)
 	}
 	sort.Strings(st.VulnClasses)
-	return st, nil
 }
 
 // GetFinding returns a single finding row (with task_description joined and the
@@ -767,20 +793,17 @@ func (d *DB) FindingStatsForCompany(company string) (*FindingStats, error) {
 func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
-	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
+	err := d.QueryRowContext(context.Background(), `SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
 		LEFT JOIN tasks t ON f.task_id = t.id
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.ReportState, &f.CreatedAt,
 		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.PoELevel, &f.VerificationStatus, &f.VerificationNote, &f.Counterevidence, &f.ConfidenceRationale, &f.TrafficCount, &f.Report)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[DBFinding](nil, err)
 	}
-	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	decodeOptionalJSON([]byte(aidsJSON), &f.AssetIDs, "finding asset IDs")
 	return f, nil
 }
 
@@ -790,19 +813,20 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 // Deleting the node cascades its edges + node_assets and nulls any activity
 // referencing it. Returns rows affected (0 = no finding with that id).
 func (d *DB) DeleteFinding(id int64) (n int64, err error) {
-	err = d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
-		if err := LockFindingEvidenceTx(tx, id, nil); err != nil {
+	ctx := context.Background()
+	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		if err := lockFindingEvidenceTx(ctx, tx, id, nil); err != nil {
 			if errors.Is(err, ErrFindingNotFound) {
 				return nil
 			}
 			return err
 		}
 		var nodeID sql.NullInt64
-		if err := tx.QueryRow(`DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); err != nil {
+		if err := tx.QueryRowContext(ctx, `DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); err != nil {
 			return err
 		}
 		if nodeID.Valid {
-			if _, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); err != nil {
 				return err
 			}
 		}
@@ -816,7 +840,7 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 // exploration finding nodes are cascade-deleted separately when the task's
 // exploration subgraph is dropped. Returns rows deleted.
 func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
-	res, err := d.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID)
+	res, err := d.ExecContext(context.Background(), `DELETE FROM findings WHERE task_id=$1`, taskID)
 	if err != nil {
 		return 0, err
 	}
@@ -839,10 +863,10 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var nodeID sql.NullInt64
 	err = tx.QueryRowContext(ctx, `UPDATE findings SET status=$1 WHERE id=$2 RETURNING node_id`, status, id).Scan(&nodeID)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
@@ -904,7 +928,7 @@ func (d *DB) SetFindingReportStates(ctx context.Context, ids []int64, state stri
 	return out, nil
 }
 
-func setFindingReportStateTx(ctx context.Context, tx *sql.Tx, id int64, state string) (from string, found bool, changed bool, err error) {
+func setFindingReportStateTx(ctx context.Context, tx *sql.Tx, id int64, state string) (from string, found, changed bool, err error) {
 	var nodeID sql.NullInt64
 	scanErr := tx.QueryRowContext(ctx, `SELECT COALESCE(report_state,'none'), node_id
 FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&from, &nodeID)
@@ -914,7 +938,6 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&from, &nodeID)
 	if scanErr != nil {
 		return "", false, false, scanErr
 	}
-	found = true
 	if from == state {
 		return from, true, false, nil
 	}
@@ -946,7 +969,8 @@ func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error
 // pass user input.
 func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 	var nodeID *int64
-	err := d.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
+	ctx := context.Background()
+	err := d.QueryRowContext(ctx, `UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -954,9 +978,11 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 		return 0, err
 	}
 	if nodeID != nil {
-		_, _ = d.Exec(`UPDATE exploration_nodes
+		if _, err := d.ExecContext(ctx, `UPDATE exploration_nodes
 			SET payload = jsonb_set(payload, '{`+jsonKey+`}', to_jsonb($1::text))
-			WHERE id = $2`, val, *nodeID)
+			WHERE id = $2`, val, *nodeID); err != nil {
+			slog.Warn("failed to mirror finding update", "finding_id", id, "err", err)
+		}
 	}
 	return 1, nil
 }
@@ -1024,8 +1050,8 @@ func (q FindingQuality) ReportStale() bool {
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
 // metadata (status + anchored asset ids) via the asset store, so callers holding
 // only an AssetStore (e.g. the agent ToolSet) can reach it without a raw *DB.
-func (a *AssetStore) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
-	return a.db.FindingMetaByNodeID(taskID)
+func (s *AssetStore) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
+	return s.db.FindingMetaByNodeID(taskID)
 }
 
 // FindingMetaByNodeID maps a task's finding node ids to their standalone-row
@@ -1037,13 +1063,13 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, `+findingTrafficCountCol+`
+	rows, err := d.QueryContext(context.Background(), `SELECT node_id, id, COALESCE(status,'pending'), asset_ids, `+findingTrafficCountCol+`
 		FROM findings
 		WHERE task_id=$1 AND node_id IS NOT NULL`, taskID)
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var nid int64
 		var m FindingMeta
@@ -1051,7 +1077,7 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		if err := rows.Scan(&nid, &m.ID, &m.Status, &aidsJSON, &m.TrafficCount); err != nil {
 			return out, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)
+		decodeOptionalJSON([]byte(aidsJSON), &m.AssetIDs, "finding asset IDs")
 		out[nid] = m
 	}
 	return out, rows.Err()
@@ -1075,7 +1101,7 @@ func (d *DB) FindingQualityByNodeID(taskID int64) (map[int64]FindingQuality, err
 	if taskID <= 0 {
 		return out, nil
 	}
-	rows, err := d.Query(`SELECT node_id, id, COALESCE(status,'pending'), asset_ids, `+findingTrafficCountCol+`,
+	rows, err := d.QueryContext(context.Background(), `SELECT node_id, id, COALESCE(status,'pending'), asset_ids, `+findingTrafficCountCol+`,
 			COALESCE(poe_level,0), COALESCE(verification_status,'unverified'), COALESCE(verification_note,''), COALESCE(counterevidence,''), COALESCE(confidence_rationale,''),
 			evidence_version, report_evidence_version, COALESCE(report,'')
 		FROM findings
@@ -1083,7 +1109,7 @@ func (d *DB) FindingQualityByNodeID(taskID int64) (map[int64]FindingQuality, err
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var nid int64
 		var q FindingQuality
@@ -1093,7 +1119,7 @@ func (d *DB) FindingQualityByNodeID(taskID int64) (map[int64]FindingQuality, err
 			&q.EvidenceVersion, &q.ReportEvidenceVersion, &q.Report); err != nil {
 			return out, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &q.AssetIDs)
+		decodeOptionalJSON([]byte(aidsJSON), &q.AssetIDs, "finding asset IDs")
 		out[nid] = q
 	}
 	return out, rows.Err()

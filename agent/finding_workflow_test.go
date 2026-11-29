@@ -69,7 +69,7 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 				if !strings.HasPrefix(tool.Description(), "CUSTOM DESCRIPTION") {
 					t.Fatal("custom description replaced")
 				}
-				raw, _ := json.Marshal(tool.InputSchema())
+				raw := marshalTestJSON(t, tool.InputSchema())
 				var schema map[string]any
 				json.Unmarshal(raw, &schema)
 				props := schema["properties"].(map[string]any)

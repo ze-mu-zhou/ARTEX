@@ -104,7 +104,8 @@ func (s *Server) pushChatBridgeApprovals(ctx context.Context, kind string, tr ch
 		cancel()
 		if err != nil {
 			log.Printf("%s approval request %d to chat %s not sent: %v", tag, p.PendingID, p.ChatID, err)
-			_, _ = s.m.PG().CloseChatBridgeApproval(ctx, id, "send-failed")
+			_, closeErr := s.m.PG().CloseChatBridgeApproval(ctx, id, "send-failed")
+			logIgnoredErr("close undelivered approval", closeErr)
 			continue
 		}
 		if err := s.m.PG().SetChatBridgeApprovalMessage(ctx, id, msgID); err != nil {

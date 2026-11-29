@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -203,7 +204,7 @@ func TestFindingReportState(t *testing.T) {
 		t.Fatalf("payload report_state=%v", p["report_state"])
 	}
 
-	listed, total, err := d.ListFindingsPage(FindingFilter{TaskID: fmt.Sprintf("%d", tk.ID), ReportState: FindingReportSubmitted}, 1, 20)
+	listed, total, err := d.ListFindingsPage(FindingFilter{TaskID: strconv.FormatInt(tk.ID, 10), ReportState: FindingReportSubmitted}, 1, 20)
 	if err != nil || total != 1 || len(listed) != 1 || listed[0].ID != fid {
 		t.Fatalf("filter submitted: total=%d listed=%d err=%v", total, len(listed), err)
 	}
@@ -283,7 +284,7 @@ func TestFindingsPageAndStats(t *testing.T) {
 		{"low", "resolved", ""},
 		{"low", "resolved", ""},
 	}
-	var ids []int64
+	ids := make([]int64, 0, len(seed))
 	for i, s := range seed {
 		id, err := d.AddFinding(0, 0, vc, s.name, s.sev, "summary", "poc", "tester", nil)
 		if err != nil {
@@ -426,7 +427,7 @@ func TestListFindingsPageUsesStableIDTieBreaker(t *testing.T) {
 	vc := fmt.Sprintf("__test_finding_stable_page_%d__", time.Now().UnixNano())
 	defer d.Exec(`DELETE FROM findings WHERE vulnclass=$1`, vc)
 	ids := make([]int64, 0, 7)
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		id, addErr := d.AddFinding(0, 0, vc, "", SeverityHigh, fmt.Sprintf("finding %d", i), "", "test", nil)
 		if addErr != nil {
 			t.Fatalf("AddFinding[%d]: %v", i, addErr)

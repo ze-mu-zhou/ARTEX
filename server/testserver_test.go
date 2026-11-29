@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -24,4 +26,13 @@ func stopTestServer(t *testing.T, s *Server, cancel context.CancelFunc) {
 	}
 	s.archiveWG.Wait()
 	<-s.side.done
+}
+
+// mustJSON encodes a test fixture, including fixtures built in HTTP callbacks.
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Errorf("marshal test fixture: %w", err))
+	}
+	return b
 }

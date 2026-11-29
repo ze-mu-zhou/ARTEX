@@ -161,7 +161,7 @@ func TestRunIntentSweepLoopEmitsGateConstantFactAndOperatorHandoff(t *testing.T)
 		if strings.Contains(a.Summary, "OPERATOR INPUT REQUESTED:") && !a.IsError {
 			sawAskOp = true
 		}
-		if a.Kind == "result" && !a.IsError && strings.Contains(a.Summary, agent.AbortOperatorHandoff.Short) {
+		if a.Kind == "result" && !a.IsError && strings.Contains(a.Summary, agent.ErrAbortOperatorHandoff.Short) {
 			sawHandoffResult = true
 		}
 	}

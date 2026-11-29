@@ -232,7 +232,7 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("channel type %q is not registered", ch.Kind))
+		logIgnoredErr("mark notification deliveries failed", n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("channel type %q is not registered", ch.Kind)))
 		return
 	}
 	limits := notifyLimits(n.pg)
@@ -240,7 +240,7 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 		msg, err := n.renderSingle(ctx, dl, baseURL, limits)
 		if err != nil {
 			// A render failure is a local data problem; retrying will not help.
-			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error())
+			logIgnoredErr("mark notification deliveries failed", n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error()))
 			continue
 		}
 		n.send(ctx, channel, cfg, msg, []*db.NotificationDelivery{dl})
@@ -269,12 +269,12 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("channel type %q is not registered", ch.Kind))
+		logIgnoredErr("mark notification deliveries failed", n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("channel type %q is not registered", ch.Kind)))
 		return
 	}
 	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()), notifyLimits(n.pg))
 	if err != nil {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
+		logIgnoredErr("mark notification deliveries failed", n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error()))
 		return
 	}
 	// Deliveries whose snapshots were broken and did not make it into the message
@@ -427,7 +427,10 @@ func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string
 		// When config parsing fails, fall back to an empty map: the channel's own
 		// Validate will report "which field is missing", an error far more
 		// actionable for the user than a JSON parse error.
-		_ = json.Unmarshal(ch.Config, &cfg)
+		if err := json.Unmarshal(ch.Config, &cfg); err != nil {
+			logIgnoredErr("decode notification configuration", err)
+			cfg = nil
+		}
 	}
 	if cfg == nil {
 		cfg = map[string]any{}
@@ -441,10 +444,7 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 	if err != nil {
 		return notify.Message{}, err
 	}
-	item, err := n.itemFor(ctx, snap, baseURL)
-	if err != nil {
-		return notify.Message{}, err
-	}
+	item := n.itemFor(ctx, snap, baseURL)
 	return notify.Message{Items: []notify.Item{item}, HomeURL: baseURL, Limits: &limits}, nil
 }
 
@@ -471,10 +471,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 			log.Printf("[notify] skipping unparseable snapshot in digest batch delivery=%d: %v", dl.ID, err)
 			continue
 		}
-		item, err := n.itemFor(ctx, snap, baseURL)
-		if err != nil {
-			return notify.Message{}, nil, err
-		}
+		item := n.itemFor(ctx, snap, baseURL)
 		items = append(items, item)
 		included = append(included, dl)
 	}
@@ -492,7 +489,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 
 // itemFor renders an event snapshot into a notification item, also resolving
 // asset names and the detail back-link.
-func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) notify.Item {
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// Failing to resolve asset names must not block delivery: missing names is
@@ -515,7 +512,7 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		// it reads the finding id from the `id` query parameter.
 		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
 	}
-	return item, nil
+	return item
 }
 
 // takeTokens takes **at most want** tokens from the channel's token bucket and
@@ -598,8 +595,8 @@ func (n *Notifier) digestInterval() time.Duration {
 
 // notifyLimits reads the summary/asset render limits from the settings.
 func notifyLimits(pg *db.DB) notify.Limits {
-	summary, sOK, _ := pg.GetSetting(settingNotifySummaryMaxRunes)
-	assets, aOK, _ := pg.GetSetting(settingNotifyAssetsMaxShown)
+	summary, sOK := optionalSetting(pg, settingNotifySummaryMaxRunes)
+	assets, aOK := optionalSetting(pg, settingNotifyAssetsMaxShown)
 	return notify.Limits{
 		SummaryRunes: notifyLimitValue(summary, sOK, notify.DefaultMaxSummaryRunes, notifySummaryMaxRunesCap),
 		AssetsShown:  notifyLimitValue(assets, aOK, notify.DefaultMaxAssetsShown, notifyAssetsMaxShownCap),
@@ -609,12 +606,12 @@ func notifyLimits(pg *db.DB) notify.Limits {
 // notifyLimitValue resolves one stored render limit: def when the key is unset,
 // unparseable, or outside [0, max]. 0 is a valid value (no truncation), which is
 // why "unset" is carried by ok and not by the number.
-func notifyLimitValue(v string, ok bool, def, max int) int {
+func notifyLimitValue(v string, ok bool, def, limit int) int {
 	if !ok {
 		return def
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n < 0 || n > max {
+	if err != nil || n < 0 || n > limit {
 		return def
 	}
 	return n
@@ -646,7 +643,7 @@ func deliveryIDs(deliveries []*db.NotificationDelivery) []int64 {
 }
 
 func trimTrailingSlash(s string) string {
-	for len(s) > 0 && s[len(s)-1] == '/' {
+	for s != "" && s[len(s)-1] == '/' {
 		s = s[:len(s)-1]
 	}
 	return s

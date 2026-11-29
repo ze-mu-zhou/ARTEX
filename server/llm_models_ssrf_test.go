@@ -788,7 +788,7 @@ func TestLLMModelsRedirectSchemePolicyAndCap(t *testing.T) {
 		var hops atomic.Int32
 		looper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			n := hops.Add(1)
-			http.Redirect(w, r, "/v1/models?hop="+string(rune('0'+n)), http.StatusFound)
+			http.Redirect(w, r, "/v1/models?hop="+string('0'+n), http.StatusFound)
 		}))
 		t.Cleanup(looper.Close)
 

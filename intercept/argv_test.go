@@ -1,7 +1,6 @@
 package intercept
 
 import (
-	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -102,7 +101,7 @@ func refusedWith(t *testing.T, want error, cmds ...string) {
 		if _, err := ParseSimpleCommand(cmd); !errors.Is(err, want) {
 			t.Errorf("ParseSimpleCommand(%q) error = %v, want %v", cmd, err, want)
 		}
-		input, _ := json.Marshal(map[string]string{"command": cmd})
+		input := mustMarshal(map[string]string{"command": cmd})
 		for _, p := range [][]string{{"nmap"}, {"command"}, {"builtin"}, {"env"}} {
 			if argvRuleMatches(p, "Bash", input) {
 				t.Errorf("%q matched the argv rule %q", cmd, p)
@@ -144,7 +143,7 @@ func TestArgvParseFailureIsNoMatch(t *testing.T) {
 
 func TestArgvRuleMatching(t *testing.T) {
 	bash := func(cmd string) []byte {
-		b, _ := json.Marshal(map[string]string{"command": cmd})
+		b := mustMarshal(map[string]string{"command": cmd})
 		return b
 	}
 	for _, c := range []struct {

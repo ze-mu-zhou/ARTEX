@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -27,7 +26,7 @@ func TestArgvAllowKeepsDenyAndTargetGate(t *testing.T) {
 		return intercept.TargetResult{Code: intercept.TargetDenied, Host: "app.example.com", Port: 443, Reason: "the request was denied"}
 	}}
 	g.gate = gate
-	ctx := gateOn(context.Background(), "7", time.Minute)
+	ctx := gateOn(context.Background())
 
 	if block, msg := pre(g, ctx, "Bash", `{"command":"nmap --force 10.0.0.1"}`); !block || !strings.Contains(msg, "force push is forbidden") {
 		t.Fatalf("deny over argv allow: block=%v msg=%q", block, msg)

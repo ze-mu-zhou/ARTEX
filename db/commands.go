@@ -1,8 +1,10 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -53,7 +55,7 @@ type ToolStat struct {
 func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
 	where, args, _ := commandFilter(expID, q)
 
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
@@ -64,7 +66,7 @@ ORDER BY total DESC, tool ASC`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 
 	out := []ToolStat{}
 	for rows.Next() {
@@ -94,7 +96,8 @@ func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandReco
 	// count
 	var total int
 	countQ := `SELECT COUNT(*) FROM activity u ` + where
-	if err := d.QueryRow(countQ, args...).Scan(&total); err != nil {
+	ctx := context.Background()
+	if err := d.QueryRowContext(ctx, countQ, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -106,14 +109,14 @@ FROM activity u
 LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
 ` + where + `
 ORDER BY u.id DESC
-LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
+LIMIT $` + strconv.Itoa(argN) + ` OFFSET $` + strconv.Itoa(argN+1)
 
 	args = append(args, size, offset)
-	rows, err := d.Query(dataQ, args...)
+	rows, err := d.QueryContext(ctx, dataQ, args...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 
 	out := []CommandRecord{}
 	for rows.Next() {
@@ -129,7 +132,7 @@ LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
 // LLMRecord is one recorded LLM API call (request + response).
 type LLMRecord struct {
 	ID           int64     `json:"id"`
-	Ts           time.Time `json:"ts"`
+	TS           time.Time `json:"ts"`
 	Model        string    `json:"model"`
 	ProfileName  string    `json:"profile_name"`
 	SessionID    string    `json:"session_id"`
@@ -164,7 +167,7 @@ func (d *DB) EnsureLLMRecordsTable() error {
 
 // InsertLLMRecord stores one LLM call record.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
-	_, err := d.Exec(`
+	_, err := d.ExecContext(context.Background(), `
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
@@ -204,26 +207,27 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 	}
 
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records `+where, args...).Scan(&total); err != nil {
+	ctx := context.Background()
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM llm_records `+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
 	dataQ := `SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
 		COALESCE(latency_ms,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read,0), COALESCE(cache_write,0),
 		COALESCE(status,''), COALESCE(error,'')
-		FROM llm_records ` + where + ` ORDER BY id DESC LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
+		FROM llm_records ` + where + ` ORDER BY id DESC LIMIT $` + strconv.Itoa(argN) + ` OFFSET $` + strconv.Itoa(argN+1)
 	args = append(args, size, offset)
 
-	rows, err := d.Query(dataQ, args...)
+	rows, err := d.QueryContext(ctx, dataQ, args...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 
 	out := []LLMRecord{}
 	for rows.Next() {
 		var r LLMRecord
-		if err := rows.Scan(&r.ID, &r.Ts, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
+		if err := rows.Scan(&r.ID, &r.TS, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
 			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error); err != nil {
 			return nil, 0, err
 		}
@@ -253,12 +257,12 @@ type LLMTask struct {
 // LLMTasks returns distinct non-empty task_ids with record counts, most recent
 // first — powers the LLM-records page's task picker.
 func (d *DB) LLMTasks() ([]LLMTask, error) {
-	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
+	rows, err := d.QueryContext(context.Background(), `SELECT task_id, COUNT(*) AS n FROM llm_records
 WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []LLMTask
 	for rows.Next() {
 		var t LLMTask
@@ -273,7 +277,7 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
 // match the page's task picker/filter uses. Returns rows deleted.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
-	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
+	res, err := d.ExecContext(context.Background(), `DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
 	if err != nil {
 		return 0, err
 	}
@@ -284,11 +288,11 @@ func (d *DB) DeleteLLMRecords(task string) (int64, error) {
 func (d *DB) GetLLMRecord(id int64) (*LLMRecord, error) {
 	var r LLMRecord
 	var reqBody, respBody, rawReq, rawResp sql.NullString
-	err := d.QueryRow(`SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
+	err := d.QueryRowContext(context.Background(), `SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
 		COALESCE(latency_ms,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read,0), COALESCE(cache_write,0),
 		COALESCE(status,''), COALESCE(error,''), request_body, response_body, raw_request, raw_response
 		FROM llm_records WHERE id=$1`, id).
-		Scan(&r.ID, &r.Ts, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
+		Scan(&r.ID, &r.TS, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
 			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error,
 			&reqBody, &respBody, &rawReq, &rawResp)
 	if err != nil {

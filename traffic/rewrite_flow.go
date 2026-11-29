@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"database/sql"
 	"io"
 	"log/slog"
@@ -11,8 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/traffic/rewrite"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+
+	"github.com/Autumn-27/artex/traffic/rewrite"
 )
 
 // Applying the rewrite rules to the proxied flows.
@@ -526,7 +528,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 		Response: rewrite.Response{Status: rs.status, Header: rs.header, Body: rs.body},
 		IsBinary: rulesIsBinary,
 	})
-	s.t.recordViews(rq, rs, append(lines, res.Lines...))
+	s.t.recordViews(recordingContext(f), rq, rs, append(lines, res.Lines...))
 	if res.Changed {
 		f.Response.StatusCode, f.Response.Header, f.Response.Body = res.Response.Status, res.Response.Header, res.Response.Body
 	}
@@ -691,12 +693,12 @@ func (t *Traffic) spillTrace(lines []rewrite.TraceLine) []storedBody {
 
 // writeTrace inserts an exchange's trace rows and the blob references of their
 // spilled values, inside the exchange's transaction.
-func writeTrace(tx *sql.Tx, id string, lines []rewrite.TraceLine, trace []storedBody) error {
+func writeTrace(ctx context.Context, tx *sql.Tx, id string, lines []rewrite.TraceLine, trace []storedBody) error {
 	for _, b := range trace {
 		if b.hash == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, b.hash, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, b.hash, id); err != nil {
 			return &recordError{"registering blob reference", err}
 		}
 	}
@@ -718,7 +720,7 @@ func writeTrace(tx *sql.Tx, id string, lines []rewrite.TraceLine, trace []stored
 		if trace[i].inline != nil {
 			after = trace[i].inline
 		}
-		if _, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,source_kind,rule_id,hook_id,hook_version,rule_snapshot,action,field,outcome,reason,before_hash,after_hash,after_inline,after_blob)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO exchange_rewrites(exchange_id,seq,phase,source_kind,rule_id,hook_id,hook_version,rule_snapshot,action,field,outcome,reason,before_hash,after_hash,after_inline,after_blob)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			id, i, string(l.Phase), sourceKind, ruleID, hookID, hookVer, nullIfEmpty(l.RuleSnapshot), nullIfEmpty(l.Action), nullIfEmpty(l.Field), l.Outcome, l.Reason,
 			nullIfEmpty(l.BeforeHash), nullIfEmpty(l.AfterHash), after, nullIfEmpty(trace[i].hash)); err != nil {
@@ -731,14 +733,18 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 // RewriteInfo reports whether rules rewrote an exchange (at least one applied
 // trace line) and which rules did, by id.
 func (t *Traffic) RewriteInfo(id string) (rewritten bool, ruleIDs []int64, err error) {
-	if err := t.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=? AND r.outcome='applied')`, id).Scan(&rewritten); err != nil || !rewritten {
+	return t.rewriteInfo(context.Background(), id)
+}
+
+func (t *Traffic) rewriteInfo(ctx context.Context, id string) (rewritten bool, ruleIDs []int64, err error) {
+	if err := t.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=? AND r.outcome='applied')`, id).Scan(&rewritten); err != nil || !rewritten {
 		return false, nil, err
 	}
-	rows, err := t.db.Query(`SELECT DISTINCT rule_id FROM exchange_rewrites WHERE exchange_id=? AND outcome='applied' AND rule_id IS NOT NULL ORDER BY rule_id`, id)
+	rows, err := t.db.QueryContext(ctx, `SELECT DISTINCT rule_id FROM exchange_rewrites WHERE exchange_id=? AND outcome='applied' AND rule_id IS NOT NULL ORDER BY rule_id`, id)
 	if err != nil {
 		return false, nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr(rows.Close()) }()
 	for rows.Next() {
 		var rid int64
 		if err := rows.Scan(&rid); err != nil {

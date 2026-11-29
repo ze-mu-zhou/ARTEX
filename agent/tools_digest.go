@@ -10,18 +10,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // digestMemberEntry builds the compact per-member view expand_digest returns —
 // same shape as recent_facts / recent_done_intents (§6.1 middle level). store is
 // the digest's OWNING store (the current task, or a read-only source task §2).
 func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[string]any {
-	n, _ := store.GetNode(id)
-	if n == nil {
+	n, err := store.GetNode(id)
+	if err != nil || n == nil {
 		return map[string]any{"id": id, "missing": true}
 	}
 	m := compactNode(n)
@@ -42,7 +44,7 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 // stay reachable via expand_digest even when not shown inline — cold_digests is the
 // only exit for folded cold nodes. Shared by the current task overview and the
 // read-only related-task overview (§2 cross-task reuse).
-func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]any, moreIDs []int64) {
+func coldDigestsRecent(store *db.ExplorationStore, limit int) (shown []map[string]any, moreIDs []int64) {
 	ads, err := store.ActiveDigests()
 	if err != nil || len(ads) == 0 {
 		return nil, nil
@@ -57,8 +59,13 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 		var p struct {
 			Body string `json:"body"`
 		}
-		_ = json.Unmarshal(d.Payload, &p)
-		ms, _ := store.DigestMembers(d.ID) // sorted asc → last = freshest
+		if err := json.Unmarshal(d.Payload, &p); err != nil {
+			slog.Debug("could not decode digest body", "node_id", d.ID, "err", err)
+		}
+		ms, err := store.DigestMembers(d.ID) // sorted asc → last = freshest
+		if err != nil {
+			slog.Debug("could not list digest members", "node_id", d.ID, "err", err)
+		}
 		var fresh int64
 		if len(ms) > 0 {
 			fresh = ms[len(ms)-1]
@@ -71,7 +78,7 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].freshness > items[j].freshness })
 	for i, it := range items {
-		if i < cap {
+		if i < limit {
 			shown = append(shown, it.entry)
 		} else {
 			moreIDs = append(moreIDs, it.id)
@@ -102,12 +109,15 @@ func hiddenMembersFor(store *db.ExplorationStore) func(int64) bool {
 // source task (read-only, §2). Returns the node, its owning store, and the source
 // task id (0 = current task).
 func (t *ToolSet) resolveDigest(id int64) (*db.Node, *db.ExplorationStore, int64) {
-	if n, _ := t.ts.GetNode(id); n != nil && n.Kind == db.KindDigest {
+	if n, err := t.ts.GetNode(id); err == nil && n != nil && n.Kind == db.KindDigest {
 		return n, t.ts, 0
 	}
-	srcs, _ := t.ts.DirectSourceStores()
+	srcs, err := t.ts.DirectSourceStores()
+	if err != nil {
+		slog.Debug("could not list source stores for digest", "node_id", id, "err", err)
+	}
 	for _, s := range srcs {
-		if n, _ := s.Store.GetNode(id); n != nil && n.Kind == db.KindDigest {
+		if n, err := s.Store.GetNode(id); err == nil && n != nil && n.Kind == db.KindDigest {
 			return n, s.Store, s.Task.TaskID
 		}
 	}
@@ -131,7 +141,9 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			var in struct {
 				ID int64 `json:"id"`
 			}
-			_ = json.Unmarshal(raw, &in)
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return toolFailure("invalid input: " + err.Error())
+			}
 			n, store, srcTaskID := t.resolveDigest(in.ID)
 			if n == nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("#%d is not a digest node (not found in this task or in directly related tasks)", in.ID)})
@@ -139,8 +151,13 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			var p struct {
 				Body string `json:"body"`
 			}
-			_ = json.Unmarshal(n.Payload, &p)
-			members, _ := store.DigestMembers(in.ID)
+			if err := json.Unmarshal(n.Payload, &p); err != nil {
+				slog.Debug("could not decode digest body", "node_id", n.ID, "err", err)
+			}
+			members, err := store.DigestMembers(in.ID)
+			if err != nil {
+				return actool.Result{}, err
+			}
 			list := make([]map[string]any, 0, len(members))
 			for _, m := range members {
 				entry := t.digestMemberEntry(store, m)

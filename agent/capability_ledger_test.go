@@ -8,8 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestCapabilityLedgerCreationOverviewStrictRejectionAndUnverifiedGoalBlock(t *testing.T) {
@@ -41,7 +42,7 @@ func TestCapabilityLedgerCreationOverviewStrictRejectionAndUnverifiedGoalBlock(t
 	if err := json.Unmarshal([]byte(unverRes.Flatten()), &unver); err != nil || unver.Verified {
 		t.Fatalf("expected verified=false without proving refs, got: %s", unverRes.Flatten())
 	}
-	proveBody, _ := json.Marshal(map[string]any{
+	proveBody := marshalTestJSON(t, map[string]any{
 		"goal_id":     goalID,
 		"evidence_id": unver.ID,
 		"reason":      "claimed capability",
@@ -58,7 +59,7 @@ func TestCapabilityLedgerCreationOverviewStrictRejectionAndUnverifiedGoalBlock(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	verBody, _ := json.Marshal(map[string]any{
+	verBody := marshalTestJSON(t, map[string]any{
 		"status":      "held",
 		"holder":      "member_session",
 		"verb":        "supersede_cert",
@@ -113,9 +114,8 @@ func TestCapabilityLedgerCreationOverviewStrictRejectionAndUnverifiedGoalBlock(t
 }
 
 type capabilityChainProvider struct {
-	mu    sync.Mutex
-	reqs  []llm.CompletionRequest
-	round int
+	mu   sync.Mutex
+	reqs []llm.CompletionRequest
 }
 
 func (p *capabilityChainProvider) Stream(_ context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
@@ -195,7 +195,7 @@ func TestPlannerTwoStepChainFromCapabilityGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	capBody, _ := json.Marshal(map[string]any{
+	capBody := marshalTestJSON(t, map[string]any{
 		"status": "held", "holder": "member_session", "verb": "read_enrolment", "object": "estate_client",
 		"evidence": "GET /api/v1/contract", "confidence": "observed", "proving_ids": []int64{factID},
 	})

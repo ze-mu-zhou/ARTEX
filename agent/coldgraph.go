@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/Autumn-27/artex/db"
@@ -247,34 +248,38 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 		if len(ids) < p.K {
 			continue
 		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		memberSet := make(map[int64]bool, len(ids))
-		for _, m := range ids {
-			memberSet[m] = true
-		}
-		anchorSet := map[int64]bool{}
-		for _, m := range ids {
-			for _, par := range g.parents[m] {
-				if memberSet[par] {
-					continue
-				}
-				pn, ok := g.nodes[par]
-				if !ok || pn.Kind == db.KindDigest {
-					continue
-				}
-				anchorSet[par] = true
-			}
-		}
-		anchors := make([]int64, 0, len(anchorSet))
-		for a := range anchorSet {
-			anchors = append(anchors, a)
-		}
-		sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
-		blocks = append(blocks, block{Members: ids, Anchors: anchors})
+		slices.Sort(ids)
+		blocks = append(blocks, block{Members: ids, Anchors: g.blockAnchors(ids)})
 	}
 	// Deterministic order: by smallest member id.
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Members[0] < blocks[j].Members[0] })
 	return blocks
+}
+
+func (g *coldGraph) blockAnchors(ids []int64) []int64 {
+	memberSet := make(map[int64]bool, len(ids))
+	for _, m := range ids {
+		memberSet[m] = true
+	}
+	anchorSet := map[int64]bool{}
+	for _, m := range ids {
+		for _, par := range g.parents[m] {
+			if memberSet[par] {
+				continue
+			}
+			pn, ok := g.nodes[par]
+			if !ok || pn.Kind == db.KindDigest {
+				continue
+			}
+			anchorSet[par] = true
+		}
+	}
+	anchors := make([]int64, 0, len(anchorSet))
+	for a := range anchorSet {
+		anchors = append(anchors, a)
+	}
+	slices.Sort(anchors)
+	return anchors
 }
 
 // blockSignature is the change-detection key (§5.3): a hash over the sorted
@@ -285,10 +290,14 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 func blockSignature(b block, contentVer map[int64]int) string {
 	h := sha256.New()
 	for _, m := range b.Members {
-		fmt.Fprintf(h, "m:%d:%d;", m, contentVer[m])
+		if _, err := fmt.Fprintf(h, "m:%d:%d;", m, contentVer[m]); err != nil {
+			return ""
+		}
 	}
 	for _, a := range b.Anchors {
-		fmt.Fprintf(h, "a:%d:%d;", a, contentVer[a])
+		if _, err := fmt.Fprintf(h, "a:%d:%d;", a, contentVer[a]); err != nil {
+			return ""
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

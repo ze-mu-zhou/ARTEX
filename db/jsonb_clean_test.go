@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -32,13 +33,13 @@ func TestJsonbClean(t *testing.T) {
 
 	// A NUL escape typed literally in source text (doubled backslash) is preserved.
 	lit := []byte(`{"body":"\\u0000"}`)
-	if got := jsonbClean(lit); string(got) != string(lit) {
+	if got := jsonbClean(lit); !bytes.Equal(got, lit) {
 		t.Fatalf("literal \\\\u0000 must be untouched, got %s", got)
 	}
 
 	// No NUL escape → returned unchanged.
 	plain := []byte(`{"body":"hello"}`)
-	if got := jsonbClean(plain); string(got) != string(plain) {
+	if got := jsonbClean(plain); !bytes.Equal(got, plain) {
 		t.Fatalf("plain JSON must be untouched, got %s", got)
 	}
 }

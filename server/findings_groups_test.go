@@ -43,7 +43,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 	}
 	defer m.Close()
 	marker := fmt.Sprintf("__server_finding_groups_%d__", time.Now().UnixNano())
-	createdTaskIDs := []int64{}
+	createdTaskIDs := make([]int64, 0, 2)
 	defer func() {
 		_, _ = m.pg.Exec(`DELETE FROM findings WHERE vulnclass=$1`, marker)
 		for _, taskID := range createdTaskIDs {
@@ -77,8 +77,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 	}
 
 	s := &Server{m: m}
-	request := httptest.NewRequest(http.MethodGet,
-		"/api/exploration/findings/groups?vulnclass="+marker+"&sort=severity&page=1&limit=1", nil)
+	request := httptest.NewRequest(http.MethodGet, "/api/exploration/findings/groups?vulnclass="+marker+"&sort=severity&page=1&limit=1", http.NoBody)
 	recorder := httptest.NewRecorder()
 	s.findingGroups(recorder, request)
 	if recorder.Code != http.StatusOK {
@@ -102,8 +101,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 		t.Fatalf("unexpected first group: %+v", page.Items[0])
 	}
 
-	request = httptest.NewRequest(http.MethodGet,
-		"/api/exploration/findings/groups?vulnclass="+marker+"&q=finding+2&page=1&limit=10", nil)
+	request = httptest.NewRequest(http.MethodGet, "/api/exploration/findings/groups?vulnclass="+marker+"&q=finding+2&page=1&limit=10", http.NoBody)
 	recorder = httptest.NewRecorder()
 	s.findingGroups(recorder, request)
 	if recorder.Code != http.StatusOK {
@@ -124,8 +122,7 @@ func TestFindingGroupsReturnsTaskBucketsAndNormalizesPagination(t *testing.T) {
 		t.Fatalf("unexpected searched group page: %+v", page)
 	}
 
-	request = httptest.NewRequest(http.MethodGet,
-		"/api/exploration/findings/groups?vulnclass="+marker+"&page=-4&limit=0", nil)
+	request = httptest.NewRequest(http.MethodGet, "/api/exploration/findings/groups?vulnclass="+marker+"&page=-4&limit=0", http.NoBody)
 	recorder = httptest.NewRecorder()
 	s.findingGroups(recorder, request)
 	if recorder.Code != http.StatusOK {
@@ -255,7 +252,7 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 
 func TestDeepenFindingValidatesDescription(t *testing.T) {
 	s := &Server{}
-	tooLong, _ := json.Marshal(map[string]string{"description": strings.Repeat("x", maxFindingFollowUpRunes+1)})
+	tooLong := mustJSON(map[string]string{"description": strings.Repeat("x", maxFindingFollowUpRunes+1)})
 	for _, body := range []string{`{}`, `{"description":"   "}`, string(tooLong)} {
 		req := httptest.NewRequest(http.MethodPost, "/api/exploration/findings/1/deepen", bytes.NewBufferString(body))
 		req.SetPathValue("id", "1")

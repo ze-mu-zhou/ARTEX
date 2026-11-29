@@ -34,7 +34,7 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []*DBLog
 	for rows.Next() {
 		l := &DBLog{}
@@ -64,7 +64,7 @@ func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []*DBLog
 	for rows.Next() {
 		l := &DBLog{}

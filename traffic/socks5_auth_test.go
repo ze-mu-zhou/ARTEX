@@ -13,6 +13,7 @@ import (
 // as if the client connected from that address.
 type remoteAddrConn struct {
 	net.Conn
+
 	remote net.Addr
 }
 
@@ -43,7 +44,8 @@ func negotiateFrom(t *testing.T, remote net.Addr, methods []byte, user, pass str
 		t.Fatalf("read method selection: %v", err)
 	}
 	if sel[1] == socks5AuthUserPass {
-		msg := []byte{socks5UserPassVer, byte(len(user))}
+		msg := make([]byte, 0, 3+len(user)+len(pass))
+		msg = append(msg, socks5UserPassVer, byte(len(user)))
 		msg = append(msg, user...)
 		msg = append(msg, byte(len(pass)))
 		msg = append(msg, pass...)

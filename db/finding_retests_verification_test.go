@@ -6,8 +6,8 @@ import (
 )
 
 // runRetest drives one retest session to its terminal state with the given
-// staged verdict, using the same calls the server makes, and returns its ID.
-func runRetest(t *testing.T, d *DB, fid int64, verdict, summary, finish string) int64 {
+// staged verdict, using the same calls the server makes.
+func runRetest(t *testing.T, d *DB, fid int64, verdict, summary, finish string) {
 	t.Helper()
 	ctx := t.Context()
 	r, c, _, err := d.CreateFindingRetest(ctx, fid, "")
@@ -25,7 +25,6 @@ func runRetest(t *testing.T, d *DB, fid int64, verdict, summary, finish string) 
 	if err := d.FinishFindingRetest(r.ID, finish, ""); err != nil {
 		t.Fatal(err)
 	}
-	return r.ID
 }
 
 func verificationOf(t *testing.T, d *DB, fid int64) (status string, poe int, note string) {

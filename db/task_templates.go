@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -61,7 +62,7 @@ type TaskTemplatePatch struct {
 
 const taskTemplateCols = `id, name, nkey, description, goal, category_id, intercept_rules, created_at, updated_at`
 
-func scanTaskTemplate(row interface{ Scan(...any) error }) (TaskTemplate, error) {
+func scanTaskTemplate(row rowScanner) (TaskTemplate, error) {
 	var t TaskTemplate
 	var rulesRaw []byte
 	if err := row.Scan(&t.ID, &t.Name, &t.NKey, &t.Description, &t.Goal, &t.CategoryID, &rulesRaw, &t.CreatedAt, &t.UpdatedAt); err != nil {
@@ -170,12 +171,12 @@ func (d *DB) CreateTaskTemplate(in TaskTemplateInput) (*TaskTemplate, error) {
 	if err != nil {
 		return nil, err
 	}
-	t, err := scanTaskTemplate(d.QueryRow(`
+	t, err := scanTaskTemplate(d.QueryRowContext(context.Background(), `
 INSERT INTO task_templates(name, nkey, description, goal, category_id, intercept_rules)
 VALUES ($1,$2,$3,$4,$5,$6)
 ON CONFLICT (nkey) DO NOTHING
 RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Goal, in.CategoryID, rulesJSON))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskTemplateNameConflict
 	}
 	if err != nil {
@@ -186,11 +187,11 @@ RETURNING `+taskTemplateCols, in.Name, nkey, in.Description, in.Goal, in.Categor
 
 // ListTaskTemplates returns the most recently maintained templates first.
 func (d *DB) ListTaskTemplates() ([]*TaskTemplate, error) {
-	rows, err := d.Query(`SELECT ` + taskTemplateCols + ` FROM task_templates ORDER BY updated_at DESC, id DESC`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+taskTemplateCols+` FROM task_templates ORDER BY updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*TaskTemplate{}
 	for rows.Next() {
 		t, err := scanTaskTemplate(rows)
@@ -204,12 +205,9 @@ func (d *DB) ListTaskTemplates() ([]*TaskTemplate, error) {
 
 // GetTaskTemplate returns nil when id does not exist.
 func (d *DB) GetTaskTemplate(id int64) (*TaskTemplate, error) {
-	t, err := scanTaskTemplate(d.QueryRow(`SELECT `+taskTemplateCols+` FROM task_templates WHERE id=$1`, id))
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+	t, err := scanTaskTemplate(d.QueryRowContext(context.Background(), `SELECT `+taskTemplateCols+` FROM task_templates WHERE id=$1`, id))
 	if err != nil {
-		return nil, err
+		return optionalRow[TaskTemplate](nil, err)
 	}
 	return &t, nil
 }
@@ -237,7 +235,7 @@ func (d *DB) PatchTaskTemplate(id int64, patch TaskTemplatePatch) (*TaskTemplate
 	if err != nil {
 		return nil, err
 	}
-	t, err := scanTaskTemplate(d.QueryRow(`UPDATE task_templates
+	t, err := scanTaskTemplate(d.QueryRowContext(context.Background(), `UPDATE task_templates
 SET name=CASE WHEN $2 THEN $3::text ELSE name END,
     nkey=CASE WHEN $2 THEN $4::text ELSE nkey END,
     description=CASE WHEN $5 THEN $6::text ELSE description END,
@@ -253,7 +251,7 @@ RETURNING `+taskTemplateCols,
 		patch.SetCategoryID, patch.CategoryID,
 		patch.SetInterceptRules, rulesJSON,
 	))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskTemplateNotFound
 	}
 	if taskTemplateUniqueViolation(err) {
@@ -267,7 +265,7 @@ RETURNING `+taskTemplateCols,
 
 // DeleteTaskTemplate deletes one preset and reports whether it existed.
 func (d *DB) DeleteTaskTemplate(id int64) (bool, error) {
-	result, err := d.Exec(`DELETE FROM task_templates WHERE id=$1`, id)
+	result, err := d.ExecContext(context.Background(), `DELETE FROM task_templates WHERE id=$1`, id)
 	if err != nil {
 		return false, err
 	}

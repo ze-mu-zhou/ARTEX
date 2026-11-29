@@ -3,7 +3,7 @@ package intercept
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"strings"
 )
 
@@ -49,14 +49,16 @@ func WithReviewContext(ctx context.Context, workingDir string, background Review
 // Chat runs can be human-initiated or scheduled, so the Agent must not infer
 // message provenance from the text it receives.
 func WithReviewWorkingDirectory(ctx context.Context, workingDir string) context.Context {
-	env, _ := ctx.Value(reviewContextKey{}).(reviewEnvironment)
-	env.workingDir = workingDir
-	return context.WithValue(ctx, reviewContextKey{}, env)
+	var background ReviewBackground
+	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {
+		background = env.background
+	}
+	return WithReviewContext(ctx, workingDir, background)
 }
 
 func BuildReviewInput(ctx context.Context, tool string, arguments json.RawMessage) (ReviewInput, error) {
 	if !json.Valid(arguments) {
-		return ReviewInput{}, fmt.Errorf("tool arguments are not valid JSON")
+		return ReviewInput{}, errors.New("tool arguments are not valid JSON")
 	}
 	in := ReviewInput{Version: 4, Tool: tool, Arguments: append(json.RawMessage(nil), arguments...)}
 	if env, ok := ctx.Value(reviewContextKey{}).(reviewEnvironment); ok {

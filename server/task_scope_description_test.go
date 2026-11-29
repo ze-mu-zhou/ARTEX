@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -40,7 +39,7 @@ func TestTaskScopeDescriptionUpgrade(t *testing.T) {
 	if err != nil || old == nil {
 		t.Fatal("missing add_task_scope", err)
 	}
-	bindings, _ := json.Marshal(old.Agents)
+	bindings := mustJSON(old.Agents)
 	t.Cleanup(func() { pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled) })
 
 	snapshot := func() (string, time.Time) {
@@ -56,12 +55,12 @@ func TestTaskScopeDescriptionUpgrade(t *testing.T) {
 	if err := pg.UpdateTool("add_task_scope", oldTaskScopeDescription, old.Schema, bindings, true); err != nil {
 		t.Fatal(err)
 	}
-	s.seedOrchestrationTools()
+	s.seedOrchestrationTools(t.Context())
 	desc1, upd1 := snapshot()
 	if desc1 != want {
 		t.Fatalf("old description not replaced: %q", desc1)
 	}
-	s.seedOrchestrationTools()
+	s.seedOrchestrationTools(t.Context())
 	desc2, upd2 := snapshot()
 	if desc2 != desc1 || !upd2.Equal(upd1) {
 		t.Fatalf("second run changed the row: %q %v -> %q %v", desc1, upd1, desc2, upd2)
@@ -74,7 +73,7 @@ func TestTaskScopeDescriptionUpgrade(t *testing.T) {
 	if err := pg.UpdateTool("add_task_scope", "operator description", old.Schema, bindings, true); err != nil {
 		t.Fatal(err)
 	}
-	s.seedOrchestrationTools()
+	s.seedOrchestrationTools(t.Context())
 	if desc, _ := snapshot(); desc != "operator description" {
 		t.Fatalf("operator description overwritten: %q", desc)
 	}

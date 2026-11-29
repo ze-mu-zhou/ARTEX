@@ -35,7 +35,7 @@ const (
 	// is false (the default). The capture proxy strips it unconditionally
 	// before forwarding and bypasses rewrite rules only when the value matches
 	// a live registered nonce.
-	replayNonceHeader = "X-ARTEX-Replay-Nonce"
+	replayNonceHeader = "X-Artex-Replay-Nonce"
 )
 
 // replayNonces holds live single-use nonces for in-flight Replay calls that
@@ -156,7 +156,7 @@ func validHeaderName(name string) bool {
 	if name == "" {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
+	for i := range len(name) {
 		c := name[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
@@ -210,7 +210,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		if http.CanonicalHeaderKey(strings.TrimSpace(h.Name)) != "Connection" {
 			continue
 		}
-		for _, token := range strings.Split(h.Value, ",") {
+		for token := range strings.SplitSeq(h.Value, ",") {
 			if token = strings.TrimSpace(token); token != "" {
 				connectionNamed[http.CanonicalHeaderKey(token)] = true
 			}
@@ -290,7 +290,7 @@ func (t *Traffic) Replay(ctx context.Context, req ReplayRequest) (ReplayResult, 
 		// errors.Is(err, context.DeadlineExceeded) stays true through *url.Error.
 		return ReplayResult{}, fmt.Errorf("replay %s %s: %w", method, target.Redacted(), err)
 	}
-	defer resp.Body.Close()
+	defer closeAfterUse(resp.Body)
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxReplayResponse+1))
 	if err != nil {
 		return ReplayResult{}, fmt.Errorf("replay %s %s: reading response: %w", method, target.Redacted(), err)

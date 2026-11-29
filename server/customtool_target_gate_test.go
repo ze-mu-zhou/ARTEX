@@ -13,17 +13,19 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Step 1.8: the targets the custom tools render. The hook reads the parameters
@@ -175,7 +177,7 @@ func TestCustomHTTPRenderedTargetGated(t *testing.T) {
 
 	// Revoked: the next call asks again and sends nothing.
 	pins, err := pg.ListTargetPins(taskRef(t, task))
-	if err != nil || len(pins) != 1 || pins[0].Host != host || fmt.Sprint(pins[0].Port) != port {
+	if err != nil || len(pins) != 1 || pins[0].Host != host || strconv.Itoa(pins[0].Port) != port {
 		t.Fatalf("pins = %+v, %v", pins, err)
 	}
 	if code, _ := g.do(t, "POST", fmt.Sprintf("/api/tasks/%s/target-pins/%d/revoke", task.ID, pins[0].ID), ""); code != 200 {
@@ -298,7 +300,7 @@ func (r *countingResolver) LookupIPs(_ context.Context, host string) ([]netip.Ad
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.n++
-	var out []netip.Addr
+	out := make([]netip.Addr, 0, len(r.answers[host]))
 	for _, ip := range r.answers[host] {
 		out = append(out, netip.MustParseAddr(ip))
 	}
@@ -384,8 +386,8 @@ func (p *toolScript) next(t *testing.T) string {
 
 // lastToolResult is the text of the last tool result the model is shown.
 func lastToolResult(msgs []llm.Message) string {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		for _, b := range msgs[i].Content {
+	for _, msg := range slices.Backward(msgs) {
+		for _, b := range msg.Content {
 			if b.Type != llm.BlockToolResult {
 				continue
 			}

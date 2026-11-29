@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -84,7 +85,7 @@ const targetPinCols = `id, task_id, conversation_id, host, port, version, array_
 // targetPinScope matches the expressions of uq_target_pins_active.
 const targetPinScope = `COALESCE(task_id,0)=$1 AND COALESCE(conversation_id,0)=$2`
 
-func scanTargetPin(row interface{ Scan(...any) error }) (*TargetPin, error) {
+func scanTargetPin(row rowScanner) (*TargetPin, error) {
 	var p TargetPin
 	var ips string
 	if err := row.Scan(&p.ID, &p.TaskID, &p.ConversationID, &p.Host, &p.Port, &p.Version, &ips, &p.Resolver, &p.ResolvedAt,
@@ -97,14 +98,12 @@ func scanTargetPin(row interface{ Scan(...any) error }) (*TargetPin, error) {
 	return &p, nil
 }
 
-func queryTargetPins(q interface {
-	Query(string, ...any) (*sql.Rows, error)
-}, query string, args ...any) ([]*TargetPin, error) {
-	rows, err := q.Query(query, args...)
+func queryTargetPins(q rowsQuerier, query string, args ...any) ([]*TargetPin, error) {
+	rows, err := q.QueryContext(context.Background(), query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*TargetPin{}
 	for rows.Next() {
 		p, err := scanTargetPin(rows)
@@ -146,30 +145,28 @@ func (d *DB) RevokeTargetPin(scope TargetScopeRef, pinID int64) (*TargetPin, err
 	if err := scope.check(); err != nil {
 		return nil, err
 	}
-	if _, err := d.Exec(`UPDATE target_pins SET status='revoked', revoked_at=now(), revoked_reason=$4
+	ctx := context.Background()
+	if _, err := d.ExecContext(ctx, `UPDATE target_pins SET status='revoked', revoked_at=now(), revoked_reason=$4
 WHERE `+targetPinScope+` AND id=$3 AND status='active'`, scope.TaskID, scope.ConversationID, pinID, TargetPinRevokedByOperator); err != nil {
 		return nil, err
 	}
-	p, err := scanTargetPin(d.QueryRow(`SELECT `+targetPinCols+` FROM target_pins
+	p, err := scanTargetPin(d.QueryRowContext(ctx, `SELECT `+targetPinCols+` FROM target_pins
 WHERE `+targetPinScope+` AND id=$3`, scope.TaskID, scope.ConversationID, pinID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return p, err
+	return optionalRow(p, err)
 }
 
 // revokeTaskPins marks the active pins of a task that is being deleted as
 // revoked. They stay as history; task ids are never reused, so a revoked pin
 // can never match again.
 func revokeTaskPins(tx *sql.Tx, taskID int64) error {
-	_, err := tx.Exec(`UPDATE target_pins SET status='revoked', revoked_at=now(), revoked_reason=$2
+	_, err := tx.ExecContext(context.Background(), `UPDATE target_pins SET status='revoked', revoked_at=now(), revoked_reason=$2
 WHERE task_id=$1 AND status='active'`, taskID, TargetPinRevokedTaskDeleted)
 	return err
 }
 
 // revokeConversationPins is revokeTaskPins for deleted conversations.
 func revokeConversationPins(tx *sql.Tx, convIDs []int64) error {
-	_, err := tx.Exec(`UPDATE target_pins SET status='revoked', revoked_at=now(), revoked_reason=$2
+	_, err := tx.ExecContext(context.Background(), `UPDATE target_pins SET status='revoked', revoked_at=now(), revoked_reason=$2
 WHERE conversation_id=ANY($1::bigint[]) AND status='active'`, convIDs, TargetPinRevokedConversationDelete)
 	return err
 }
@@ -178,7 +175,7 @@ WHERE conversation_id=ANY($1::bigint[]) AND status='active'`, convIDs, TargetPin
 // being deleted: denied by the system, nothing pinned. Only target rows are
 // touched. (A conversation needs no counterpart: its rows cascade.)
 func settleTaskTargetRequests(tx *sql.Tx, taskID int64) error {
-	_, err := tx.Exec(`UPDATE intercept_pending SET status='denied', decided_at=NOW(), decided_by='system',
+	_, err := tx.ExecContext(context.Background(), `UPDATE intercept_pending SET status='denied', decided_at=NOW(), decided_by='system',
 	audit=CASE WHEN audit IS NULL THEN NULL ELSE audit ||
 	'{"effective_action":"deny","decision_reason":"task deleted","execution_status":"not_executed"}'::jsonb END
 WHERE COALESCE(task_id,'')=$1 AND status='pending' AND target_key IS NOT NULL`, strconv.FormatInt(taskID, 10))
@@ -219,7 +216,8 @@ func (d *DB) FindOrCreateTargetRequest(r TargetRequest) (id int64, created bool,
 	}
 	taskID, convID := r.Scope.pendingScope()
 	key := TargetKey(r.Host, r.Port)
-	err = d.QueryRow(`
+	ctx := context.Background()
+	err = d.QueryRowContext(ctx, `
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit, target_key)
 VALUES ($1, $2, $3, $4, $5, $6, $7, 'target', $8, $9)
 ON CONFLICT (COALESCE(task_id,''), COALESCE(conversation_id,0), target_key)
@@ -236,7 +234,7 @@ DO NOTHING RETURNING id`,
 	if taskID != nil {
 		taskKey = *taskID
 	}
-	err = d.QueryRow(`SELECT id FROM intercept_pending
+	err = d.QueryRowContext(ctx, `SELECT id FROM intercept_pending
 WHERE COALESCE(task_id,'')=$1 AND COALESCE(conversation_id,0)=$2 AND target_key=$3 AND status='pending'`,
 		taskKey, r.Scope.ConversationID, key).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -249,7 +247,7 @@ WHERE COALESCE(task_id,'')=$1 AND COALESCE(conversation_id,0)=$2 AND target_key=
 // ask and for an id that does not exist.
 func (d *DB) TargetRequestKey(id int64) (string, error) {
 	var key sql.NullString
-	err := d.QueryRow(`SELECT target_key FROM intercept_pending WHERE id=$1`, id).Scan(&key)
+	err := d.QueryRowContext(context.Background(), `SELECT target_key FROM intercept_pending WHERE id=$1`, id).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -265,15 +263,16 @@ func (d *DB) TargetRequestKey(id int64) (string, error) {
 // the row is not an open target request. If the pin cannot be written the row
 // stays pending.
 func (d *DB) ResolveTargetRequest(id int64, allowed bool, approver, remoteAddr string) (pin *TargetPin, ok bool, err error) {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var taskID sql.NullString
 	var convID sql.NullInt64
 	var raw []byte
-	err = tx.QueryRow(`SELECT task_id, conversation_id, audit FROM intercept_pending
+	err = tx.QueryRowContext(ctx, `SELECT task_id, conversation_id, audit FROM intercept_pending
 WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Scan(&taskID, &convID, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
@@ -289,16 +288,8 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 	}
 	status, action, reason, execution := "denied", "deny", "user rejected the target; nothing was pinned", "not_executed"
 	if allowed {
-		if len(audit.Targets) != 1 {
-			return nil, false, fmt.Errorf("target request %d records %d targets, want 1", id, len(audit.Targets))
-		}
-		scope := TargetScopeRef{ConversationID: convID.Int64}
-		if taskID.Valid {
-			if scope.TaskID, err = strconv.ParseInt(taskID.String, 10, 64); err != nil {
-				return nil, false, fmt.Errorf("target request %d: task id %q: %w", id, taskID.String, err)
-			}
-		}
-		if pin, err = writeTargetPin(tx, scope, id, &audit.Targets[0], approver, remoteAddr); err != nil {
+		pin, err = pinApprovedRequest(tx, id, convID, taskID, &audit, approver, remoteAddr)
+		if err != nil {
 			return nil, false, err
 		}
 		status, action, reason = "allowed", "allow", "user approved the target; the displayed addresses were pinned"
@@ -324,7 +315,7 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := tx.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(), decided_by='human',
+	if _, err := tx.ExecContext(ctx, `UPDATE intercept_pending SET status=$2, decided_at=NOW(), decided_by='human',
 	audit=COALESCE(audit,'{}'::jsonb) || $3::jsonb WHERE id=$1`, id, status, patch); err != nil {
 		return nil, false, err
 	}
@@ -332,6 +323,20 @@ WHERE id=$1 AND status='pending' AND target_key IS NOT NULL FOR UPDATE`, id).Sca
 		return nil, false, err
 	}
 	return pin, true, nil
+}
+
+func pinApprovedRequest(tx *sql.Tx, id int64, convID sql.NullInt64, taskID sql.NullString, audit *InterceptAudit, approver, remoteAddr string) (*TargetPin, error) {
+	if len(audit.Targets) != 1 {
+		return nil, fmt.Errorf("target request %d records %d targets, want 1", id, len(audit.Targets))
+	}
+	scope := TargetScopeRef{ConversationID: convID.Int64}
+	if taskID.Valid {
+		var err error
+		if scope.TaskID, err = strconv.ParseInt(taskID.String, 10, 64); err != nil {
+			return nil, fmt.Errorf("target request %d: task id %q: %w", id, taskID.String, err)
+		}
+	}
+	return writeTargetPin(tx, scope, id, &audit.Targets[0], approver, remoteAddr)
 }
 
 // ErrTargetPinEmpty refuses an approval whose request displayed no address: a
@@ -347,7 +352,8 @@ func writeTargetPin(tx *sql.Tx, scope TargetScopeRef, interceptID int64, t *Inte
 	// Versions count every pin the key ever had, revoked ones included, so a
 	// version number names one pin of the key for good.
 	var version int
-	if err := tx.QueryRow(`SELECT COALESCE(max(version),0)+1 FROM target_pins
+	ctx := context.Background()
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(max(version),0)+1 FROM target_pins
 WHERE `+targetPinScope+` AND host=$3 AND port=$4`, scope.TaskID, scope.ConversationID, t.Host, t.Port).Scan(&version); err != nil {
 		return nil, err
 	}
@@ -360,7 +366,7 @@ WHERE `+targetPinScope+` AND host=$3 AND port=$4`, scope.TaskID, scope.Conversat
 	if len(ips) == 0 {
 		return nil, ErrTargetPinEmpty
 	}
-	prev, err := scanTargetPin(tx.QueryRow(`SELECT `+targetPinCols+` FROM target_pins
+	prev, err := scanTargetPin(tx.QueryRowContext(ctx, `SELECT `+targetPinCols+` FROM target_pins
 WHERE `+targetPinScope+` AND host=$3 AND port=$4 AND status='active' FOR UPDATE`, scope.TaskID, scope.ConversationID, t.Host, t.Port))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -370,7 +376,7 @@ WHERE `+targetPinScope+` AND host=$3 AND port=$4 AND status='active' FOR UPDATE`
 		for _, ip := range prev.PinnedIPs {
 			ips[ip] = true
 		}
-		if _, err := tx.Exec(`UPDATE target_pins SET status='superseded' WHERE id=$1`, prev.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE target_pins SET status='superseded' WHERE id=$1`, prev.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -389,7 +395,7 @@ WHERE `+targetPinScope+` AND host=$3 AND port=$4 AND status='active' FOR UPDATE`
 	if resolvedAt.IsZero() {
 		resolvedAt = time.Now().UTC()
 	}
-	pin, err := scanTargetPin(tx.QueryRow(`
+	pin, err := scanTargetPin(tx.QueryRowContext(ctx, `
 INSERT INTO target_pins(task_id, conversation_id, host, port, version, pinned_ips, resolver, resolved_at, intercept_id, decided_by, decided_from, name_only_effective)
 VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, $12)
 RETURNING `+targetPinCols,
@@ -426,7 +432,7 @@ func (d *DB) LogTargetDecision(r TargetDecision) (int64, error) {
 	}
 	taskID, convID := r.Scope.pendingScope()
 	var id int64
-	err := d.QueryRow(`
+	err := d.QueryRowContext(context.Background(), `
 INSERT INTO intercept_pending(conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit, decided_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), 'target', $8, 'system') RETURNING id`,
 		convID, taskID, r.AgentName, r.ToolName, raw, r.Status, r.Reason, firstAudit([]*InterceptAudit{r.Audit})).Scan(&id)
@@ -470,26 +476,27 @@ func (d *DB) ReplaceTargetExemptions(list []TargetExemption, changedBy, digest s
 	if err != nil {
 		return err
 	}
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var before *string
 	var stored string
-	switch err := tx.QueryRow(`SELECT value FROM settings WHERE key=$1 FOR UPDATE`, SettingTargetExemptHosts).Scan(&stored); {
+	switch err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1 FOR UPDATE`, SettingTargetExemptHosts).Scan(&stored); {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
 		return err
 	case json.Valid([]byte(stored)):
 		before = &stored
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, SettingTargetExemptHosts, string(after)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO target_gate_exemption_log(changed_by, before, after, digest)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO target_gate_exemption_log(changed_by, before, after, digest)
 VALUES ($1, $2::jsonb, $3::jsonb, $4)`, changedBy, before, string(after), digest); err != nil {
 		return err
 	}
@@ -509,12 +516,12 @@ type TargetExemptionChange struct {
 // ListTargetExemptionLog returns the most recent changes of the exemption
 // list, newest first.
 func (d *DB) ListTargetExemptionLog(limit int) ([]TargetExemptionChange, error) {
-	rows, err := d.Query(`SELECT id, changed_at, changed_by, before, after, digest
+	rows, err := d.QueryContext(context.Background(), `SELECT id, changed_at, changed_by, before, after, digest
 FROM target_gate_exemption_log ORDER BY id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TargetExemptionChange{}
 	for rows.Next() {
 		var c TargetExemptionChange
@@ -532,8 +539,12 @@ FROM target_gate_exemption_log ORDER BY id DESC LIMIT $1`, limit)
 // sources of the runtime image, so that a package install does not ask for an
 // approval. Gated by a settings flag like the rule seeds: the list is owned by
 // the operator afterwards, and an entry they remove stays removed.
-func (d *DB) seedTargetGateExemptions() error {
-	if v, _, _ := d.GetSetting("target_gate_exempt_seed_v1"); v == "done" {
+func (d *DB) seedTargetGateExemptions(ctx context.Context) error {
+	v, _, err := d.getSetting(ctx, "target_gate_exempt_seed_v1")
+	if err != nil {
+		return err
+	}
+	if v == "done" {
 		return nil
 	}
 	raw, err := json.Marshal([]TargetExemption{
@@ -546,8 +557,8 @@ func (d *DB) seedTargetGateExemptions() error {
 	if err != nil {
 		return err
 	}
-	if _, err := d.InsertSettingIfAbsent(SettingTargetExemptHosts, string(raw)); err != nil {
+	if _, err := d.insertSettingIfAbsent(ctx, SettingTargetExemptHosts, string(raw)); err != nil {
 		return err
 	}
-	return d.SetSetting("target_gate_exempt_seed_v1", "done")
+	return d.setSetting(ctx, "target_gate_exempt_seed_v1", "done")
 }

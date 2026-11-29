@@ -73,19 +73,21 @@ func rewriteServer(t *testing.T) (*Server, func(auth bool, method, path, body st
 }
 
 type rewriteRuleJSON struct {
-	ID       int64
-	Name     string
-	Enabled  bool
-	Phase    string
-	Priority int
-	Matchers rewrite.Matchers
+	ID       int64            `json:"id"`
+	Name     string           `json:"name"`
+	Enabled  bool             `json:"enabled"`
+	Phase    string           `json:"phase"`
+	Priority int              `json:"priority"`
+	Matchers rewrite.Matchers `json:"matchers"`
 	Actions  []struct {
-		Type, Name, Regex string
-		Value             *string
-		Sensitive         bool
-		ValueSet          bool `json:"value_set"`
-	}
-	Note      string
+		Type      string  `json:"type"`
+		Name      string  `json:"name"`
+		Regex     string  `json:"regex"`
+		Value     *string `json:"value"`
+		Sensitive bool    `json:"sensitive"`
+		ValueSet  bool    `json:"value_set"`
+	} `json:"actions"`
+	Note      string `json:"note"`
 	LoadError string `json:"load_error"`
 }
 
@@ -104,7 +106,9 @@ func decodeRewriteRuleJSON(t *testing.T, resp *httptest.ResponseRecorder) rewrit
 func listRewriteRules(t *testing.T, request func(bool, string, string, string) *httptest.ResponseRecorder) (rules []rewriteRuleJSON, raw string) {
 	t.Helper()
 	resp := request(true, "GET", rewriteAPI, "")
-	var out struct{ Rules []rewriteRuleJSON }
+	var out struct {
+		Rules []rewriteRuleJSON `json:"rules"`
+	}
 	if resp.Code != 200 || json.Unmarshal(resp.Body.Bytes(), &out) != nil || out.Rules == nil {
 		t.Fatalf("list: HTTP %d %s", resp.Code, resp.Body.String())
 	}
@@ -420,8 +424,8 @@ func TestRewriteRulesLimits(t *testing.T) {
 	body := func(i int) string {
 		return fmt.Sprintf(`{"name":"t-rwapi-limit-%03d","phase":"response","actions":[{"type":"set_header","name":"X-A","value":"v"}]}`, i)
 	}
-	var ids []int64
-	for i := 0; i < db.MaxTrafficRewriteRules; i++ {
+	ids := make([]int64, 0, db.MaxTrafficRewriteRules)
+	for i := range db.MaxTrafficRewriteRules {
 		ids = append(ids, decodeRewriteRuleJSON(t, request(true, "POST", rewriteAPI, body(i))).ID)
 	}
 	if resp := request(true, "POST", rewriteAPI, body(100)); resp.Code != 400 || !strings.Contains(resp.Body.String(), "100") {

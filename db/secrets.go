@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -300,7 +301,7 @@ func (d *DB) InitSecrets(keyDir string) error {
 			if err == nil {
 				_, err = box.decrypt(c.aad(), v)
 			}
-			if err != nil && err != sql.ErrNoRows {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("secret key check: %w", err)
 			}
 		}
@@ -325,7 +326,12 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 		return k, nil
 	}
 	path := filepath.Join(keyDir, secretKeyFile)
-	if data, err := os.ReadFile(path); err == nil {
+	if f, err := os.OpenInRoot(filepath.Dir(path), secretKeyFile); err == nil {
+		defer closeResource(f, "secret key file")
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return nil, fmt.Errorf("read secret key: %w", err)
+		}
 		k, err := parseSecretKey(string(data))
 		if err != nil {
 			return nil, fmt.Errorf("secret key %s %w", path, err)
@@ -352,17 +358,18 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create secret key dir: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // never overwrite a key
+	root, err := os.OpenRoot(keyDir)
+	if err != nil {
+		return nil, fmt.Errorf("open secret key directory: %w", err)
+	}
+	defer closeResource(root, "secret key directory")
+	f, err := root.OpenFile(secretKeyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // never overwrite a key
 	if err != nil {
 		return nil, fmt.Errorf("write secret key: %w", err)
 	}
-	if _, err = f.WriteString(base64.StdEncoding.EncodeToString(key) + "\n"); err == nil {
-		err = f.Close()
-	}
-	if err != nil {
-		f.Close()
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("write secret key: %w", err)
+	_, writeErr := f.WriteString(base64.StdEncoding.EncodeToString(key) + "\n")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return nil, fmt.Errorf("write secret key: %w", errors.Join(err, root.Remove(secretKeyFile)))
 	}
 	slog.Info("[secrets] new secret key written", "path", path)
 	return key, nil
@@ -374,34 +381,7 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 func backfillSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, error) {
 	total := 0
 	for _, c := range secretColumns {
-		var ids []any // int64 ids, or the settings key
-		var olds, news []string
-		rows, err := conn.QueryContext(ctx, `SELECT `+c.idCol()+`, `+c.col+`::text FROM `+c.table+` WHERE `+c.col+` IS NOT NULL`+c.rowFilter())
-		if err != nil {
-			return total, err
-		}
-		for rows.Next() {
-			var id any
-			var old string
-			if err = rows.Scan(&id, &old); err != nil {
-				break
-			}
-			if isSealed(c, old) {
-				continue
-			}
-			nv, serr := box.seal(c, old)
-			if serr != nil {
-				err = fmt.Errorf("backfill %s id=%v: %w", c.aad(), id, serr)
-				break
-			}
-			if isSealed(c, nv) { // empty values stay as they are
-				ids, olds, news = append(ids, id), append(olds, old), append(news, nv)
-			}
-		}
-		rows.Close()
-		if err == nil {
-			err = rows.Err()
-		}
+		changes, err := readSecretChanges(ctx, conn, box, c)
 		if err != nil {
 			return total, err
 		}
@@ -409,15 +389,51 @@ func backfillSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, 
 		if c.json {
 			cast = "::jsonb"
 		}
-		for i, id := range ids {
-			res, err := conn.ExecContext(ctx, `UPDATE `+c.table+` SET `+c.col+`=$1`+cast+` WHERE `+c.idCol()+`=$2 AND `+c.col+`::text=$3`, news[i], id, olds[i])
+		for _, change := range changes {
+			res, err := conn.ExecContext(ctx, `UPDATE `+c.table+` SET `+c.col+`=$1`+cast+` WHERE `+c.idCol()+`=$2 AND `+c.col+`::text=$3`, change.sealed, change.id, change.original) //nolint:gosec // Schema identifiers and casts are code-owned, and all row values are bound.
 			if err != nil {
-				return total, fmt.Errorf("backfill %s id=%v: %w", c.aad(), id, err)
+				return total, fmt.Errorf("backfill %s id=%v: %w", c.aad(), change.id, err)
 			}
-			if n, _ := res.RowsAffected(); n > 0 {
+			n, err := res.RowsAffected()
+			if err != nil {
+				return total, err
+			}
+			if n > 0 {
 				total++
 			}
 		}
 	}
 	return total, nil
+}
+
+type secretChange struct {
+	id               any
+	original, sealed string
+}
+
+func readSecretChanges(ctx context.Context, conn *sql.Conn, box *secretBox, c secretColumn) ([]secretChange, error) {
+	var changes []secretChange
+	rows, err := conn.QueryContext(ctx, `SELECT `+c.idCol()+`, `+c.col+`::text FROM `+c.table+` WHERE `+c.col+` IS NOT NULL`+c.rowFilter()) //nolint:gosec // Identifiers and filters come exclusively from the private secretColumns inventory.
+	if err != nil {
+		return nil, err
+	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
+	for rows.Next() {
+		var id any
+		var old string
+		if err := rows.Scan(&id, &old); err != nil {
+			return nil, err
+		}
+		if isSealed(c, old) {
+			continue
+		}
+		nv, serr := box.seal(c, old)
+		if serr != nil {
+			return nil, fmt.Errorf("backfill %s id=%v: %w", c.aad(), id, serr)
+		}
+		if isSealed(c, nv) { // empty values stay as they are
+			changes = append(changes, secretChange{id: id, original: old, sealed: nv})
+		}
+	}
+	return changes, rows.Err()
 }

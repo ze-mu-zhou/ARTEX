@@ -52,7 +52,10 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 	if err := c.Validate(cfg); err != nil {
 		return 0, Permanent(err)
 	}
-	card, kept := feishuCard(m)
+	card, kept, err := feishuCard(m)
+	if err != nil {
+		return 0, fmt.Errorf("build Feishu card: %w", err)
+	}
 	payload := map[string]any{
 		"msg_type": "interactive",
 		"card":     card,
@@ -79,10 +82,10 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 		return 0, fmt.Errorf("failed to parse Feishu response: %w (%s)", err, snippet(raw))
 	}
 	if res.Code != 0 {
-		return 0, Permanent(fmt.Errorf("Feishu returned error %d: %s", res.Code, res.Msg))
+		return 0, Permanent(fmt.Errorf("delivery to Feishu returned error %d: %s", res.Code, res.Msg))
 	}
 	if res.StatusCode != 0 {
-		return 0, Permanent(fmt.Errorf("Feishu returned error %d: %s", res.StatusCode, res.StatusMessage))
+		return 0, Permanent(fmt.Errorf("delivery to Feishu returned error %d: %s", res.StatusCode, res.StatusMessage))
 	}
 	return kept, nil
 }
@@ -135,57 +138,24 @@ const feishuEnvelopeBytes = 113
 // feishuCard builds the interactive card and returns it along with the **number
 // of items actually written**. kept serves the same purpose as in markdownBody:
 // only items that actually made it into the card should be marked as sent.
-func feishuCard(m Message) (map[string]any, int) {
+func feishuCard(m Message) (map[string]any, int, error) {
 	lim := m.limits()
 	// budget is the final truncation backstop for one item's text, the same role
 	// TruncateBytes plays in markdownBody. With the summary or asset limit set to
 	// 0 an item has no other bound, and an oversized card loses the whole message.
 	budget := feishuMaxCardBytes - markdownReservedBytes
+	header := map[string]any{"title": map[string]any{"tag": "plain_text", "content": markdownTitle(m)}}
 	card := map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
-		"header": map[string]any{"title": map[string]any{"tag": "plain_text", "content": markdownTitle(m)}},
+		"header": header,
 	}
 	if len(m.Items) > 0 {
-		card["header"].(map[string]any)["template"] = feishuSeverityTemplate(m.Items[0].Severity)
+		header["template"] = feishuSeverityTemplate(m.Items[0].Severity)
 	}
 	elements := []any{}
 	kept := 0
 	if m.Batch {
-		// digest assembles the elements of a digest card around the lines of its
-		// first n items. The intro must state "the remaining N items will continue
-		// in the next message", and N must come from the number of items that
-		// actually fit.
-		digest := func(n int, lines []any) []any {
-			out := []any{feishuMarkdownDiv(markdownBatchIntro(m, m.Items[:n], len(m.Items)))}
-			out = append(out, lines...)
-			if m.HomeURL != "" {
-				out = append(out, feishuButton("View all on the platform", m.HomeURL))
-			}
-			return out
-		}
-		// Pack whole items (see packItemCount) against the request body as it will
-		// be serialized, not against the text of the lines. Each line is sent as
-		// its own element: about 52 bytes of JSON around the text, plus whatever
-		// the encoding escapes. Counted as text alone, several hundred short lines
-		// left as one request of more than twice the 20 KB limit. The rest of the
-		// body is measured too: it changes with the number of items kept (the
-		// intro) and with the platform link.
-		//
-		// The first item is always kept: otherwise one oversized item would jam
-		// the whole batch in place. Its text is truncated to budget.
-		var lines []any
-		used := 0
-		for i, it := range m.Items {
-			line := feishuMarkdownDiv(TruncateBytes(feishuBatchLine(it, i+1, lim), budget))
-			used += feishuJSONSize(line) + 1 // the element and its separating comma
-			card["elements"] = digest(i+1, nil)
-			if i > 0 && feishuEnvelopeBytes+feishuJSONSize(card)+used > feishuMaxCardBytes {
-				break
-			}
-			lines = append(lines, line)
-		}
-		kept = len(lines)
-		elements = digest(kept, lines)
+		return feishuDigestCard(m, card, budget)
 	} else if len(m.Items) > 0 {
 		kept = 1
 		it := m.Items[0]
@@ -196,13 +166,54 @@ func feishuCard(m Message) (map[string]any, int) {
 	}
 
 	card["elements"] = elements
-	return card, kept
+	return card, kept, nil
 }
 
-// feishuJSONSize returns the number of bytes v takes in the request body.
-func feishuJSONSize(v any) int {
-	raw, _ := json.Marshal(v)
-	return len(raw)
+func feishuDigestCard(m Message, card map[string]any, budget int) (map[string]any, int, error) {
+	lim := m.limits()
+	// digest assembles the elements of a digest card around the lines of its
+	// first n items. The intro must state "the remaining N items will continue
+	// in the next message", and N must come from the number of items that
+	// actually fit.
+	digest := func(n int, lines []any) []any {
+		out := []any{feishuMarkdownDiv(markdownBatchIntro(m, m.Items[:n], len(m.Items)))}
+		out = append(out, lines...)
+		if m.HomeURL != "" {
+			out = append(out, feishuButton("View all on the platform", m.HomeURL))
+		}
+		return out
+	}
+	// Pack whole items (see packItemCount) against the request body as it will
+	// be serialized, not against the text of the lines. Each line is sent as
+	// its own element: about 52 bytes of JSON around the text, plus whatever
+	// the encoding escapes. Counted as text alone, several hundred short lines
+	// left as one request of more than twice the 20 KB limit. The rest of the
+	// body is measured too: it changes with the number of items kept (the
+	// intro) and with the platform link.
+	//
+	// The first item is always kept: otherwise one oversized item would jam
+	// the whole batch in place. Its text is truncated to budget.
+	var lines []any
+	used := 0
+	for i, it := range m.Items {
+		line := feishuMarkdownDiv(TruncateBytes(feishuBatchLine(it, i+1, lim), budget))
+		lineBytes, err := json.Marshal(line)
+		if err != nil {
+			return nil, 0, err
+		}
+		used += len(lineBytes) + 1 // the element and its separating comma
+		card["elements"] = digest(i+1, nil)
+		cardBytes, err := json.Marshal(card)
+		if err != nil {
+			return nil, 0, err
+		}
+		if i > 0 && feishuEnvelopeBytes+len(cardBytes)+used > feishuMaxCardBytes {
+			break
+		}
+		lines = append(lines, line)
+	}
+	card["elements"] = digest(len(lines), lines)
+	return card, len(lines), nil
 }
 
 func feishuMarkdownDiv(content string) map[string]any {
@@ -234,14 +245,14 @@ func feishuItemLines(it Item, lim Limits) string {
 			markdownText(StatusLabel(it.FromStatus), 0), markdownText(StatusLabel(it.ToStatus), 0))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		out += fmt.Sprintf("\n**Type**: %s", markdownText(it.VulnClass, 0))
+		out += "\n**Type**: " + markdownText(it.VulnClass, 0)
 	}
 	if a := assetLine(it.Assets, lim.AssetsShown); a != "" {
-		out += fmt.Sprintf("\n**Assets**: %s", markdownText(a, 0))
+		out += "\n**Assets**: " + markdownText(a, 0)
 	}
 	if it.Summary != "" {
 		if s := markdownText(it.Summary, lim.SummaryRunes); s != "" {
-			out += fmt.Sprintf("\n**Summary**: %s", s)
+			out += "\n**Summary**: " + s
 		}
 	}
 	return out

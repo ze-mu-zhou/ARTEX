@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -21,7 +22,7 @@ func ArchiveEvidenceSnapshots(snapshot *TaskArchiveSnapshot) ([]TrafficEvidenceS
 		return nil, err
 	}
 	for i := range out {
-		if err := out[i].openHeads(); err != nil {
+		if err := openEvidenceHeads(&out[i]); err != nil {
 			return nil, err
 		}
 	}
@@ -29,6 +30,7 @@ func ArchiveEvidenceSnapshots(snapshot *TaskArchiveSnapshot) ([]TrafficEvidenceS
 }
 
 func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
+	ctx := context.Background()
 	snapshots, err := ArchiveEvidenceSnapshots(snapshot)
 	if err != nil {
 		return err
@@ -39,7 +41,7 @@ func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 			return errors.New("duplicate archived evidence snapshot")
 		}
 		allowed[v.ID] = true
-		if err = InsertEvidenceSnapshotTx(tx, v); err != nil {
+		if err := InsertEvidenceSnapshotTx(tx, v); err != nil {
 			return err
 		}
 	}
@@ -55,26 +57,38 @@ func restoreFindingTrafficTx(tx *sql.Tx, snapshot *TaskArchiveSnapshot) error {
 		if !ok {
 			return errors.New("invalid archived evidence finding id")
 		}
-		sid, _ := row["snapshot_id"].(string)
-		role, _ := row["role"].(string)
+		sid := archiveString(row, "snapshot_id")
+		role := archiveString(row, "role")
 		if !allowed[sid] || !ValidTrafficRole(role) {
 			return errors.New("invalid archived evidence binding")
 		}
 		var owned bool
-		if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1 AND task_id=$2)`, fid, snapshot.TaskID).Scan(&owned); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1 AND task_id=$2)`, fid, snapshot.TaskID).Scan(&owned); err != nil {
 			return err
 		}
 		if !owned {
 			return fmt.Errorf("evidence references finding outside archived task: %d", fid)
 		}
 	}
-	if len(rows) > 0 {
-		raw, _ := json.Marshal(rows)
-		if _, err = tx.Exec(`INSERT INTO finding_traffic_bindings SELECT * FROM json_populate_recordset(NULL::finding_traffic_bindings,$1::json)`, string(raw)); err != nil {
-			return err
-		}
-		_, err = tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=NULL WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`)
+	if len(rows) == 0 {
+		return nil
 	}
+	return insertArchivedEvidenceBindings(ctx, tx, rows)
+}
+
+func insertArchivedEvidenceBindings(ctx context.Context, tx *sql.Tx, rows []map[string]any) error {
+	raw, marshalErr := json.Marshal(rows)
+	if marshalErr != nil {
+		return marshalErr
+	}
+	query, err := archiveInsertQuery(ctx, tx, "finding_traffic_bindings", true, false)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, query, string(raw)); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE traffic_evidence_snapshots s SET unreferenced_at=NULL WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`)
 	return err
 }
 

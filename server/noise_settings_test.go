@@ -23,13 +23,13 @@ func TestNoiseProfileSettingHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	clear := func() {
+	reset := func() {
 		if _, err := m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingNoiseProfile); err != nil {
 			t.Error(err)
 		}
 	}
-	clear()
-	defer clear() // before m.Close
+	reset()
+	defer reset() // before m.Close
 
 	// Precedence: no setting -> env; a valid setting wins; an invalid one falls back to env.
 	if p := startupNoiseProfile(m.pg); p.Name != "quiet" {
@@ -98,7 +98,7 @@ func TestNoiseProfileSettingHTTP(t *testing.T) {
 	// The noise endpoint reads the current governor's counters.
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer target.Close()
-	req, _ := http.NewRequest(http.MethodGet, target.URL, nil)
+	req, _ := http.NewRequest(http.MethodGet, target.URL, http.NoBody)
 	resp, err := egress.Current().Transport("noise-test", nil).RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -69,9 +70,9 @@ func jsonEqual(t *testing.T, a, b string) bool {
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
 		return false
 	}
-	ca, _ := json.Marshal(x)
-	cb, _ := json.Marshal(y)
-	return string(ca) == string(cb)
+	ca := mustMarshalJSON(t, x)
+	cb := mustMarshalJSON(t, y)
+	return bytes.Equal(ca, cb)
 }
 
 func TestToolExecSealedAtRest(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -40,7 +41,9 @@ var errSealUnsupported = errors.New("replacing the process environment is not su
 // without its configuration.
 func SealProcessEnv() {
 	if raw, ok := os.LookupEnv(sealFDEnv); ok {
-		os.Unsetenv(sealFDEnv)
+		if err := os.Unsetenv(sealFDEnv); err != nil {
+			log.Fatalf("[env] clear sealed environment descriptor: %v", err)
+		}
 		if err := restoreSealedEnv(raw); err != nil {
 			log.Fatalf("[env] sealed environment handoff failed: %v", err)
 		}
@@ -78,8 +81,7 @@ func restoreSealedEnv(raw string) error {
 	}
 	f := os.NewFile(uintptr(fd), "artex-sealed-env")
 	data, err := io.ReadAll(f)
-	f.Close()
-	if err != nil {
+	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	kvs, err := decodeSealedEnv(data)
@@ -120,7 +122,7 @@ func decodeSealedEnv(b []byte) ([]string, error) {
 		b = b[i+1:]
 		name, _, ok := strings.Cut(entry, "=")
 		if !ok || !isSecretName(name) {
-			return nil, fmt.Errorf("unexpected entry in the sealed environment")
+			return nil, errors.New("unexpected entry in the sealed environment")
 		}
 		kvs = append(kvs, entry)
 	}
@@ -128,12 +130,7 @@ func decodeSealedEnv(b []byte) ([]string, error) {
 }
 
 func isSecretName(name string) bool {
-	for _, k := range secretEnv {
-		if k == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(secretEnv, name)
 }
 
 // withoutSecretEnv returns the environment block without the secret entries.

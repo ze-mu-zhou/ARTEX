@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -32,7 +31,7 @@ func TestOverviewTextBudgetIsFairAndUTF8Safe(t *testing.T) {
 }
 
 func TestCompactFindingIncludesStatus(t *testing.T) {
-	payload, _ := json.Marshal(map[string]any{
+	payload := marshalTestJSON(t, map[string]any{
 		"summary": "SQLi on /search", "vulnclass": "sqli", "severity": "high", "status": "false_positive",
 	})
 	m := compactFinding(&db.Node{ID: 7, State: "confirmed", Payload: payload})
@@ -46,7 +45,7 @@ func TestCompactFindingIncludesStatus(t *testing.T) {
 		t.Fatalf("fields: %#v", m)
 	}
 
-	plain, _ := json.Marshal(map[string]any{"summary": "x"})
+	plain := marshalTestJSON(t, map[string]any{"summary": "x"})
 	m = compactFinding(&db.Node{ID: 8, State: "confirmed", Payload: plain})
 	if _, ok := m["status"]; ok {
 		t.Fatalf("empty payload should omit status: %#v", m)

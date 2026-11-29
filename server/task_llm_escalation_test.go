@@ -6,8 +6,9 @@ import (
 	"iter"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type failingProvider struct{ err error }
@@ -40,9 +41,9 @@ func TestEscalationAdvancesAfterConsecutiveFailures(t *testing.T) {
 	}
 	// first two failures: passthrough, chain untouched
 	for i := 1; i <= 2; i++ {
-		_, _, _, err := completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
+		msg, _, _, err := completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
 		if err == nil || errors.Is(err, err) == false {
-			t.Fatalf("call %d: expected the raw failure", i)
+			t.Fatalf("call %d: expected the raw failure, got %q", i, msg.Text())
 		}
 		if exhaustCalls != 0 {
 			t.Fatalf("call %d: exhaust fired early (%d)", i, exhaustCalls)
@@ -50,9 +51,9 @@ func TestEscalationAdvancesAfterConsecutiveFailures(t *testing.T) {
 	}
 	// third consecutive failure: escalates, advances to profile 8, which itself
 	// fails (streak 1) and returns the raw error
-	_, _, _, err := completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
+	msg, _, _, err := completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
 	if err == nil {
-		t.Fatal("expected the follow-up failure from the next profile")
+		t.Fatalf("expected the follow-up failure from the next profile, got %q", msg.Text())
 	}
 	if exhaustCalls != 1 {
 		t.Fatalf("exhaust calls=%d want 1", exhaustCalls)
@@ -62,16 +63,16 @@ func TestEscalationAdvancesAfterConsecutiveFailures(t *testing.T) {
 	// key is unchanged. One more failure reaches streak 2, and the NEXT one
 	// fires the second escalation, which the fake exhaust answers with a fully
 	// exhausted chain.
-	_, _, _, err = completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
+	msg, _, _, err = completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
 	if err == nil {
-		t.Fatal("expected raw failure at streak 2")
+		t.Fatalf("expected raw failure at streak 2, got %q", msg.Text())
 	}
 	if exhaustCalls != 1 {
 		t.Fatalf("exhaust calls=%d want 1 at streak 2", exhaustCalls)
 	}
-	_, _, _, err = completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
+	msg, _, _, err = completeTaskLLM(context.Background(), "1", llm.CompletionRequest{}, hooks)
 	if !isTaskLLMChainExhausted(err) {
-		t.Fatalf("expected chain-exhausted classification, got %v", err)
+		t.Fatalf("expected chain-exhausted classification, got %q, %v", msg.Text(), err)
 	}
 	if exhaustCalls != 2 {
 		t.Fatalf("exhaust calls=%d want 2", exhaustCalls)

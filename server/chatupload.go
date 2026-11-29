@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -21,8 +22,8 @@ const (
 	// Allow multipart headers and boundaries in addition to the file data.
 	chatUploadMultipartOverhead = 1 << 20 // 1 MiB
 	chatUploadLimitMessage      = "files exceed the 512 MiB upload limit"
-	// maxUploadNameTries bounds the name-1, name-2, … search. A Stat error that
-	// is not "not exist" (a component the filesystem rejects) must stop the
+	// maxUploadNameTries bounds the name-1, name-2, … search. An error
+	// other than a name collision (such as an invalid component) must stop the
 	// search instead of spinning.
 	maxUploadNameTries = 10000
 )
@@ -87,27 +88,46 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer s.engine.decInflight(id)
-		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+		taskID, ok := storedTaskID(w, t.ID)
+		if !ok {
+			return
+		}
 		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
 	} else if sub == "sessions" {
 		base = agent.EnsureSessionDir(s.m.dir, id)
 	}
 	dir := filepath.Join(base, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	rel, err := filepath.Rel(s.m.dir, dir)
+	if err != nil {
+		writeErr(w, 500, safeFSErr(err))
+		return
+	}
+	work, err := os.OpenRoot(s.m.dir)
+	if err != nil {
+		writeErr(w, 500, safeFSErr(err))
+		return
+	}
+	defer closeQuietly(work, "workspace")
+	if err := work.MkdirAll(rel, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
+	uploads, err := work.OpenRoot(rel)
+	if err != nil {
+		writeErr(w, 500, safeFSErr(err))
+		return
+	}
+	defer closeQuietly(uploads, "uploads directory")
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		var sizeErr *http.MaxBytesError
-		if errors.As(err, &sizeErr) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, chatUploadLimitMessage)
 			return
 		}
 		writeErr(w, 400, "failed to parse the upload: "+err.Error())
 		return
 	}
-	defer r.MultipartForm.RemoveAll()
+	defer func() { logIgnoredErr("remove temporary uploads", r.MultipartForm.RemoveAll()) }()
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
 		writeErr(w, 400, "missing upload file (form field file)")
@@ -127,51 +147,52 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := uniqueUploadPath(dir, name)
+		base, err := saveChatAttachment(uploads, name, hdr)
 		if err != nil {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		if err := saveUpload(hdr, dest); err != nil {
-			writeErr(w, 500, "Save failed: "+err.Error())
-			return
-		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: filepath.Join(dir, base)})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-// uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment.
-func uniqueUploadPath(dir, name string) (string, error) {
-	if dest, ok, err := uploadPathFree(filepath.Join(dir, name)); err != nil || ok {
-		return dest, err
-	}
+// createChatUpload reserves a distinct name even when two uploads arrive together.
+func createChatUpload(uploads *os.Root, name string) (*os.File, string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	for i := 1; i <= maxUploadNameTries; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		dest, ok, err := uploadPathFree(cand)
-		if err != nil || ok {
-			return dest, err
+	candidate := name
+	for i := 0; i <= maxUploadNameTries; i++ {
+		if i > 0 {
+			candidate = fmt.Sprintf("%s-%d%s", stem, i, ext)
+		}
+		// The separate execution account needs read access to attachments.
+		f, err := uploads.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			return f, candidate, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
 		}
 	}
-	return "", fmt.Errorf("no free name for upload %q", name)
+	return nil, "", fmt.Errorf("no free name for upload %q", name)
 }
 
-// uploadPathFree reports whether path can be created. ok is false when a file
-// or a symlink (including a dangling one) is already there. Any other Lstat
-// error is returned so the caller stops.
-func uploadPathFree(path string) (dest string, ok bool, err error) {
-	_, err = os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return path, true, nil
-	}
+func saveChatAttachment(uploads *os.Root, name string, hdr *multipart.FileHeader) (string, error) {
+	src, err := hdr.Open()
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
-	return "", false, nil
+	defer closeQuietly(src, "attachment")
+	out, name, err := createChatUpload(uploads, name)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(out, src)
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return "", errors.Join(err, uploads.Remove(name))
+	}
+	return name, nil
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent
@@ -197,7 +218,11 @@ func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) stri
 func userActivityWithAttachments(worker, text string, atts []chatAttachment) db.Activity {
 	a := db.Activity{Worker: worker, Kind: "user", Summary: text}
 	if len(atts) > 0 {
-		blob, _ := json.Marshal(map[string]any{"text": text, "attachments": atts})
+		blob, err := json.Marshal(map[string]any{"text": text, "attachments": atts})
+		if err != nil {
+			logIgnoredErr("encode attachment detail", err)
+			return a
+		}
 		a.Detail = string(blob)
 	}
 	return a

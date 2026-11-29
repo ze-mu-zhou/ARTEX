@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -117,8 +116,8 @@ func TestToolOutputDir(t *testing.T) {
 	if err != nil || len(entries) != 1 || !strings.Contains(spilled, filepath.Join(out, entries[0].Name())) {
 		t.Fatalf("Capture did not spill to %s: %v %v\n%s", out, entries, err, spilled)
 	}
-	raw, _ := json.Marshal(spilled)
-	small, _ := json.Marshal(actool.Capture(&actool.ToolContext{OutputDir: out}, "small output"))
+	raw := marshalTestJSON(t, spilled)
+	small := marshalTestJSON(t, actool.Capture(&actool.ToolContext{OutputDir: out}, "small output"))
 	ctx := context.Background()
 	for _, hooks := range []harness.HookRunner{SpillHooks(inner, task7), SpillHooks(nil, task7)} {
 		shared = nil

@@ -2,6 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -28,5 +30,19 @@ func TestDecodeStrMapJSONNull(t *testing.T) {
 	invalid := decodeStrMap(json.RawMessage(`["not","an","object"]`))
 	if invalid == nil {
 		t.Fatal("invalid JSON must decode to an empty map")
+	}
+}
+
+func TestWriteJSONEncodingFailure(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusCreated, json.RawMessage("{"))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	var response struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Error == "" {
+		t.Fatalf("invalid error response %q", w.Body.String())
 	}
 }

@@ -291,7 +291,12 @@ func TestOpenAskOperatorImageRefusesSwap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := openAskOperatorImage(src, lst)
+	root, err := os.OpenRoot(filepath.Dir(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	f, err := openAskOperatorImage(root, filepath.Base(src), lst)
 	if err != nil {
 		t.Fatalf("unchanged file: %v", err)
 	}
@@ -305,7 +310,7 @@ func TestOpenAskOperatorImageRefusesSwap(t *testing.T) {
 	if err := os.Rename(other, src); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := openAskOperatorImage(src, lst); err == nil {
+	if f, err := openAskOperatorImage(root, filepath.Base(src), lst); err == nil {
 		f.Close()
 		t.Fatal("opened a file that replaced the checked one")
 	}
@@ -317,7 +322,7 @@ func TestOpenAskOperatorImageRefusesSwap(t *testing.T) {
 	if err := os.Symlink(outside, src); err != nil {
 		t.Skipf("no symlink here: %v", err)
 	}
-	if f, err := openAskOperatorImage(src, lst); err == nil {
+	if f, err := openAskOperatorImage(root, filepath.Base(src), lst); err == nil {
 		f.Close()
 		t.Fatal("opened the target of a symlink that replaced the checked file")
 	}
@@ -325,7 +330,7 @@ func TestOpenAskOperatorImageRefusesSwap(t *testing.T) {
 	if lst, err = os.Lstat(src); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := openAskOperatorImage(src, lst); err == nil {
+	if f, err := openAskOperatorImage(root, filepath.Base(src), lst); err == nil {
 		f.Close()
 		t.Fatal("opened a path whose last component is a symlink")
 	}

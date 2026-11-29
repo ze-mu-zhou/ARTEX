@@ -595,7 +595,7 @@ func TestHARExportBinaryNearCapFitsUnderImportLimit(t *testing.T) {
 	respB := src.spill(binBody, "application/octet-stream")
 	reqHead := "GET /big.bin HTTP/1.1\nHost: cap.example\n" + strings.Repeat("X-Pad: 0123456789\n", 10)
 	respHead := "HTTP/1.1 200 OK\nContent-Type: application/octet-stream\n"
-	if err := src.insertExchange("bin-near-cap", 1700000100, "cap.example", "GET", "/big.bin",
+	if err := src.insertExchange(t.Context(), "bin-near-cap", 1700000100, "cap.example", "GET", "/big.bin",
 		"https://cap.example/big.bin", 200, "application/octet-stream", 0, len(binBody), reqHead, storedBody{}, respHead, respB); err != nil {
 		t.Fatal(err)
 	}
@@ -632,9 +632,9 @@ func TestHARExportBinaryNearCapFitsUnderImportLimit(t *testing.T) {
 	if err != nil || imp.Imported != 1 || imp.Failed != 0 || imp.Truncated {
 		t.Fatalf("re-import near-cap binary HAR = (%+v, %v)", imp, err)
 	}
-	_, _, _, gotResp, err := dst.loadFullExchange("bin-near-cap", "")
+	_, _, head, gotResp, err := dst.loadFullExchange(t.Context(), "bin-near-cap", "")
 	if err != nil || !bytes.Equal(gotResp, binBody) {
-		t.Fatalf("near-cap binary round-trip mismatch: len=%d err=%v", len(gotResp), err)
+		t.Fatalf("near-cap binary round-trip mismatch: head=%q len=%d err=%v", head, len(gotResp), err)
 	}
 }
 
@@ -810,7 +810,10 @@ func TestHARImportStripsAndRedactsURLUserinfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(doc)
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(string(raw), "supersecret") || strings.Contains(string(raw), "alice") {
 		t.Fatalf("exported HAR leaked userinfo: %s", string(raw))
 	}

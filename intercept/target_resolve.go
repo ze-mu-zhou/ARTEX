@@ -107,7 +107,7 @@ func (c *resolveCache) lookup(ctx context.Context, host string, fresh bool) (res
 	if f == nil {
 		f = &resolveFlight{done: make(chan struct{})}
 		c.flights[host] = f
-		go c.fly(c.resolver, host, f)
+		go c.fly(context.WithoutCancel(ctx), c.resolver, host, f)
 	}
 	c.mu.Unlock()
 	select {
@@ -120,8 +120,8 @@ func (c *resolveCache) lookup(ctx context.Context, host string, fresh bool) (res
 
 // fly runs the one lookup the waiters of host share. It is not bound to the
 // context of the call that started it: that call leaving must not fail the others.
-func (c *resolveCache) fly(r Resolver, host string, f *resolveFlight) {
-	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
+func (c *resolveCache) fly(parent context.Context, r Resolver, host string, f *resolveFlight) {
+	ctx, cancel := context.WithTimeout(parent, resolveTimeout)
 	defer cancel()
 	addrs, err := r.LookupIPs(ctx, host)
 	switch {
@@ -145,8 +145,7 @@ func (c *resolveCache) fly(r Resolver, host string, f *resolveFlight) {
 
 // lookupError keeps the part of a resolver error that says what went wrong.
 func lookupError(err error) error {
-	var dns *net.DNSError
-	if errors.As(err, &dns) {
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
 		if dns.IsTimeout {
 			return fmt.Errorf("lookup timed out after %s", resolveTimeout)
 		}

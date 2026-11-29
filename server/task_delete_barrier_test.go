@@ -55,7 +55,7 @@ func TestEngineDeleteBarrierRejectsNewTaskOperations(t *testing.T) {
 
 func TestAbortDeletePreservesExistingPause(t *testing.T) {
 	e := NewEngine(nil)
-	e.Pause("42", agent.AbortPausedByUser)
+	e.Pause("42", agent.ErrAbortPausedByUser)
 	if !e.BeginDelete("42") {
 		t.Fatal("delete barrier should be installed")
 	}
@@ -160,7 +160,7 @@ func TestAbortTaskDeleteUsesPersistedPauseAndQueueState(t *testing.T) {
 
 	// An engine-only pause is not authoritative. The committed task is running,
 	// so aborting deletion must clear this stale in-memory barrier.
-	s.engine.Pause(task.ID, agent.AbortPausedByUser)
+	s.engine.Pause(task.ID, agent.ErrAbortPausedByUser)
 	if !s.beginTaskDelete(task.ID) {
 		t.Fatal("install first delete barrier")
 	}
@@ -261,7 +261,7 @@ func TestCancelChatThenWaitTaskQuiescent(t *testing.T) {
 		<-releaseChat
 		s.finishTaskChat("7", chatCancel)
 	}()
-	if !s.cancelTaskChat("7", agent.AbortTaskDeleted) {
+	if !s.cancelTaskChat("7", agent.ErrAbortTaskDeleted) {
 		t.Fatal("expected active chat to be cancelled")
 	}
 	<-cancelObserved
@@ -308,7 +308,7 @@ func TestTaskChatStatusUsesAuthoritativeBusyState(t *testing.T) {
 		chatBusy:   map[string]bool{"7": true},
 		chatCancel: map[string]context.CancelCauseFunc{},
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/7/chat/status", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/7/chat/status", http.NoBody)
 	req.SetPathValue("id", "7")
 	rec := httptest.NewRecorder()
 
@@ -335,7 +335,7 @@ func TestTaskChatUploadRejectsDeleteBarrierBeforeCreatingDirectory(t *testing.T)
 		t.Fatal("delete barrier should be installed")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/chat/upload?scope=task&id=7", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/chat/upload?scope=task&id=7", http.NoBody)
 	rec := httptest.NewRecorder()
 	s.chatUpload(rec, req)
 	if rec.Code != http.StatusConflict {

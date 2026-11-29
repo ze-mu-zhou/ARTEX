@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // scanMaxFileBytes caps the scanner output file read by ingest_scan_output.
@@ -38,10 +40,8 @@ func openScanOutputFromWorkRoot(w *workRoot, path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("path is required")
 	}
-	for _, el := range strings.Split(filepath.ToSlash(path), "/") {
-		if el == ".." {
-			return nil, errors.New("path must not contain ..")
-		}
+	if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
+		return nil, errors.New("path must not contain .. components")
 	}
 	rel, err := w.rel(path)
 	if err != nil {
@@ -75,7 +75,7 @@ func openScanOutputFromWorkRoot(w *workRoot, path string) (*os.File, error) {
 		return nil, err
 	}
 	if err := checkOpened(f); err != nil {
-		f.Close()
+		closeAfterUse(f)
 		return nil, err
 	}
 	st, err := f.Stat()
@@ -86,7 +86,7 @@ func openScanOutputFromWorkRoot(w *workRoot, path string) (*os.File, error) {
 		err = fmt.Errorf("file is %d bytes, over the %d byte cap", st.Size(), scanMaxFileBytes)
 	}
 	if err != nil {
-		f.Close()
+		closeAfterUse(f)
 		return nil, err
 	}
 	return f, nil
@@ -111,7 +111,7 @@ func openScanOutput(root, path string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("working directory: %w", err)
 	}
-	defer r.Close()
+	defer closeAfterUse(r)
 	return openScanOutputFromWorkRoot(&workRoot{Root: r, dir: absRoot}, path)
 }
 
@@ -127,7 +127,7 @@ func openScanOutputInBase(base, dir, path string) (f *os.File, err error) {
 			err = oerr
 			return
 		}
-		defer w.Close()
+		defer closeAfterUse(w)
 		f, err = openScanOutputFromWorkRoot(w, path)
 	})
 	if idErr != nil {
@@ -187,7 +187,7 @@ func (t *ToolSet) runScanIngest(ctx context.Context, in json.RawMessage, tc *act
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
-	defer f.Close()
+	defer closeAfterUse(f)
 	s := newScanIngest()
 	if err := read(io.LimitReader(f, scanMaxFileBytes), s); err != nil {
 		// The parser error can quote the file; it is not returned.
@@ -199,26 +199,15 @@ func (t *ToolSet) runScanIngest(ctx context.Context, in json.RawMessage, tc *act
 		"skipped": s.Skipped, "oversized_lines": s.Oversized, "over_cap": s.OverCap, "truncated": s.Truncated, "notable": s.Notable,
 	}
 	if len(s.Assets) > 0 {
-		raw, _ := json.Marshal(map[string]any{"assets": s.Assets})
+		raw, err := json.Marshal(map[string]any{"assets": s.Assets})
+		if err != nil {
+			return toolFailure("marshal scan assets: " + err.Error())
+		}
 		r, err := t.insertAssets().Call(ctx, raw, nil)
 		if err != nil || r.IsError {
 			return r, err
 		}
-		var res struct {
-			Results []json.RawMessage `json:"results"`
-			Errors  []struct {
-				Error string `json:"error"`
-			} `json:"errors"`
-		}
-		_ = json.Unmarshal([]byte(r.Flatten()), &res)
-		out["assets_written"] = len(res.Results)
-		if len(res.Errors) > 0 {
-			var errs []string
-			for _, e := range res.Errors[:min(len(res.Errors), scanNotableMax)] {
-				errs = append(errs, e.Error)
-			}
-			out["asset_errors"] = map[string]any{"count": len(res.Errors), "first": errs}
-		}
+		addScanAssetCounts(out, r)
 	}
 	written, existing, errs, err := t.recordScanFacts(s.Facts)
 	if err != nil {
@@ -229,6 +218,25 @@ func (t *ToolSet) runScanIngest(ctx context.Context, in json.RawMessage, tc *act
 		out["fact_errors"] = errs
 	}
 	return jsonResult(out)
+}
+
+func addScanAssetCounts(out map[string]any, r actool.Result) {
+	var res struct {
+		Results []json.RawMessage `json:"results"`
+		Errors  []struct {
+			Error string `json:"error"`
+		} `json:"errors"`
+	}
+	logIgnoredErr("decode insert_assets response", json.Unmarshal([]byte(r.Flatten()), &res))
+	out["assets_written"] = len(res.Results)
+	if len(res.Errors) > 0 {
+		first := res.Errors[:min(len(res.Errors), scanNotableMax)]
+		errs := make([]string, 0, len(first))
+		for _, e := range first {
+			errs = append(errs, e.Error)
+		}
+		out["asset_errors"] = map[string]any{"count": len(res.Errors), "first": errs}
+	}
 }
 
 // recordScanFacts writes the facts this exploration does not hold yet: one with

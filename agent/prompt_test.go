@@ -5,6 +5,11 @@ import (
 	"testing"
 )
 
+func workerSystem(proxyAddr, caCert, runDir string) string {
+	staticPart, dynamicHead := workerSystemParts(proxyAddr, caCert, "/data", runDir)
+	return staticPart + dynamicHead
+}
+
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	t.Cleanup(func() { SetPromptOverride(nil) })
 
@@ -51,7 +56,7 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	SetPromptOverride(func(k string) (string, bool) {
 		return "{{if .ProxyAddr}}via proxy {{.ProxyAddr}}{{else}}manual{{end}}", true
 	})
-	recording := workerSystem("127.0.0.1:8080", "/ca.pem", "/data", "/data")
+	recording := workerSystem("127.0.0.1:8080", "/ca.pem", "/data")
 	if !strings.HasPrefix(recording, "via proxy 127.0.0.1:8080") {
 		t.Fatalf("worker proxy branch body: %q", recording)
 	}
@@ -66,14 +71,14 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	}
 	// Egress proxy set but capture OFF (no CA): the ProxyAddr template branch still
 	// renders, but the trafficTool block must NOT — those tools are not registered.
-	egressOnly := workerSystem("127.0.0.1:8080", "", "/data", "/data")
+	egressOnly := workerSystem("127.0.0.1:8080", "", "/data")
 	if !strings.HasPrefix(egressOnly, "via proxy 127.0.0.1:8080") {
 		t.Fatalf("worker egress-only branch body: %q", egressOnly)
 	}
 	if strings.Contains(egressOnly, "traffic_search") {
 		t.Fatalf("worker without recording must NOT inject trafficTool: %q", egressOnly)
 	}
-	noProxy := workerSystem("", "", "/data", "/data")
+	noProxy := workerSystem("", "", "/data")
 	if !strings.HasPrefix(noProxy, "manual") {
 		t.Fatalf("worker no-proxy branch body: %q", noProxy)
 	}

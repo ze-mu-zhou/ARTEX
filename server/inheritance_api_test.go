@@ -19,7 +19,7 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 	// registered FIRST so it runs LAST (LIFO): the DeleteTask cleanups below
 	// then execute while the database is still open instead of racing a closed
 	// one ("sql: database is closed" teardown noise).
-	dir, err := os.MkdirTemp("", "inherited-activity-*")
+	dir, err := os.MkdirTemp("", "inherited-activity-*") //nolint:usetesting // Late background writes require best-effort cleanup.
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +75,7 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	fetchDetail := func(stepID int64) string {
-		req := httptest.NewRequest(http.MethodGet,
-			fmt.Sprintf("/api/exploration/activity/%d?task=%s", stepID, current.ID), nil)
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/exploration/activity/%d?task=%s", stepID, current.ID), http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)

@@ -3,17 +3,19 @@ package server
 import (
 	"context"
 	"iter"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // Target-gate wiring: every platform-owned session starts on a context that
@@ -253,7 +255,7 @@ func (f *targetScopeFixture) mainAgentTurn(t *testing.T, task *Task) scopeProbe 
 	f.s.taskAgents[task.ID] = &taskAgentBundle{main: agent.NewMainAgent(probe, "test-model", f.m.dir, nil, 0, 3)}
 	f.s.taskAgentMu.Unlock()
 	rec := httptest.NewRecorder()
-	f.s.chat(rec, httptest.NewRequest("POST", "/api/chat?task="+task.ID, strings.NewReader(`{"message":"status?"}`)))
+	f.s.chat(rec, httptest.NewRequest(http.MethodPost, "/api/chat?task="+task.ID, strings.NewReader(`{"message":"status?"}`)))
 	if rec.Code != 202 {
 		t.Fatalf("chat status = %d, want 202: %s", rec.Code, rec.Body.String())
 	}
@@ -300,8 +302,9 @@ func (f *targetScopeFixture) conversationTurn(t *testing.T) (scopeProbe, int64) 
 
 // auditedTools lists the tool names in a guard's audit ring.
 func auditedTools(g *guard.Guard) []string {
-	var tools []string
-	for _, e := range g.Audit() {
+	decisions := g.Audit()
+	tools := make([]string, 0, len(decisions))
+	for _, e := range decisions {
 		tools = append(tools, e.Tool)
 	}
 	return tools

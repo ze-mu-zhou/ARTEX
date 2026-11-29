@@ -1,8 +1,9 @@
 package db
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -13,7 +14,7 @@ const restoreURLHost = "restore-userinfo.example"
 func bigintArray(ids ...int64) string {
 	parts := make([]string, len(ids))
 	for i, id := range ids {
-		parts[i] = fmt.Sprint(id)
+		parts[i] = strconv.FormatInt(id, 10)
 	}
 	return "{" + strings.Join(parts, ",") + "}"
 }
@@ -22,7 +23,7 @@ func bigintArray(ids ...int64) string {
 // so the restore tests start from realistic archive JSON.
 func archivedAssetRows(t *testing.T, d *DB, ids ...int64) []map[string]any {
 	t.Helper()
-	raw, _, err := queryArchiveRows(d, `SELECT asset.* FROM assets asset WHERE asset.id = ANY($1::bigint[]) ORDER BY asset.id`, bigintArray(ids...))
+	raw, _, err := queryArchiveRows(d, `SELECT row_to_json(asset)::text FROM assets asset WHERE asset.id = ANY($1::bigint[]) ORDER BY asset.id`, bigintArray(ids...))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +48,7 @@ func restoreArchivedAssets(t *testing.T, d *DB, taskID int64, rows []map[string]
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	mapping, _, err := restoreArchiveAssets(tx, taskID, raw)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +60,7 @@ func restoreArchivedAssets(t *testing.T, d *DB, taskID int64, rows []map[string]
 }
 
 func restoreURLCleanup(d *DB) {
-	d.Exec(`DELETE FROM assets WHERE url LIKE '%` + restoreURLHost + `%' OR domain LIKE '%` + restoreURLHost + `' OR root_domain = '` + restoreURLHost + `' OR ip = '198.51.100.231'`) //nolint:errcheck
+	d.Exec(`DELETE FROM assets WHERE url LIKE '%` + restoreURLHost + `%' OR domain LIKE '%` + restoreURLHost + `' OR root_domain = '` + restoreURLHost + `' OR ip = '198.51.100.231'`)
 }
 
 func countRestoreURLRows(t *testing.T, d *DB, assetType, cleanURL string) int {
@@ -137,9 +138,9 @@ func TestRestoreArchiveAssetsStripsURLUserinfo(t *testing.T) {
 		want := archived[typeName]
 		got := map[string]any{"domain": domain, "root_domain": rootDomain, "port": port, "service_name": serviceName, "method": method}
 		for key, value := range got {
-			gotJSON, _ := json.Marshal(value)
-			wantJSON, _ := json.Marshal(want[key])
-			if string(gotJSON) != string(wantJSON) {
+			gotJSON := mustMarshalJSON(t, value)
+			wantJSON := mustMarshalJSON(t, want[key])
+			if !bytes.Equal(gotJSON, wantJSON) {
 				t.Errorf("%s %s=%s, want archived %s", typeName, key, gotJSON, wantJSON)
 			}
 		}
@@ -272,9 +273,9 @@ func TestRestoreArchiveAssetsLeavesDomainAndIPURLUntouched(t *testing.T) {
 			Scan(&typeName, &domain, &rootDomain, &ip, &gotURL); err != nil {
 			t.Fatal(err)
 		}
-		got, _ := json.Marshal([]any{typeName, domain, rootDomain, ip})
-		wantJSON, _ := json.Marshal(fields)
-		if string(got) != string(wantJSON) {
+		got := mustMarshalJSON(t, []any{typeName, domain, rootDomain, ip})
+		wantJSON := mustMarshalJSON(t, fields)
+		if !bytes.Equal(got, wantJSON) {
 			t.Errorf("asset %d restored as %s, want %s", oldID, got, wantJSON)
 		}
 		if gotURL == nil || *gotURL != oddURL {

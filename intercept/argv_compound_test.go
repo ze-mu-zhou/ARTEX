@@ -1,14 +1,13 @@
 package intercept
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 )
 
 func bashInput(cmd string) []byte {
-	b, _ := json.Marshal(map[string]string{"command": cmd})
+	b := mustMarshal(map[string]string{"command": cmd})
 	return b
 }
 

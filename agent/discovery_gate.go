@@ -157,14 +157,6 @@ type storedDiscoveryCoverage struct {
 	art     DiscoveryArtifact
 }
 
-func isDiscoveryCoverageNode(n *db.Node) (DiscoveryArtifact, bool) {
-	sc, ok := decodeDiscoveryCoverageNode(n)
-	if !ok {
-		return DiscoveryArtifact{}, false
-	}
-	return sc.art, true
-}
-
 func decodeDiscoveryCoverageNode(n *db.Node) (storedDiscoveryCoverage, bool) {
 	if n == nil || n.Kind != db.KindFact {
 		return storedDiscoveryCoverage{}, false
@@ -189,10 +181,6 @@ func decodeDiscoveryCoverageNode(n *db.Node) (storedDiscoveryCoverage, bool) {
 	}, true
 }
 
-func hasCompleteDiscoveryCoverage(ts *db.ExplorationStore) bool {
-	return hasCompleteDiscoveryCoverageForClaim(ts, "")
-}
-
 func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText string) bool {
 	if ts == nil {
 		return false
@@ -213,7 +201,8 @@ func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText str
 
 	claimHosts := extractDiscoveryClaimHosts(claimText)
 	if len(claimHosts) == 0 {
-		desc, goal, _ := ts.Root()
+		desc, goal, rootErr := ts.Root()
+		logIgnoredErr("read exploration root for discovery claim", rootErr)
 		claimHosts = extractDiscoveryClaimHosts(desc + " " + goal)
 	}
 	if len(claimHosts) == 0 {
@@ -260,7 +249,7 @@ func recordDiscoveryCoverageFact(ts *db.ExplorationStore, intentID int64, surfac
 		return 0, err
 	}
 	if intentID > 0 {
-		_ = ts.Link(intentID, db.RelYields, id)
+		logIgnoredErr("link discovery coverage fact", ts.Link(intentID, db.RelYields, id))
 	}
 	return id, nil
 }
@@ -276,7 +265,7 @@ func missingDiscoveryCoverageErrorForClaim(ts *db.ExplorationStore, claimText st
 	hosts := extractDiscoveryClaimHosts(claimText)
 	scopeNote := ""
 	if len(hosts) > 0 {
-		scopeNote = fmt.Sprintf(" matching target host/surface %s", strings.Join(hosts, ", "))
+		scopeNote = " matching target host/surface " + strings.Join(hosts, ", ")
 	}
 	return fmt.Errorf("route space cannot be declared exhausted without a complete record_coverage discovery_artifact%s covering all 5 checks: (a) wordlist_run (e.g. skills/api-recon/wordlists/api.txt, entries_tested >= %d), (b) nested_paths under discovered routes, (c) parameters_tested, (d) method_matrix, (e) static_docs_js_reviewed; a shallow 404 on root nouns is not exhaustive", scopeNote, MinDiscoveryWordlistEntries)
 }

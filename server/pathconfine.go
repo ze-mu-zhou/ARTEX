@@ -12,6 +12,31 @@ import (
 
 var errPathEscape = errors.New("invalid path")
 
+func mkdirExecutorReadable(dir string) error {
+	return os.MkdirAll(dir, 0o755) //nolint:gosec // The separate executor UID must traverse these server-owned parents to reach skills, workspaces, spills and the public CA.
+}
+
+// createSkillManifest reserves a new skill directory before publishing its
+// server-owned, executor-readable manifest. Concurrent creators get ErrExist.
+func createSkillManifest(dir, name, manifest string) error {
+	if err := mkdirExecutorReadable(dir); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(root, "confined directory")
+	if err := root.Mkdir(name, 0o755); err != nil {
+		return err
+	}
+	if err := root.WriteFile(filepath.Join(name, "SKILL.md"), []byte(manifest), 0o644); err != nil {
+		logIgnoredErr("remove directory", root.RemoveAll(name))
+		return err
+	}
+	return nil
+}
+
 // confinedPath holds the canonicalized result of resolving a user-supplied
 // relative path inside a root directory.
 type confinedPath struct {
@@ -19,6 +44,49 @@ type confinedPath struct {
 	realPath  string // resolved target path (deepest existing ancestor resolved + non-existent remainder)
 	entryPath string // resolved parent + final segment (differs from realPath when final segment is a symlink)
 	exists    bool   // whether the target itself exists on disk (and, if a symlink, its target exists)
+}
+
+// openRoot pins the directory for operations on a previously resolved path.
+func (cp confinedPath) openRoot() (*os.Root, string, error) {
+	name, err := filepath.Rel(cp.realRoot, cp.realPath)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(cp.realRoot)
+	return root, name, err
+}
+
+// writeSharedFile creates missing parent directories and preserves the read access
+// needed by processes running under a separate account.
+func (cp confinedPath) writeSharedFile(data []byte) error {
+	root, name, err := cp.openRoot()
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(root, "confined directory")
+	if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		return err
+	}
+	return root.WriteFile(name, data, 0o644)
+}
+
+func (cp confinedPath) mkdirShared() error {
+	root, name, err := cp.openRoot()
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(root, "confined directory")
+	return root.MkdirAll(name, 0o755)
+}
+
+// readFileInRoot reads name relative to dir without following symlinks outside dir.
+func readFileInRoot(dir, name string) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(root, "confined directory")
+	return root.ReadFile(name)
 }
 
 // isWithinRoot reports whether target is equal to or strictly beneath realRoot.
@@ -209,7 +277,10 @@ func resolveSkillFile(skillDir, name, relFile string) (skillExists bool, cp conf
 		return false, confinedPath{}, nil
 	}
 	fi, statErr := os.Stat(dirCP.realPath)
-	if statErr != nil || !fi.IsDir() {
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return false, confinedPath{}, statErr
+	}
+	if fi == nil || !fi.IsDir() {
 		return false, confinedPath{}, nil
 	}
 	fileCP, err := resolveWithinRoot(dirCP.realPath, relFile, false)
@@ -299,21 +370,31 @@ func loadSkillsConfined(dir string) (*skill.Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmp)
+	defer func() { logIgnoredErr("remove staging directory", os.RemoveAll(tmp)) }()
 
+	staging, err := os.OpenRoot(tmp)
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(staging, "staging directory")
 	for _, item := range safe {
-		data, rerr := os.ReadFile(item.sourcePath)
-		if rerr != nil {
+		rel, err := filepath.Rel(realRoot, item.sourcePath)
+		if err != nil {
+			return nil, err
+		}
+		data, err := readFileInRoot(realRoot, rel)
+		if err != nil {
 			continue
 		}
+		name := item.entryName
 		if item.isDir {
-			sub := filepath.Join(tmp, item.entryName)
-			if err := os.MkdirAll(sub, 0o755); err != nil {
-				continue
+			if err := staging.Mkdir(name, 0o700); err != nil {
+				return nil, err
 			}
-			_ = os.WriteFile(filepath.Join(sub, "SKILL.md"), data, 0o600)
-		} else {
-			_ = os.WriteFile(filepath.Join(tmp, item.entryName), data, 0o600)
+			name = filepath.Join(name, "SKILL.md")
+		}
+		if err := staging.WriteFile(name, data, 0o600); err != nil {
+			return nil, err
 		}
 	}
 

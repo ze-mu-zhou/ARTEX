@@ -74,7 +74,11 @@ func TestReportFindingForceRegisterOverridesSuppression(t *testing.T) {
 		DuplicateOfFindingID int64 `json:"duplicate_of_finding_id"`
 		DuplicateOfNodeID    int64 `json:"duplicate_of_finding_node_id"`
 	}
-	payload := text[strings.Index(text, "{"):]
+	start := strings.IndexByte(text, '{')
+	if start < 0 {
+		t.Fatalf("missing JSON object in %q", text)
+	}
+	payload := text[start:]
 	if err := json.Unmarshal([]byte(payload), &ans); err != nil {
 		t.Fatalf("suppression answer is not JSON: %v (%s)", err, text)
 	}

@@ -46,6 +46,11 @@ WHERE COALESCE(task_id,'')=$1 AND COALESCE(conversation_id,0)=$2 AND decision_so
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	var ids []int64
 	for rows.Next() {
 		var id int64
@@ -54,7 +59,9 @@ WHERE COALESCE(task_id,'')=$1 AND COALESCE(conversation_id,0)=$2 AND decision_so
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	out := make([]*db.InterceptDetail, len(ids))
 	for n, id := range ids {
 		if out[n], err = d.GetInterceptDetail(id); err != nil || out[n] == nil || out[n].Audit == nil || len(out[n].Audit.Targets) == 0 {
@@ -180,7 +187,7 @@ func TestExemptionFirstUseLoggedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for n := 0; n < 3; n++ {
+	for range 3 {
 		mustPass(t, "stored exemption", ic, scope, "https://pypi.org/simple/")
 		mustPass(t, "derived exemption", ic, scope, "https://llm.example.net/v1/models")
 	}

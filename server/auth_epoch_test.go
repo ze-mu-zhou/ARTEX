@@ -72,7 +72,7 @@ func TestChangePasswordRevokesOldTokenAndKeepsItWhenSaveFails(t *testing.T) {
 	s.setupToken = "setup-ok"
 	initBody := `{"password":"correct-horse-1","setup_token":"setup-ok"}`
 	w := httptest.NewRecorder()
-	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", strings.NewReader(initBody)))
+	s.authInit(w, httptest.NewRequest(http.MethodPost, "/api/auth/init", strings.NewReader(initBody)))
 	if w.Code != 200 {
 		t.Fatalf("init status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -86,7 +86,7 @@ func TestChangePasswordRevokesOldTokenAndKeepsItWhenSaveFails(t *testing.T) {
 		t.Fatal("token from init was rejected")
 	}
 
-	change := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(`{"old_password":"correct-horse-1","new_password":"correct-horse-2"}`))
+	change := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"correct-horse-1","new_password":"correct-horse-2"}`))
 	change.Header.Set("Authorization", "Bearer "+issued.Token)
 	w = httptest.NewRecorder()
 	s.authChangePassword(w, change)
@@ -98,7 +98,7 @@ func TestChangePasswordRevokesOldTokenAndKeepsItWhenSaveFails(t *testing.T) {
 	}
 
 	w = httptest.NewRecorder()
-	s.authLogin(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`)))
+	s.authLogin(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`)))
 	if w.Code != 200 {
 		t.Fatalf("login status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -124,7 +124,7 @@ func TestChangePasswordRevokesOldTokenAndKeepsItWhenSaveFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := s.pwdVersion.Load()
-	fail := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(`{"old_password":"correct-horse-2","new_password":"correct-horse-3"}`))
+	fail := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"correct-horse-2","new_password":"correct-horse-3"}`))
 	fail.Header.Set("Authorization", "Bearer "+logged.Token)
 	w = httptest.NewRecorder()
 	s.authChangePassword(w, fail)
@@ -138,12 +138,12 @@ func TestChangePasswordRevokesOldTokenAndKeepsItWhenSaveFails(t *testing.T) {
 		t.Fatal("a failed save revoked the current token")
 	}
 	w = httptest.NewRecorder()
-	s.authLogin(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`)))
+	s.authLogin(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`)))
 	if w.Code != 200 {
 		t.Fatalf("old password after a failed save: status=%d body=%s", w.Code, w.Body.String())
 	}
 	w = httptest.NewRecorder()
-	s.authLogin(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-3"}`)))
+	s.authLogin(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-3"}`)))
 	if w.Code == 200 {
 		t.Fatal("new password was stored even though the version write failed")
 	}
@@ -177,7 +177,7 @@ func TestUnreadablePasswordVersionRejectsSessions(t *testing.T) {
 		t.Fatal("accepted a token while the password version was unreadable")
 	}
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(`{"old_password":"correct-horse-1","new_password":"correct-horse-2"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"correct-horse-1","new_password":"correct-horse-2"}`))
 	req.Header.Set("Authorization", "Bearer "+tok)
 	s.authChangePassword(w, req)
 	if w.Code != 401 {
@@ -206,7 +206,7 @@ func TestLoginRereadsPasswordVersionWhenUnreadable(t *testing.T) {
 	})
 	s.setupToken = "setup-ok"
 	w := httptest.NewRecorder()
-	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", strings.NewReader(`{"password":"correct-horse-1","setup_token":"setup-ok"}`)))
+	s.authInit(w, httptest.NewRequest(http.MethodPost, "/api/auth/init", strings.NewReader(`{"password":"correct-horse-1","setup_token":"setup-ok"}`)))
 	if w.Code != 200 {
 		t.Fatalf("init status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -219,7 +219,7 @@ func TestLoginRereadsPasswordVersionWhenUnreadable(t *testing.T) {
 		t.Fatalf("state=%d want unreadable", s.pwdState.Load())
 	}
 	w = httptest.NewRecorder()
-	s.authLogin(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`)))
+	s.authLogin(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`)))
 	if w.Code != 503 {
 		t.Fatalf("login while unreadable: status=%d want 503 body=%s", w.Code, w.Body.String())
 	}
@@ -231,7 +231,7 @@ func TestLoginRereadsPasswordVersionWhenUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = httptest.NewRecorder()
-	s.authLogin(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`)))
+	s.authLogin(w, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`)))
 	if w.Code != 200 {
 		t.Fatalf("login after the version can be read: status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -309,13 +309,14 @@ func TestStreamLogsStopsWhenPasswordVersionChanges(t *testing.T) {
 }
 
 func requestWithToken(method, target, token string) *http.Request {
-	r := httptest.NewRequest(method, target, nil)
+	r := httptest.NewRequest(method, target, http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+token)
 	return r
 }
 
 type flushNotify struct {
 	http.ResponseWriter
+
 	notify func()
 }
 

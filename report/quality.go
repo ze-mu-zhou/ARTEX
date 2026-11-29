@@ -170,13 +170,9 @@ func staleReportNotice(stale bool) string {
 const reportMaxReportBytes = 8 << 10
 
 // detailedReport renders the reporter-written body (overview / impact /
-// reproduction / evidence / fix), capped, for the task report. heading lets the
-// caller keep the document's own structure: the task report uses a bold label
-// (it is one block among many findings), the single-finding export uses an H2 so
-// the body stays a section like its siblings. Nothing is rendered when the body
-// was never written.
-func detailedReport(body, heading string) string {
-	return detailedReportLimit(body, heading, reportMaxReportBytes)
+// reproduction / evidence / fix), capped, for the task report.
+func detailedReport(body string) string {
+	return detailedReportLimit(body, "**Detailed report:**", reportMaxReportBytes)
 }
 
 // detailedReportFull renders the same body uncapped. The findings export is the
@@ -192,7 +188,7 @@ func detailedReportLimit(body, heading string, limit int) string {
 	}
 	if limit > 0 && len(s) > limit {
 		cut := s[:limit]
-		for len(cut) > 0 && !utf8.ValidString(cut) {
+		for cut != "" && !utf8.ValidString(cut) {
 			cut = cut[:len(cut)-1] // never split a rune
 		}
 		cut = strings.TrimSpace(cut)
@@ -215,7 +211,7 @@ func detailedReportLimit(body, heading string, limit int) string {
 // closing fence both count, which is exactly what a Markdown renderer pairs up.
 func unbalancedFence(s string) bool {
 	fences := 0
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
 			fences++
 		}

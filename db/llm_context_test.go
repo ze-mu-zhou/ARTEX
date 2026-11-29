@@ -195,7 +195,7 @@ func TestLLMContextRepresentativeFixtureReport(t *testing.T) {
 	// Representative byte sizes modeled from ARTEX's actual plannerSystem (~12 KiB),
 	// workerSystem (~11 KiB), tool schemas (~8-10 KiB for 12-16 tools), and real
 	// multi-turn exploration trajectories (token estimate ~3.8 bytes/token).
-	var fixture []LLMContext
+	fixture := make([]LLMContext, 0, 30)
 
 	// 5 planner rounds: ~12.5 KiB static system (includes {{.Now}} so cross-round cache misses
 	// on first turn of each round), ~9.2 KiB tools (14 tools), situational graph overview growing

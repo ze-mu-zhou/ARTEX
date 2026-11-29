@@ -140,13 +140,16 @@ func compileHookDef(def HookDef) (*compiledHook, error) {
 	if ver <= 0 {
 		ver = 1
 	}
-	snap, _ := json.Marshal(map[string]any{
+	snap, err := json.Marshal(map[string]any{
 		"kind":    rewrite.SourceKindHook,
 		"id":      def.ID,
 		"name":    def.Name,
 		"version": ver,
 		"sha256":  sha,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("encode hook audit snapshot: %w", err)
+	}
 	return &compiledHook{
 		id: def.ID, name: def.Name, phase: def.Phase, priority: def.Priority,
 		version: ver, snapshot: string(snap), matchers: cm, prog: prog,

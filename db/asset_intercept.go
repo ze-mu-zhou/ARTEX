@@ -1,6 +1,9 @@
 package db
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // AssetInterceptRule is one row of asset_intercept_rules — a global asset
 // blocklist entry. Unlike intercept_rules (which matches tool name / input),
@@ -22,7 +25,7 @@ type AssetInterceptRule struct {
 
 const assetInterceptRuleCols = `id, enabled, kind, pattern, note, builtin, created_at, updated_at`
 
-func scanAssetInterceptRule(row interface{ Scan(...any) error }) (AssetInterceptRule, error) {
+func scanAssetInterceptRule(row rowScanner) (AssetInterceptRule, error) {
 	var r AssetInterceptRule
 	err := row.Scan(&r.ID, &r.Enabled, &r.Kind, &r.Pattern, &r.Note, &r.Builtin, &r.CreatedAt, &r.UpdatedAt)
 	return r, err
@@ -30,11 +33,11 @@ func scanAssetInterceptRule(row interface{ Scan(...any) error }) (AssetIntercept
 
 // ListAssetInterceptRules returns all rules, built-ins first then newest first.
 func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
-	rows, err := d.Query(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+assetInterceptRuleCols+` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []AssetInterceptRule
 	for rows.Next() {
 		r, err := scanAssetInterceptRule(rows)
@@ -48,7 +51,7 @@ func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 
 // CreateAssetInterceptRule inserts a new user rule (builtin is always false here).
 func (d *DB) CreateAssetInterceptRule(kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	row := d.QueryRow(`
+	row := d.QueryRowContext(context.Background(), `
 INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
 VALUES ($1, $2, $3, $4, false)
 RETURNING `+assetInterceptRuleCols,
@@ -58,7 +61,7 @@ RETURNING `+assetInterceptRuleCols,
 
 // UpdateAssetInterceptRule replaces the editable fields of an existing rule.
 func (d *DB) UpdateAssetInterceptRule(id int64, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	row := d.QueryRow(`
+	row := d.QueryRowContext(context.Background(), `
 UPDATE asset_intercept_rules
    SET enabled=$2, kind=$3, pattern=$4, note=$5
 WHERE id=$1
@@ -69,12 +72,12 @@ RETURNING `+assetInterceptRuleCols,
 
 // DeleteAssetInterceptRule removes a rule (built-in rules are deletable too).
 func (d *DB) DeleteAssetInterceptRule(id int64) error {
-	_, err := d.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, id)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM asset_intercept_rules WHERE id=$1`, id)
 	return err
 }
 
 // ToggleAssetInterceptRule flips the enabled state of a rule.
 func (d *DB) ToggleAssetInterceptRule(id int64, enabled bool) error {
-	_, err := d.Exec(`UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
+	_, err := d.ExecContext(context.Background(), `UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
 	return err
 }

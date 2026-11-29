@@ -3,7 +3,9 @@ package intercept
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -42,7 +44,7 @@ type targetStore interface {
 	// Exemptions returns the stored exemption list and its digest.
 	Exemptions() ([]db.TargetExemption, string, error)
 	// LogDecision records an outcome no human took.
-	LogDecision(db.TargetDecision) error
+	LogDecision(decision db.TargetDecision) error
 }
 
 type dbTargetStore struct{ d *db.DB }
@@ -97,14 +99,13 @@ func (i *Interceptor) CheckTargets(ctx context.Context, scope TargetScope, toolN
 	if len(declared.targets) == 0 {
 		return nil, TargetResult{}
 	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: declared.urls}
-	return c.run(declared.targets)
+	c := &targetCheck{i: i, scope: scope, tool: toolName, input: input, urls: declared.urls}
+	return c.run(ctx, declared.targets)
 }
 
 // targetCheck is one run of the gate decision.
 type targetCheck struct {
 	i     *Interceptor
-	ctx   context.Context
 	scope TargetScope
 	ref   db.TargetScopeRef
 	tool  string
@@ -130,6 +131,7 @@ const (
 // checkedTarget is one target of the call and what the gate learned about it.
 type checkedTarget struct {
 	Target
+
 	ips        []string // resolved addresses; the literal itself for an IP or a CIDR
 	resolver   string
 	resolvedAt time.Time
@@ -147,7 +149,7 @@ func (t *checkedTarget) audit(outcome string) db.InterceptTarget {
 		Resolver: t.resolver, ResolvedAt: t.resolvedAt, Outcome: outcome, ExemptVoid: t.exemptVoid}
 }
 
-func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
+func (c *targetCheck) run(ctx context.Context, targets []Target) ([]TargetRequest, TargetResult) {
 	i := c.i
 	var err error
 	if c.ref, err = c.scope.ref(); err != nil {
@@ -156,13 +158,20 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	first := &checkedTarget{Target: targets[0]}
 	rules, err := i.targets.BlockRules(c.ref)
 	if err != nil {
-		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the asset rules could not be read: "+err.Error())
+		return nil, c.deny(ctx, TargetGateUnavailable, "gate_unavailable", first, "the asset rules could not be read: "+err.Error())
 	}
 	ex, err := i.loadExemptions()
 	if err != nil {
-		return c.block(TargetGateUnavailable, "gate_unavailable", first, "the exemption list could not be read: "+err.Error())
+		return nil, c.deny(ctx, TargetGateUnavailable, "gate_unavailable", first, "the exemption list could not be read: "+err.Error())
 	}
 
+	if res := c.checkBlockRules(ctx, targets, rules, ex); res.Code != "" {
+		return nil, res
+	}
+	return c.checkPins(ctx, rules, ex)
+}
+
+func (c *targetCheck) checkBlockRules(ctx context.Context, targets []Target, rules []db.AssetInterceptRule, ex exemptions) TargetResult {
 	// Block rules come first, and an exempt or pinned host that matches one is
 	// blocked. They are matched on what the call declares before anything is
 	// resolved: a hit there costs no lookup, for any target of the call.
@@ -178,7 +187,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		if t, ok := NormalizeTarget(u); ok {
 			ct.Target = t
 		}
-		return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", u, rule.Reason()))
+		return c.deny(ctx, TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", u, rule.Reason()))
 	}
 	// Then the declared form of every target: the name as written, the IP
 	// literal, the range.
@@ -191,21 +200,26 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			ct.ips, ct.resolver, ct.resolvedAt = []string{t.Host}, literalResolver, time.Now().UTC()
 		}
 		if rule, hit := blockRule(rules, ct); hit {
-			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason()))
+			return c.deny(ctx, TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason()))
 		}
 	}
 	// Only then are the names resolved, and the rules matched on the addresses.
 	// A name the configuration exempts is never resolved.
-	for _, ct := range checked {
+	for _, ct := range c.checked {
 		if ct.Kind != TargetDomain || ex.derived[db.TargetKey(ct.Host, ct.Port)] {
 			continue
 		}
-		c.resolve(ct, c.fresh)
+		c.resolve(ctx, ct, c.fresh)
 		if rule, hit := blockRule(rules, ct); hit {
-			return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
+			return c.deny(ctx, TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
 		}
 	}
 
+	return TargetResult{}
+}
+
+func (c *targetCheck) usesProxy() bool {
+	i := c.i
 	i.mu.RLock()
 	proxied := i.upstreamProxy
 	toolProxy := i.toolProxy
@@ -214,77 +228,37 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	// is name-only for this call, whatever the pin row says: the proxy can be
 	// turned on after a pin was approved. The recording proxy, the global egress
 	// proxy and a custom tool's own proxy all count.
-	nameOnly := (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool))
+	return (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool))
+}
 
+func (c *targetCheck) checkPins(ctx context.Context, rules []db.AssetInterceptRule, ex exemptions) ([]TargetRequest, TargetResult) {
+	nameOnly := c.usesProxy()
 	var unpinned []TargetRequest
 	var uses []func()
-	for _, ct := range checked {
-		key := db.TargetKey(ct.Host, ct.Port)
-		if ex.derived[key] {
-			ct.cover = coverDerived
-			uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
+	for _, ct := range c.checked {
+		if ex.covers(ct) {
+			uses = append(uses, func() { c.exemptUsed(ctx, ct, ex.digest) })
 			continue
 		}
-		if ex.stored[key] {
-			if exemptionHolds(ct) {
-				ct.cover = coverStored
-				uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
-				continue
-			}
-			// A void exemption is not a block: the target goes on like any other.
-			ct.exemptVoid = true
-		}
-		if ct.err != nil {
-			return c.block(TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
-		}
-		pins, err := i.targets.ActivePins(c.ref, ct.Host, ct.Port)
-		if err != nil {
-			return c.block(TargetGateUnavailable, "gate_unavailable", ct, "the pins could not be read: "+err.Error())
-		}
-		pin := coveringPin(pins, ct.ips, nameOnly)
-		if pin == nil && ct.Kind == TargetDomain && !c.fresh {
-			// A request is about to be raised: the addresses a human reads and
-			// pins are resolved now, never taken from the cache. A fresh run
-			// already has them.
-			if c.resolve(ct, true); ct.err != nil {
-				return c.block(TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
-			}
-			if rule, hit := blockRule(rules, ct); hit {
-				return c.block(TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
-			}
-			pin = coveringPin(pins, ct.ips, nameOnly)
+		pins, pin, result := c.checkTargetPin(ctx, ct, rules, nameOnly)
+		if result.Code != "" {
+			return nil, result
 		}
 		if pin != nil {
 			ct.cover = coverPin
 			if nameOnly || pin.NameOnlyEffective {
 				ct.cover = coverNameOnly
 			}
-			uses = append(uses, func() { c.pinUsed(ct, pin, nameOnly) })
+			uses = append(uses, func() { c.pinUsed(ctx, ct, pin, nameOnly) })
 			continue
 		}
-		req := TargetRequest{Host: ct.Host, Port: ct.Port, Kind: ct.Kind, ResolvedIPs: ct.ips,
-			Resolver: ct.resolver, ResolvedAt: ct.resolvedAt, Reason: "no_pin", ExemptVoid: ct.exemptVoid}
-		if len(pins) > 0 {
-			// The request is raised on the key of the pin that exists (the one on
-			// the exact port when both exist), so that an approval extends that pin.
-			req.Port, req.Reason, req.Pin = pins[0].Port, "new_ip", pins[0]
-		}
+		req := ct.pinRequest(pins)
 		if !hasRequest(unpinned, req) {
 			unpinned = append(unpinned, req)
 		}
 	}
 	if len(unpinned) > maxUnpinnedTargets {
-		names := make([]string, len(unpinned))
-		audit := make([]db.InterceptTarget, len(unpinned))
-		for n, r := range unpinned {
-			names[n] = targetName(r)
-			audit[n] = db.InterceptTarget{Host: r.Host, Port: r.Port, Kind: r.Kind, ResolvedIPs: r.ResolvedIPs,
-				Resolver: r.Resolver, ResolvedAt: r.ResolvedAt, Reason: r.Reason, Outcome: "too_many"}
-		}
-		reason := fmt.Sprintf("this call names %d targets that are not approved (%s); at most %d are requested per call",
-			len(unpinned), strings.Join(names, ", "), maxUnpinnedTargets)
-		c.log("denied", TargetTooMany+": "+reason, "", audit...)
-		return nil, TargetResult{Code: TargetTooMany, Host: unpinned[0].Host, Port: unpinned[0].Port, Reason: reason}
+		return nil, c.tooManyTargets(ctx, unpinned)
 	}
 	if len(unpinned) == 0 {
 		// The call passes: record what let it pass, once per process.
@@ -295,10 +269,77 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	return unpinned, TargetResult{}
 }
 
+func (c *targetCheck) tooManyTargets(ctx context.Context, unpinned []TargetRequest) TargetResult {
+	names := make([]string, len(unpinned))
+	audit := make([]db.InterceptTarget, len(unpinned))
+	for n, r := range unpinned {
+		names[n] = targetName(r)
+		audit[n] = db.InterceptTarget{Host: r.Host, Port: r.Port, Kind: r.Kind, ResolvedIPs: r.ResolvedIPs,
+			Resolver: r.Resolver, ResolvedAt: r.ResolvedAt, Reason: r.Reason, Outcome: "too_many"}
+	}
+	reason := fmt.Sprintf("this call names %d targets that are not approved (%s); at most %d are requested per call",
+		len(unpinned), strings.Join(names, ", "), maxUnpinnedTargets)
+	c.log(ctx, "denied", TargetTooMany+": "+reason, "", audit...)
+	return TargetResult{Code: TargetTooMany, Host: unpinned[0].Host, Port: unpinned[0].Port, Reason: reason}
+}
+
+func (ex exemptions) covers(ct *checkedTarget) bool {
+	key := db.TargetKey(ct.Host, ct.Port)
+	if ex.derived[key] {
+		ct.cover = coverDerived
+		return true
+	}
+	if !ex.stored[key] {
+		return false
+	}
+	if exemptionHolds(ct) {
+		ct.cover = coverStored
+		return true
+	}
+	ct.exemptVoid = true
+	return false
+}
+
+func (c *targetCheck) checkTargetPin(ctx context.Context, ct *checkedTarget, rules []db.AssetInterceptRule, nameOnly bool) ([]*db.TargetPin, *db.TargetPin, TargetResult) {
+	if ct.err != nil {
+		return nil, nil, c.deny(ctx, TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
+	}
+	pins, err := c.i.targets.ActivePins(c.ref, ct.Host, ct.Port)
+	if err != nil {
+		return nil, nil, c.deny(ctx, TargetGateUnavailable, "gate_unavailable", ct, "the pins could not be read: "+err.Error())
+	}
+	pin := coveringPin(pins, ct.ips, nameOnly)
+	if pin == nil && ct.Kind == TargetDomain && !c.fresh {
+		// A request is about to be raised: the addresses a human reads and
+		// pins are resolved now, never taken from the cache. A fresh run
+		// already has them.
+		c.resolve(ctx, ct, true)
+		if ct.err != nil {
+			return nil, nil, c.deny(ctx, TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
+		}
+		if rule, hit := blockRule(rules, ct); hit {
+			return nil, nil, c.deny(ctx, TargetRuleBlocked, "rule_blocked", ct, fmt.Sprintf("%s is blocked by an asset rule. %s", ct.Target, rule.Reason()))
+		}
+		pin = coveringPin(pins, ct.ips, nameOnly)
+	}
+	return pins, pin, TargetResult{}
+}
+
+func (t *checkedTarget) pinRequest(pins []*db.TargetPin) TargetRequest {
+	req := TargetRequest{Host: t.Host, Port: t.Port, Kind: t.Kind, ResolvedIPs: t.ips,
+		Resolver: t.resolver, ResolvedAt: t.resolvedAt, Reason: "no_pin", ExemptVoid: t.exemptVoid}
+	if len(pins) > 0 {
+		// The request is raised on the key of the pin that exists (the one on
+		// the exact port when both exist), so that an approval extends that pin.
+		req.Port, req.Reason, req.Pin = pins[0].Port, "new_ip", pins[0]
+	}
+	return req
+}
+
 // resolve fills the addresses of a name. fresh skips the cache.
-func (c *targetCheck) resolve(ct *checkedTarget, fresh bool) {
+func (c *targetCheck) resolve(ctx context.Context, ct *checkedTarget, fresh bool) {
 	ct.resolver = c.i.resolve.name()
-	res, err := c.i.resolve.lookup(c.ctx, ct.Host, fresh)
+	res, err := c.i.resolve.lookup(ctx, ct.Host, fresh)
 	ct.ips, ct.resolvedAt, ct.err = res.ips, res.at, err
 }
 
@@ -311,20 +352,20 @@ func (c *targetCheck) resolveFailure(ct *checkedTarget) string {
 	return reason
 }
 
-// block logs a blocked call as a decided row and returns the block.
-func (c *targetCheck) block(code, outcome string, ct *checkedTarget, reason string) ([]TargetRequest, TargetResult) {
-	c.log("denied", code+": "+reason, "", ct.audit(outcome))
-	return nil, TargetResult{Code: code, Host: ct.Host, Port: ct.Port, Reason: reason}
+// deny logs a blocked call as a decided row and returns the block.
+func (c *targetCheck) deny(ctx context.Context, code, outcome string, ct *checkedTarget, reason string) TargetResult {
+	c.log(ctx, "denied", code+": "+reason, "", ct.audit(outcome))
+	return TargetResult{Code: code, Host: ct.Host, Port: ct.Port, Reason: reason}
 }
 
 // log writes one decided row of the gate. Best effort: a failed write never
 // changes the outcome of the call.
-func (c *targetCheck) log(status, reason, configDigest string, targets ...db.InterceptTarget) {
+func (c *targetCheck) log(ctx context.Context, status, reason, configDigest string, targets ...db.InterceptTarget) {
 	action := "deny"
 	if status == "allowed" {
 		action = "allow"
 	}
-	audit := auditFor(c.ctx, Decision{Action: action, Message: reason, ConfigDigest: configDigest}, c.input, status)
+	audit := auditFor(ctx, Decision{Action: action, Message: reason, ConfigDigest: configDigest}, c.input, status)
 	if status == "allowed" {
 		// The row records that a pin or an exemption was used, not this one call.
 		audit.ExecutionStatus = "unknown"
@@ -333,32 +374,34 @@ func (c *targetCheck) log(status, reason, configDigest string, targets ...db.Int
 		targets[n].RedirectFrom = c.redirectFrom
 	}
 	audit.Targets = targets
-	_, agentName := taskInfoFromCtx(c.ctx)
-	_ = c.i.targets.LogDecision(db.TargetDecision{Scope: c.ref, AgentName: agentName, ToolName: c.tool,
-		ToolInput: c.input, Status: status, Reason: reason, Audit: audit})
+	_, agentName := taskInfoFromCtx(ctx)
+	if err := c.i.targets.LogDecision(db.TargetDecision{Scope: c.ref, AgentName: agentName, ToolName: c.tool,
+		ToolInput: c.input, Status: status, Reason: reason, Audit: audit}); err != nil {
+		slog.Error("record target decision", "status", status, "err", err)
+	}
 }
 
 // exemptUsed logs the first call of this process that passes through an
 // exemption, per scope, host, port and list digest.
-func (c *targetCheck) exemptUsed(ct *checkedTarget, digest string) {
+func (c *targetCheck) exemptUsed(ctx context.Context, ct *checkedTarget, digest string) {
 	key := "exempt|" + c.scope.scopeName() + "|" + db.TargetKey(ct.Host, ct.Port) + "|" + digest
 	if _, seen := c.i.firstUse.LoadOrStore(key, true); seen {
 		return
 	}
-	c.log("allowed", fmt.Sprintf("Target %s is exempt from target approval for %s.", ct.Target, c.scope.scopeName()),
+	c.log(ctx, "allowed", fmt.Sprintf("Target %s is exempt from target approval for %s.", ct.Target, c.scope.scopeName()),
 		digest, ct.audit("exempt"))
 }
 
 // pinUsed logs the first call of this process that a pin version covers.
 // nameOnly is whether the upstream proxy made every pin name-only for the call:
 // the row records the effective state, not only the pin's mark.
-func (c *targetCheck) pinUsed(ct *checkedTarget, pin *db.TargetPin, nameOnly bool) {
+func (c *targetCheck) pinUsed(ctx context.Context, ct *checkedTarget, pin *db.TargetPin, nameOnly bool) {
 	if _, seen := c.i.firstUse.LoadOrStore(fmt.Sprintf("pin|%d", pin.ID), true); seen {
 		return
 	}
 	t := ct.audit("pin_match")
 	t.PinID, t.PinVersion, t.PinnedIPs, t.NameOnlyEffective = pin.ID, pin.Version, pin.PinnedIPs, pin.NameOnlyEffective || nameOnly
-	c.log("allowed", fmt.Sprintf("Target %s is covered by pin v%d of %s.", ct.Target, pin.Version, c.scope.scopeName()), "", t)
+	c.log(ctx, "allowed", fmt.Sprintf("Target %s is covered by pin v%d of %s.", ct.Target, pin.Version, c.scope.scopeName()), "", t)
 }
 
 // blockRule matches the asset block rules against a target: its name, and its
@@ -390,12 +433,7 @@ func exemptionHolds(ct *checkedTarget) bool {
 	if ct.Kind != TargetDomain || ct.err != nil || len(ct.ips) == 0 {
 		return false
 	}
-	for _, ip := range ct.ips {
-		if voidsExemption(ip) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(ct.ips, voidsExemption)
 }
 
 // coveringPin returns the pin that covers the resolved addresses: the first

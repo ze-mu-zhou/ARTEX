@@ -3,8 +3,6 @@ package db
 import (
 	"context"
 	"testing"
-
-	"github.com/Autumn-27/artex/notify"
 )
 
 // A model can write the severity of report_finding as "High" or " critical ".
@@ -13,7 +11,7 @@ import (
 func TestRecordFindingStoresCanonicalSeverity(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"min_severity":"high"}`)
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{"min_severity":"high"}`)
 
 	tk, err := d.CreateTask("severity case test", "goal", nil, 0, 0)
 	if err != nil {

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -90,12 +91,12 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 // deliberately limited to paused tasks; reruns and finding follow-ups use
 // admitTask directly when they need to revive a terminal task.
 func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, error) {
-	return s.applyTaskControlWithCause(t, action, agent.AbortPausedByUser)
+	return s.applyTaskControlWithCause(t, action, agent.ErrAbortPausedByUser)
 }
 
 func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause error) (taskControlResult, error) {
 	if t == nil {
-		return taskControlResult{}, fmt.Errorf("task not found")
+		return taskControlResult{}, errors.New("task not found")
 	}
 	out := taskControlResult{ID: t.ID}
 	switch action {
@@ -104,23 +105,23 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		defer s.concMu.Unlock()
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
-			return out, fmt.Errorf("task is being deleted, control unavailable")
+			return out, errors.New("task is being deleted, control unavailable")
 		}
 		if !s.engine.beginTaskOperation(t.ID) {
-			return out, fmt.Errorf("task is being deleted, control unavailable")
+			return out, errors.New("task is being deleted, control unavailable")
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("cannot pause a task in a terminal state")
+			return out, errors.New("cannot pause a task in a terminal state")
 		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf("task is already paused")
+			return out, errors.New("task is already paused")
 		}
 		wasQueued := lifecycle.Queued
 		wasEnginePaused := s.engine.IsPaused(t.ID)
 		if pauseCause == nil {
-			pauseCause = agent.AbortPausedByUser
+			pauseCause = agent.ErrAbortPausedByUser
 		}
 		s.engine.Pause(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
@@ -132,7 +133,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		// Main Agent is independently cancellable. Only cancel its current turn
 		// after the persistent pause commits, so a failed control request is fully
 		// compensated and does not lose an otherwise valid conversation turn.
-		s.cancelTaskChat(t.ID, agent.AbortChatPausedWithTask)
+		s.cancelTaskChat(t.ID, agent.ErrAbortChatPausedWithTask)
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
@@ -143,7 +144,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
 	default:
-		return out, fmt.Errorf("action must be pause|resume")
+		return out, errors.New("action must be pause|resume")
 	}
 	slog.Info("[task] task state changed", "task_id", t.ID, "action", map[string]string{"pause": "paused", "resume": "resumed"}[action])
 	return out, nil
@@ -171,21 +172,21 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 	}
 	if node == nil {
 		if inherited, sourceErr := t.Store.GetNodeWithSources(iid); sourceErr == nil && inherited != nil && inherited.Inherited {
-			return out, fmt.Errorf("inherited intents are read-only and cannot be controlled")
+			return out, errors.New("inherited intents are read-only and cannot be controlled")
 		}
-		return out, fmt.Errorf("intent not found")
+		return out, errors.New("intent not found")
 	}
 	if node.Kind != db.KindIntent {
-		return out, fmt.Errorf("node is not an intent")
+		return out, errors.New("node is not an intent")
 	}
 	switch action {
 	case "pause", "pause_handoff":
 		if node.State != "running" {
-			return out, fmt.Errorf("only running intents can be paused")
+			return out, errors.New("only running intents can be paused")
 		}
 		var ctrlErr error
 		if action == "pause_handoff" {
-			ctrlErr = s.engine.ControlWorkWithCause(ctx, iid, "pause", agent.AbortOperatorHandoff)
+			ctrlErr = s.engine.ControlWorkWithCause(ctx, iid, "pause", agent.ErrAbortOperatorHandoff)
 		} else {
 			ctrlErr = s.engine.ControlWork(ctx, iid, "pause")
 		}
@@ -195,7 +196,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		out.State = "paused"
 	case "resume":
 		if node.State != "paused" {
-			return out, fmt.Errorf("only paused intents can be resumed")
+			return out, errors.New("only paused intents can be resumed")
 		}
 		changed, err := t.Store.CompareAndSetIntentState(iid, "paused", "open")
 		if err != nil {
@@ -214,11 +215,11 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		//     avoiding orphaned data; shared nodes, goals, and the task root fact are kept.
 		// Both modes use the cancelled trigger to inform the planner (intent content + deletion reason) so it can replan accordingly.
 		if node.State != "running" && node.State != "paused" && node.State != "open" {
-			return out, fmt.Errorf("only open/running/paused intents can be deleted")
+			return out, errors.New("only open/running/paused intents can be deleted")
 		}
 		reason = strings.TrimSpace(reason)
 		if reason == "" {
-			return out, fmt.Errorf("a deletion reason is required")
+			return out, errors.New("a deletion reason is required")
 		}
 		if node.State == "running" {
 			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
@@ -244,7 +245,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			out.State = db.StateIntentDeleted
 		}
 	default:
-		return out, fmt.Errorf("action must be pause|resume|cancel")
+		return out, errors.New("action must be pause|resume|cancel")
 	}
 	return out, nil
 }

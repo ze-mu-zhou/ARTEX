@@ -1,7 +1,6 @@
 package db
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -39,7 +38,7 @@ func TestBedrockGatewayHeadersEncryptedAndWriteOnly(t *testing.T) {
 		if item.ID != id {
 			continue
 		}
-		b, _ := json.Marshal(item)
+		b := mustMarshalJSON(t, item)
 		if strings.Contains(string(b), "synthetic-secret") || strings.Contains(string(b), "synthetic-token") {
 			t.Fatal("profile list leaked a secret")
 		}

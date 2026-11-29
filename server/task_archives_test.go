@@ -82,7 +82,7 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	for index := range ids {
 		ids[index] = strconv.Itoa(index + 1)
 	}
-	body, _ := json.Marshal(map[string]any{"task_ids": ids})
+	body := mustJSON(map[string]any{"task_ids": ids})
 	recorder = request(http.MethodPost, "/api/tasks/archive/batch", string(body))
 	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "100") {
 		t.Fatalf("oversized batch status=%d body=%s", recorder.Code, recorder.Body.String())

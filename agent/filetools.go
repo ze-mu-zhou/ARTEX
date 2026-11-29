@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -60,6 +61,7 @@ func defaultTools(base string) []actool.CoreTool {
 // replaces only Call.
 type confinedFileTool struct {
 	actool.CoreTool
+
 	base string
 	run  func(*workRoot, json.RawMessage, *actool.ToolContext) (actool.Result, error)
 }
@@ -82,7 +84,7 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 			res = actool.Errorf(fmt.Sprintf("Error: %s cannot run: %v", t.Name(), oerr))
 			return
 		}
-		defer w.Close()
+		defer closeAfterUse(w)
 		res, err = t.run(w, in, tc)
 		capture = w.captured
 	})
@@ -101,6 +103,7 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 // model knows it by: absolute paths inside it are accepted and outputs use it.
 type workRoot struct {
 	*os.Root
+
 	dir string
 	// captured is set by capture: the result text still has to go through
 	// actool.Capture once the call has left the file tool identity.
@@ -156,9 +159,9 @@ func openWorkRoot(base, dir string) (*workRoot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("data directory: %w", err)
 	}
-	for _, c := range strings.Split(rel, string(filepath.Separator)) {
+	for c := range strings.SplitSeq(rel, string(filepath.Separator)) {
 		next, err := r.OpenRoot(c)
-		r.Close()
+		closeAfterUse(r)
 		if err != nil {
 			return nil, fmt.Errorf("open the working directory: %w", err)
 		}
@@ -191,9 +194,22 @@ func (w *workRoot) rel(p string) (string, error) {
 	return p, nil
 }
 
+// walkReadable visits accessible entries and lets glob and grep return partial results.
+func (w *workRoot) walkReadable(base string, visit func(string, fs.DirEntry) error) {
+	err := fs.WalkDir(w.FS(), base, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			return visit(p, d)
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Debug("confined directory walk ended early", "err", err)
+	}
+}
+
 // refuse answers a path outside the working directory.
-func (w *workRoot) refuse(p string) actool.Result {
-	return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only reach paths inside it (a symlink that leads out of it is refused too). To read a file elsewhere that your shell may access, use Bash.", p, w.dir))
+func (w *workRoot) refuse(p string) (actool.Result, error) {
+	return toolFailure(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only reach paths inside it (a symlink that leads out of it is refused too). To read a file elsewhere that your shell may access, use Bash.", p, w.dir))
 }
 
 // readFile reads a regular file inside the root. A file with more than one hard
@@ -209,7 +225,7 @@ func (w *workRoot) readFile(rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer closeAfterUse(f)
 	if err := checkOpened(f); err != nil {
 		return nil, err
 	}
@@ -228,15 +244,15 @@ func (w *workRoot) writeFile(rel string, data []byte) error {
 		return err
 	}
 	if err := checkOpened(f); err != nil {
-		f.Close()
+		closeAfterUse(f)
 		return err
 	}
 	if err := f.Truncate(0); err != nil {
-		f.Close()
+		closeAfterUse(f)
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
+		closeAfterUse(f)
 		return err
 	}
 	return f.Close()
@@ -273,7 +289,7 @@ func runConfinedRead(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	}
 	rel, err := w.rel(in.FilePath)
 	if err != nil {
-		return w.refuse(in.FilePath), nil
+		return w.refuse(in.FilePath)
 	}
 	info, err := w.Stat(rel)
 	if err != nil {
@@ -352,7 +368,7 @@ func runConfinedWrite(w *workRoot, input json.RawMessage, _ *actool.ToolContext)
 	}
 	rel, err := w.rel(in.FilePath)
 	if err != nil {
-		return w.refuse(in.FilePath), nil
+		return w.refuse(in.FilePath)
 	}
 	existed := false
 	if info, err := w.Stat(rel); err == nil {
@@ -392,7 +408,7 @@ func runConfinedEdit(w *workRoot, input json.RawMessage, _ *actool.ToolContext) 
 	}
 	rel, err := w.rel(in.FilePath)
 	if err != nil {
-		return w.refuse(in.FilePath), nil
+		return w.refuse(in.FilePath)
 	}
 	data, err := w.readFile(rel)
 	if err != nil {
@@ -401,7 +417,7 @@ func runConfinedEdit(w *workRoot, input json.RawMessage, _ *actool.ToolContext) 
 	content := string(data)
 	count := strings.Count(content, in.OldString)
 	if count == 0 {
-		return actool.Errorf(fmt.Sprintf("Error: old_string not found in %s", in.FilePath)), nil
+		return actool.Errorf("Error: old_string not found in " + in.FilePath), nil
 	}
 	if count > 1 && !in.ReplaceAll {
 		return actool.Errorf(fmt.Sprintf("Error: old_string is not unique in %s (%d matches); add context or set replace_all", in.FilePath, count)), nil
@@ -435,7 +451,7 @@ func runConfinedMultiEdit(w *workRoot, input json.RawMessage, _ *actool.ToolCont
 	}
 	rel, err := w.rel(in.FilePath)
 	if err != nil {
-		return w.refuse(in.FilePath), nil
+		return w.refuse(in.FilePath)
 	}
 	data, err := w.readFile(rel)
 	if err != nil {
@@ -478,7 +494,7 @@ func runConfinedLS(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (
 	}
 	rel, err := w.rel(in.Path)
 	if err != nil {
-		return w.refuse(in.Path), nil
+		return w.refuse(in.Path)
 	}
 	// Stat first: opening a FIFO to list it would block.
 	if info, err := w.Stat(rel); err == nil && !info.IsDir() {
@@ -537,7 +553,7 @@ func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	}
 	rel, err := w.rel(in.Path)
 	if err != nil {
-		return w.refuse(in.Path), nil
+		return w.refuse(in.Path)
 	}
 	base := filepath.ToSlash(rel)
 	type match struct {
@@ -545,10 +561,7 @@ func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		mod  int64
 	}
 	var matches []match
-	_ = fs.WalkDir(w.FS(), base, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
+	w.walkReadable(base, func(p string, d fs.DirEntry) error {
 		if d.IsDir() {
 			if confinedSkipDirs[d.Name()] {
 				return fs.SkipDir
@@ -576,13 +589,19 @@ func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	return actool.Text(w.capture(b.String())), nil
 }
 
+// matchPath treats an invalid glob as a non-match.
+func matchPath(pattern, name string) bool {
+	matched, err := path.Match(pattern, name)
+	return err == nil && matched
+}
+
 // globMatch is the SDK Glob matcher: a pattern without "/" matches the base name,
 // "**" matches any number of segments.
 func globMatch(pattern, p string) bool {
 	pattern = filepath.ToSlash(pattern)
 	p = filepath.ToSlash(p)
 	if !strings.Contains(pattern, "/") {
-		if ok, _ := path.Match(pattern, path.Base(p)); ok {
+		if matchPath(pattern, path.Base(p)) {
 			return true
 		}
 	}
@@ -604,7 +623,7 @@ func globSegs(pat, name []string) bool {
 	if len(name) == 0 {
 		return false
 	}
-	if ok, _ := path.Match(pat[0], name[0]); !ok {
+	if !matchPath(pat[0], name[0]) {
 		return false
 	}
 	return globSegs(pat[1:], name[1:])
@@ -612,22 +631,24 @@ func globSegs(pat, name []string) bool {
 
 // ---------- Grep ----------
 
+type confinedGrepInput struct {
+	Pattern    string `json:"pattern"`
+	Path       string `json:"path"`
+	Glob       string `json:"glob"`
+	Type       string `json:"type"`
+	OutputMode string `json:"output_mode"`
+	IgnoreCase bool   `json:"-i"`
+	LineNums   *bool  `json:"-n"`
+	After      int    `json:"-A"`
+	Before     int    `json:"-B"`
+	Context    int    `json:"-C"`
+	Multiline  bool   `json:"multiline"`
+	HeadLimit  *int   `json:"head_limit"`
+	Offset     int    `json:"offset"`
+}
+
 func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	var in struct {
-		Pattern    string `json:"pattern"`
-		Path       string `json:"path"`
-		Glob       string `json:"glob"`
-		Type       string `json:"type"`
-		OutputMode string `json:"output_mode"`
-		IgnoreCase bool   `json:"-i"`
-		LineNums   *bool  `json:"-n"`
-		After      int    `json:"-A"`
-		Before     int    `json:"-B"`
-		Context    int    `json:"-C"`
-		Multiline  bool   `json:"multiline"`
-		HeadLimit  *int   `json:"head_limit"`
-		Offset     int    `json:"offset"`
-	}
+	var in confinedGrepInput
 	if err := json.Unmarshal(input, &in); err != nil {
 		return actool.Result{}, err
 	}
@@ -635,24 +656,13 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 	if in.Context > 0 {
 		before, after = in.Context, in.Context
 	}
-	flags := ""
-	if in.IgnoreCase {
-		flags += "i"
-	}
-	if in.Multiline {
-		flags += "s"
-	}
-	pat := in.Pattern
-	if flags != "" {
-		pat = "(?" + flags + ")" + pat
-	}
-	re, err := regexp.Compile(pat)
+	re, err := compileGrepPattern(in.Pattern, in.IgnoreCase, in.Multiline)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("Error: invalid regex: %v", err)), nil
 	}
 	rel, err := w.rel(in.Path)
 	if err != nil {
-		return w.refuse(in.Path), nil
+		return w.refuse(in.Path)
 	}
 	mode := in.OutputMode
 	if mode == "" {
@@ -679,34 +689,51 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		return actool.Errorf(fmt.Sprintf("Error: %v", err)), nil
 	}
 	if info.IsDir() {
-		_ = fs.WalkDir(w.FS(), base, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if confinedSkipDirs[d.Name()] {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			name := path.Base(p)
-			if in.Glob != "" {
-				if ok, _ := path.Match(in.Glob, name); !ok {
-					return nil
-				}
-			}
-			if len(typeGlobs) > 0 && !grepMatchAny(typeGlobs, name) {
-				return nil
-			}
-			scan(p, relUnder(base, p))
-			return nil
-		})
+		walkGrepFiles(w, base, in.Glob, typeGlobs, scan)
 	} else {
 		scan(base, path.Base(base))
 	}
 	if len(results) == 0 {
 		return actool.Text("No matches found"), nil
 	}
+	return actool.Text(w.capture(formatGrepResults(results, mode, in.HeadLimit, in.Offset))), nil
+}
+
+func compileGrepPattern(pat string, ignoreCase, multiline bool) (*regexp.Regexp, error) {
+	flags := ""
+	if ignoreCase {
+		flags += "i"
+	}
+	if multiline {
+		flags += "s"
+	}
+	if flags != "" {
+		pat = "(?" + flags + ")" + pat
+	}
+	return regexp.Compile(pat)
+}
+
+func walkGrepFiles(w *workRoot, base, glob string, typeGlobs []string, scan func(string, string)) {
+	w.walkReadable(base, func(p string, d fs.DirEntry) error {
+		if d.IsDir() {
+			if confinedSkipDirs[d.Name()] {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		name := path.Base(p)
+		if glob != "" && !matchPath(glob, name) {
+			return nil
+		}
+		if len(typeGlobs) > 0 && !grepMatchAny(typeGlobs, name) {
+			return nil
+		}
+		scan(p, relUnder(base, p))
+		return nil
+	})
+}
+
+func formatGrepResults(results []grepFileHit, mode string, limit *int, offset int) string {
 	sort.Slice(results, func(i, j int) bool { return results[i].path < results[j].path })
 
 	var lines []string
@@ -725,18 +752,18 @@ func runConfinedGrep(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 		}
 	}
 	headLimit := 250
-	if in.HeadLimit != nil {
-		headLimit = *in.HeadLimit
+	if limit != nil {
+		headLimit = *limit
 	}
-	kept, more := grepPage(lines, headLimit, in.Offset)
+	kept, more := grepPage(lines, headLimit, offset)
 	out := strings.Join(kept, "\n")
 	if len(kept) > 0 {
 		out += "\n"
 	}
 	if more > 0 {
-		out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, in.Offset+len(kept))
+		out += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, offset+len(kept))
 	}
-	return actool.Text(w.capture(out)), nil
+	return out
 }
 
 // grepFileTypes maps a ripgrep-style file type to its globs (the SDK's subset).
@@ -783,7 +810,7 @@ func grepTypeGlobs(t string) []string {
 
 func grepMatchAny(globs []string, name string) bool {
 	for _, g := range globs {
-		if ok, _ := path.Match(g, name); ok {
+		if matchPath(g, name) {
 			return true
 		}
 	}
@@ -817,36 +844,7 @@ func grepScan(data []byte, shown string, re *regexp.Regexp, mode string, showLin
 	if n := len(lines); n > 0 && lines[n-1] == "" {
 		lines = lines[:n-1] // drop the empty element from a trailing newline
 	}
-	var matches []int
-	if multiline {
-		lineStart := make([]int, len(lines))
-		off := 0
-		for i, ln := range lines {
-			lineStart[i] = off
-			off += len(ln) + 1
-		}
-		hit := make([]bool, len(lines))
-		for _, loc := range re.FindAllIndex(data, -1) {
-			s, e := loc[0], loc[1]
-			for i := range lines {
-				ls, le := lineStart[i], lineStart[i]+len(lines[i])
-				if s <= le && e > ls {
-					hit[i] = true
-				}
-			}
-		}
-		for i, h := range hit {
-			if h {
-				matches = append(matches, i)
-			}
-		}
-	} else {
-		for i, ln := range lines {
-			if re.MatchString(ln) {
-				matches = append(matches, i)
-			}
-		}
-	}
+	matches := grepMatchingLines(data, lines, re, multiline)
 	if len(matches) == 0 {
 		return nil
 	}
@@ -888,4 +886,38 @@ func grepScan(data []byte, shown string, re *regexp.Regexp, mode string, showLin
 		prev = j
 	}
 	return res
+}
+
+func grepMatchingLines(data []byte, lines []string, re *regexp.Regexp, multiline bool) []int {
+	var matches []int
+	if !multiline {
+		for i, ln := range lines {
+			if re.MatchString(ln) {
+				matches = append(matches, i)
+			}
+		}
+		return matches
+	}
+	lineStart := make([]int, len(lines))
+	off := 0
+	for i, ln := range lines {
+		lineStart[i] = off
+		off += len(ln) + 1
+	}
+	hit := make([]bool, len(lines))
+	for _, loc := range re.FindAllIndex(data, -1) {
+		s, e := loc[0], loc[1]
+		for i := range lines {
+			ls, le := lineStart[i], lineStart[i]+len(lines[i])
+			if s <= le && e > ls {
+				hit[i] = true
+			}
+		}
+	}
+	for i, h := range hit {
+		if h {
+			matches = append(matches, i)
+		}
+	}
+	return matches
 }

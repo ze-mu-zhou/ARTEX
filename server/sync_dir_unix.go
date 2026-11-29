@@ -10,7 +10,7 @@ import (
 // syncDir flushes a directory, so that an entry just created or renamed in it
 // survives a crash.
 func syncDir(path string) error {
-	d, err := os.Open(path)
+	d, err := os.OpenInRoot(path, ".")
 	if err != nil {
 		return err
 	}

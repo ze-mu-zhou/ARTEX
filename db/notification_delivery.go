@@ -78,7 +78,7 @@ FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id
 JOIN notification_channels c ON c.id = d.channel_id`
 
-func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*NotificationDelivery, error) {
+func scanNotificationDelivery(sc rowScanner) (*NotificationDelivery, error) {
 	var (
 		dl        NotificationDelivery
 		lastErr   sql.NullString
@@ -220,9 +220,8 @@ LIMIT $4`,
 				batchID = id
 			}
 		}
-		ph, idArgs := placeholders(2, ids)
 		_, err := tx.ExecContext(ctx, `UPDATE notification_deliveries SET batch_id = COALESCE(batch_id, $1)
-WHERE id IN (`+ph+`)`, append([]any{batchID}, idArgs...)...)
+WHERE id=ANY($2::bigint[])`, batchID, ids)
 		return err
 	})
 	return out, err
@@ -235,7 +234,7 @@ func (d *DB) claimDeliveries(ctx context.Context, lease time.Duration, cq claimQ
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after a successful commit
+	defer rollbackTx(tx)
 
 	ids, err := selectForClaim(ctx, tx, cq.sql, cq.args...)
 	if err != nil {
@@ -247,11 +246,9 @@ func (d *DB) claimDeliveries(ctx context.Context, lease time.Duration, cq claimQ
 	// Set sending and push next_attempt_at into the future: that future moment is the lease
 	// expiry, so "lease not expired" and "not yet retry time" share one condition expression
 	// and no extra column is needed.
-	ph, idArgs := placeholders(3, ids)
 	if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=attempts+1, next_attempt_at=now()+make_interval(secs => $2)
-WHERE id IN (`+ph+`)`,
-		append([]any{NotifyStateSending, lease.Seconds()}, idArgs...)...); err != nil {
+WHERE id=ANY($3::bigint[])`, NotifyStateSending, lease.Seconds(), ids); err != nil {
 		return nil, err
 	}
 	if postClaim != nil {
@@ -271,7 +268,7 @@ func selectForClaim(ctx context.Context, tx *sql.Tx, query string, args ...any) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var ids []int64
 	for rows.Next() {
 		var id int64
@@ -289,7 +286,7 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*NotificationDelivery{}
 	for rows.Next() {
 		dl, err := scanNotificationDelivery(rows)
@@ -376,7 +373,11 @@ WHERE id=$1 AND state IN ($3,$4)`, id, NotifyStatePending, NotifyStateFailed, No
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return fmt.Errorf("delivery %d does not exist or its current state does not allow resending", id)
 	}
 	return nil
@@ -432,7 +433,7 @@ JOIN notification_events e ON e.id = d.event_id`+where, args...).Scan(&total); e
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*NotificationDelivery{}
 	for rows.Next() {
 		dl, err := scanNotificationDelivery(rows)
@@ -448,12 +449,12 @@ JOIN notification_events e ON e.id = d.event_id`+where, args...).Scan(&total); e
 // Channel response bodies can be very long (especially when a generic webhook hits a
 // self-hosted service); not truncating would bloat the history list payload.
 func truncateNotifyError(msg string) string {
-	const max = 500
-	if len(msg) <= max {
+	const limit = 500
+	if len(msg) <= limit {
 		return msg
 	}
 	// Back off to a character boundary so we do not leave half a UTF-8 character for the frontend to render as mojibake.
-	cut := max
+	cut := limit
 	for cut > 0 && !isUTF8Start(msg[cut]) {
 		cut--
 	}

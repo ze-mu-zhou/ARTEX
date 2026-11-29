@@ -8,8 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
@@ -131,7 +132,7 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if !strings.Contains(fmt.Sprint(byCompany), domain) {
 		t.Fatalf("company asset missing from company-scoped agent query: %#v", byCompany)
 	}
-	assetJSON, _ := json.Marshal(assetID)
+	assetJSON := marshalTestJSON(t, assetID)
 	intentID, err := tools.addOneIntent(intentItem{
 		Summary:  "test associated company asset",
 		AssetIDs: []json.RawMessage{assetJSON},
@@ -248,7 +249,7 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 301; i++ {
+	for i := range 301 {
 		if _, err := sourceStore.AddIntent(map[string]any{"summary": fmt.Sprintf("newer live source work %d", i)}, 1, nil, "planner"); err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +268,7 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 	tools := NewToolSet(currentStore, "worker")
 	tools.SetTaskID(current.ID)
 	tools.SetAssetStore(assets, assets.Companies())
-	parentID, _ := json.Marshal(sourceFact)
+	parentID := marshalTestJSON(t, sourceFact)
 	derivedID, err := tools.addOneIntent(intentItem{
 		Summary: "derive locally from shared fact", ParentIDs: []json.RawMessage{parentID},
 	})
@@ -278,7 +279,7 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 		t.Fatalf("derived intent must be local: node=%+v err=%v", derived, err)
 	}
 	beforeFacts, _ := currentStore.ListByKind(db.KindFact, 100)
-	sourceIntentID, _ := json.Marshal(sourceIntent)
+	sourceIntentID := marshalTestJSON(t, sourceIntent)
 	if _, err := tools.recordOneFact(factItem{Summary: "must not attach to inherited intent", IntentID: json.RawMessage(sourceIntentID)}, sourceIntent); err == nil {
 		t.Fatal("record_fact must reject inherited intent")
 	}
@@ -346,13 +347,13 @@ func TestBlackboardToolsReadDirectSources(t *testing.T) {
 		t.Fatalf("inherited finding provenance: %#v", finding)
 	}
 
-	detailInput, _ := json.Marshal(map[string]any{"id": sourceFact})
+	detailInput := marshalTestJSON(t, map[string]any{"id": sourceFact})
 	detail := callReadJSON(t, tools.nodeDetail(), string(detailInput)).(map[string]any)
 	if detail["inherited"] != true || int64(detail["source_task_id"].(float64)) != source.ID {
 		t.Fatalf("inherited node detail: %#v", detail)
 	}
 
-	traceInput, _ := json.Marshal(map[string]any{"intent_id": sourceIntent})
+	traceInput := marshalTestJSON(t, map[string]any{"intent_id": sourceIntent})
 	trace := callReadJSON(t, tools.getWorkerTrace(), string(traceInput)).(map[string]any)
 	if trace["inherited"] != true || int64(trace["source_task_id"].(float64)) != source.ID {
 		t.Fatalf("inherited trace: %#v", trace)
@@ -391,7 +392,7 @@ func TestGetWorkerTraceStepIDsDegradeGracefully(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var stepIDs []int64
+	stepIDs := make([]int64, 0, 6)
 	for i := range 6 {
 		sid, err := store.AppendActivity(db.Activity{
 			NodeID: &intent, Worker: "w", Kind: "result", Tool: "HTTP",
@@ -409,7 +410,7 @@ func TestGetWorkerTraceStepIDsDegradeGracefully(t *testing.T) {
 	// Request 7 ids: a duplicate of the first, an invalid 0, then all 6 real ids.
 	// After dedup/cleanup that is 6 valid ids — one over the cap.
 	requested := []int64{stepIDs[0], stepIDs[0], 0, stepIDs[1], stepIDs[2], stepIDs[3], stepIDs[4], stepIDs[5]}
-	input, _ := json.Marshal(map[string]any{"intent_id": intent, "step_ids": requested})
+	input := marshalTestJSON(t, map[string]any{"intent_id": intent, "step_ids": requested})
 	res := callReadJSON(t, tools.getWorkerTrace(), string(input)).(map[string]any)
 
 	returned, _ := res["returned_step_ids"].([]any)
@@ -435,7 +436,7 @@ func TestGetWorkerTraceStepIDsDegradeGracefully(t *testing.T) {
 	}
 
 	// At or under the cap: no notice, no omitted list.
-	okInput, _ := json.Marshal(map[string]any{"intent_id": intent, "step_ids": stepIDs[:3]})
+	okInput := marshalTestJSON(t, map[string]any{"intent_id": intent, "step_ids": stepIDs[:3]})
 	okRes := callReadJSON(t, tools.getWorkerTrace(), string(okInput)).(map[string]any)
 	if _, hasNotice := okRes["notice"]; hasNotice {
 		t.Fatalf("notice present for an in-cap request: %#v", okRes["notice"])

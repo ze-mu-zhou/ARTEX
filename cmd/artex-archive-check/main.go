@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -27,19 +28,23 @@ func check() error {
 		return err
 	}
 	if s == nil {
-		return fmt.Errorf("S3 archive storage is not configured")
+		return errors.New("S3 archive storage is not configured")
 	}
 	dir, err := os.MkdirTemp("", "artex-archive-check-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			slog.Warn("remove archive check directory", "err", err)
+		}
+	}()
 	data := []byte("ARTEX object storage connectivity check " + time.Now().UTC().Format(time.RFC3339Nano))
 	h := sha256.Sum256(data)
 	checksum := hex.EncodeToString(h[:])
 	uri := s.URI(0, time.Now().UnixNano(), checksum)
 	file := filepath.Join(dir, "check")
-	if err := os.WriteFile(file, data, 0600); err != nil {
+	if err := os.WriteFile(file, data, 0o600); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -60,6 +65,6 @@ func check() error {
 	if err := s.Delete(ctx, uri); err != nil {
 		return err
 	}
-	fmt.Println("S3 upload, full SHA-256 verification, download and delete passed")
-	return nil
+	_, err = fmt.Fprintln(os.Stdout, "S3 upload, full SHA-256 verification, download and delete passed")
+	return err
 }

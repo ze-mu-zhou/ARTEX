@@ -1,23 +1,23 @@
 package agent
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 )
 
-func nodeWithSummary(id int64, summary string) *db.Node {
-	payload, _ := json.Marshal(map[string]any{"summary": summary})
+func nodeWithSummary(t *testing.T, id int64, summary string) *db.Node {
+	t.Helper()
+	payload := marshalTestJSON(t, map[string]any{"summary": summary})
 	return &db.Node{ID: id, Kind: db.KindIntent, State: "done", Payload: payload}
 }
 
 func TestDetectStagnation(t *testing.T) {
 	done := []*db.Node{
-		nodeWithSummary(10, "Enumerate endpoints on https://target.example.com/api/v2"),
-		nodeWithSummary(22, "Enumerate endpoints on https://target.example.com/api/v3"),
-		nodeWithSummary(35, "enumerate endpoints on https://target.example.com/api/v9"),
-		nodeWithSummary(40, "Review authentication flow for token replay"),
+		nodeWithSummary(t, 10, "Enumerate endpoints on https://target.example.com/api/v2"),
+		nodeWithSummary(t, 22, "Enumerate endpoints on https://target.example.com/api/v3"),
+		nodeWithSummary(t, 35, "enumerate endpoints on https://target.example.com/api/v9"),
+		nodeWithSummary(t, 40, "Review authentication flow for token replay"),
 	}
 	if got := detectStagnation(done, nil); len(got) != 1 {
 		t.Fatalf("expected 1 stagnating direction, got %d: %+v", len(got), got)
@@ -26,7 +26,7 @@ func TestDetectStagnation(t *testing.T) {
 	}
 
 	// a finding produced after the first repeat disarms the direction
-	findingPayload, _ := json.Marshal(map[string]any{"summary": "IDOR found"})
+	findingPayload := marshalTestJSON(t, map[string]any{"summary": "IDOR found"})
 	findings := []*db.Node{{ID: 25, Kind: db.KindFinding, Payload: findingPayload}}
 	if got := detectStagnation(done, findings); len(got) != 0 {
 		t.Fatalf("expected no stagnation once a finding exists, got %+v", got)

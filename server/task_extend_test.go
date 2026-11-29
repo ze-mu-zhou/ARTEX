@@ -50,7 +50,7 @@ func TestExtendTaskHTTPHandlerAndEngineDeadline(t *testing.T) {
 
 	// 1. 400 on invalid / out-of-range seconds.
 	for _, body := range []string{`{}`, `{"seconds":0}`, `{"seconds":-10}`, `{"seconds":3601}`, `not-json`} {
-		req := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/extend", bytes.NewBufferString(body))
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/extend", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()
@@ -61,7 +61,7 @@ func TestExtendTaskHTTPHandlerAndEngineDeadline(t *testing.T) {
 	}
 
 	// 2. 404 on unknown task.
-	req404 := httptest.NewRequest("POST", "/api/tasks/999999/extend", bytes.NewBufferString(`{"seconds":300}`))
+	req404 := httptest.NewRequest(http.MethodPost, "/api/tasks/999999/extend", bytes.NewBufferString(`{"seconds":300}`))
 	req404.Header.Set("Content-Type", "application/json")
 	req404.Header.Set("Authorization", "Bearer "+tok)
 	rec404 := httptest.NewRecorder()
@@ -71,7 +71,7 @@ func TestExtendTaskHTTPHandlerAndEngineDeadline(t *testing.T) {
 	}
 
 	// 3. 200 extends DB timeout_seconds + deadline_at + engine deadline.
-	req200 := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/extend", bytes.NewBufferString(`{"seconds":900}`))
+	req200 := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/extend", bytes.NewBufferString(`{"seconds":900}`))
 	req200.Header.Set("Content-Type", "application/json")
 	req200.Header.Set("Authorization", "Bearer "+tok)
 	rec200 := httptest.NewRecorder()
@@ -111,7 +111,7 @@ func TestExtendTaskHTTPHandlerAndEngineDeadline(t *testing.T) {
 	if err := m.SetTaskStatus(task.ID, "done"); err != nil {
 		t.Fatal(err)
 	}
-	req409 := httptest.NewRequest("POST", "/api/tasks/"+task.ID+"/extend", bytes.NewBufferString(`{"seconds":300}`))
+	req409 := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/extend", bytes.NewBufferString(`{"seconds":300}`))
 	req409.Header.Set("Content-Type", "application/json")
 	req409.Header.Set("Authorization", "Bearer "+tok)
 	rec409 := httptest.NewRecorder()
@@ -129,7 +129,7 @@ func TestExtendTaskHTTPHandlerAndEngineDeadline(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = m.DeleteTask(unboundedTask.ID, DeleteTaskOptions{}) })
 
-	reqUnb := httptest.NewRequest("POST", "/api/tasks/"+unboundedTask.ID+"/extend", bytes.NewBufferString(`{"seconds":300}`))
+	reqUnb := httptest.NewRequest(http.MethodPost, "/api/tasks/"+unboundedTask.ID+"/extend", bytes.NewBufferString(`{"seconds":300}`))
 	reqUnb.Header.Set("Content-Type", "application/json")
 	reqUnb.Header.Set("Authorization", "Bearer "+tok)
 	recUnb := httptest.NewRecorder()

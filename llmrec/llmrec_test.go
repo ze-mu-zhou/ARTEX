@@ -6,10 +6,11 @@ import (
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 type completeProvider struct{}
@@ -36,7 +37,8 @@ func TestTaskIDContextUsesExplicitRegistryID(t *testing.T) {
 	if got := TaskIDFrom(WithTaskID(ctx, "   ")); got != "42" {
 		t.Fatalf("blank task id should preserve parent context, got %q", got)
 	}
-	if got := TaskIDFrom(nil); got != "" {
+	var missingContext context.Context
+	if got := TaskIDFrom(missingContext); got != "" {
 		t.Fatalf("nil context returned %q", got)
 	}
 }

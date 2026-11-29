@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"syscall"
 	"time"
 )
 
+// AllowLocalTargetsEnv names the operator override for local MCP connections.
 // Remote MCP endpoints are configured by the operator, and persistence tools
 // that change them need operator approval. This guard is not a privilege
 // boundary: it is the same defence-in-depth default that notify/ uses for
@@ -30,7 +32,7 @@ func allowLocalTargets() bool {
 // are the sensitive addresses the default should refuse.
 var (
 	alibabaMetadataIP = net.IPv4(100, 100, 100, 200)
-	_, nat64Prefix, _ = net.ParseCIDR("64:ff9b::/96")
+	nat64Prefix       = netip.MustParsePrefix("64:ff9b::/96")
 )
 
 func isBlockedDialIP(ip net.IP) bool {
@@ -40,7 +42,7 @@ func isBlockedDialIP(ip net.IP) bool {
 	// IPv4-mapped IPv6 must be converted back or it bypasses the IPv4 checks.
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
-	} else if len(ip) == net.IPv6len && nat64Prefix != nil && nat64Prefix.Contains(ip) {
+	} else if addr, ok := netip.AddrFromSlice(ip); ok && nat64Prefix.Contains(addr) {
 		// Check the embedded IPv4 address in RFC 6052 well-known NAT64 prefix.
 		return isBlockedDialIP(net.IPv4(ip[12], ip[13], ip[14], ip[15]))
 	}
@@ -88,7 +90,7 @@ func mcpTransport(insecure bool) *http.Transport {
 		if t.TLSClientConfig != nil {
 			tc = t.TLSClientConfig.Clone()
 		}
-		tc.InsecureSkipVerify = true //nolint:gosec // explicit opt-out for self-signed MCP servers
+		tc.InsecureSkipVerify = true // explicit opt-out for self-signed MCP servers
 		t.TLSClientConfig = tc
 	}
 	return t

@@ -91,7 +91,7 @@ func TestReportFindingNonHintNodeDegradesToExplicitRefs(t *testing.T) {
 	ts.ts, ts.taskID = exp, task.ID
 	ts.SetFindingRecorder(rec)
 
-	body, _ := json.Marshal(map[string]any{
+	body := marshalTestJSON(t, map[string]any{
 		"vulnclass": "SQLI", "severity": "high", "summary": "fact id as hint", "evidence": "rows",
 		"evidence_hint_id": fact,
 		"traffic_refs":     []map[string]any{{"traffic_id": "t-fact-hint", "role": "proof"}},

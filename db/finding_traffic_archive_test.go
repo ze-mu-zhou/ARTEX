@@ -2,7 +2,7 @@ package db
 
 import (
 	"encoding/json"
-	"fmt"
+	"strconv"
 	"testing"
 )
 
@@ -27,7 +27,7 @@ func TestFindingTrafficLegacyArchiveDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, version := range []int{1, 2} {
-		t.Run(fmt.Sprint(version), func(t *testing.T) {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
 			task, err := d.CreateTask("legacy archive evidence defaults", "fixture", nil, 0, 0)
 			if err != nil {
 				t.Fatal(err)

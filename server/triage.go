@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -67,7 +67,7 @@ func (s *Server) triageHTTPClient(baseURL string) *http.Client {
 		Transport: tr,
 		Timeout:   agent.TriageHTTPTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return fmt.Errorf("triage: redirects are not followed")
+			return errors.New("triage: redirects are not followed")
 		},
 	}
 }

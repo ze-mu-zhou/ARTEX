@@ -54,7 +54,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, ts, host, "GET", "/"+id, "https://"+host+"/"
 	fetch := func(query string) (respPayload, []map[string]any) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		s.getTraffic(w, httptest.NewRequest(http.MethodGet, "/api/traffic"+query, nil))
+		s.getTraffic(w, httptest.NewRequest(http.MethodGet, "/api/traffic"+query, http.NoBody))
 		if w.Code != http.StatusOK {
 			t.Fatalf("GET /api/traffic%s status=%d body=%s", query, w.Code, w.Body.String())
 		}

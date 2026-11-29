@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"encoding/csv"
 	"fmt"
+	"log/slog"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Rendering for the findings page "Export": renders a batch of findings table rows
@@ -154,7 +157,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		}
 		n = i
 	}
-	if n == 0 && len(s) > 0 {
+	if n == 0 && s != "" {
 		_, size := utf8.DecodeRuneInString(s)
 		if size <= maxBytes {
 			return s[:size]
@@ -207,10 +210,13 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	var buf bytes.Buffer
 	buf.WriteString("\xEF\xBB\xBF") // UTF-8 BOM
 	w := csv.NewWriter(&buf)
-	_ = w.Write([]string{"ID", "Name", "Class", "Severity", "Status", "Report Stage", "Task", "Found At", "Summary", "Traffic Evidence Count", "Traffic Evidence IDs"})
+	if err := w.Write([]string{"ID", "Name", "Class", "Severity", "Status", "Report Stage", "Task", "Found At", "Summary", "Traffic Evidence Count", "Traffic Evidence IDs"}); err != nil {
+		slog.Error("write CSV header", "err", err)
+		return nil
+	}
 	for _, f := range items {
-		_ = w.Write([]string{
-			fmt.Sprintf("%d", f.ID),
+		if err := w.Write([]string{
+			strconv.FormatInt(f.ID, 10),
 			csvCell(findingTitle(f)),
 			csvCell(f.VulnClass),
 			csvCell(nz(f.Severity, "info")),
@@ -219,11 +225,18 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 			csvCell(f.TaskDescription),
 			csvCell(f.CreatedAt.Format("2006-01-02 15:04:05")),
 			csvCell(strings.TrimSpace(f.Summary)),
-			fmt.Sprint(len(f.TrafficBindings)),
+			strconv.Itoa(len(f.TrafficBindings)),
 			csvCell(findingTrafficIDs(f)),
-		})
+		}); err != nil {
+			slog.Error("write CSV finding", "id", f.ID, "err", err)
+			return nil
+		}
 	}
 	w.Flush()
+	if err := w.Error(); err != nil {
+		slog.Error("flush findings CSV", "err", err)
+		return nil
+	}
 	return buf.Bytes()
 }
 
@@ -244,7 +257,7 @@ func csvCell(s string) string {
 func findingTrafficIDs(f *db.DBFinding) string {
 	ids := make([]string, 0, len(f.TrafficBindings))
 	for _, b := range f.TrafficBindings {
-		ids = append(ids, fmt.Sprint(b.ID))
+		ids = append(ids, strconv.FormatInt(b.ID, 10))
 	}
 	return strings.Join(ids, ",")
 }

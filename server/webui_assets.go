@@ -22,6 +22,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -60,7 +61,7 @@ var assetCache sync.Map
 
 func loadAsset(fsys fs.FS, name string) (*assetEntry, error) {
 	if v, ok := assetCache.Load(name); ok {
-		return v.(*assetEntry), nil
+		return cachedAsset(v)
 	}
 	raw, err := fs.ReadFile(fsys, name)
 	if err != nil {
@@ -72,9 +73,9 @@ func loadAsset(fsys fs.FS, name string) (*assetEntry, error) {
 	if len(raw) >= assetGzipMinBytes && assetCompressible(e.ctype) {
 		var buf bytes.Buffer
 		if zw, zerr := gzip.NewWriterLevel(&buf, gzip.BestCompression); zerr == nil {
-			_, _ = zw.Write(raw)
-			_ = zw.Close()
-			if buf.Len() < len(raw) {
+			_, writeErr := zw.Write(raw)
+			closeErr := zw.Close()
+			if writeErr == nil && closeErr == nil && buf.Len() < len(raw) {
 				e.gz = buf.Bytes()
 				// Digest the compressed bytes ourselves rather than suffixing
 				// the raw validator: the plaintext hash would say nothing about
@@ -85,7 +86,15 @@ func loadAsset(fsys fs.FS, name string) (*assetEntry, error) {
 		}
 	}
 	actual, _ := assetCache.LoadOrStore(name, e)
-	return actual.(*assetEntry), nil
+	return cachedAsset(actual)
+}
+
+func cachedAsset(value any) (*assetEntry, error) {
+	entry, ok := value.(*assetEntry)
+	if !ok || entry == nil {
+		return nil, errors.New("invalid static asset cache entry")
+	}
+	return entry, nil
 }
 
 func assetContentType(name string) string {
@@ -110,7 +119,7 @@ func assetCompressible(ctype string) bool {
 
 // gzipAccepted reports whether the client accepts gzip with a non-zero q-value.
 func gzipAccepted(r *http.Request) bool {
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+	for part := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
 		fields := strings.Split(strings.TrimSpace(part), ";")
 		coding := strings.ToLower(strings.TrimSpace(fields[0]))
 		if coding != "gzip" && coding != "*" {
@@ -119,8 +128,8 @@ func gzipAccepted(r *http.Request) bool {
 		q := 1.0
 		for _, attr := range fields[1:] {
 			attr = strings.TrimSpace(attr)
-			if strings.HasPrefix(attr, "q=") {
-				if v, err := strconv.ParseFloat(strings.TrimPrefix(attr, "q="), 64); err == nil {
+			if after, ok := strings.CutPrefix(attr, "q="); ok {
+				if v, err := strconv.ParseFloat(after, 64); err == nil {
 					q = v
 				}
 			}

@@ -28,9 +28,10 @@ func triageExisting() []TriageCandidate {
 
 // newTriageServer returns a test server that captures the request body and replies
 // with the given answers payload.
-func newTriageServer(t *testing.T, answers map[string]any, status int) (*httptest.Server, *map[string]any) {
+func newTriageServer(t *testing.T, answers map[string]any, status int) (*httptest.Server, func() map[string]any) {
 	t.Helper()
-	var got map[string]any
+	var mu sync.Mutex
+	var lastRequest map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/systemone") {
 			t.Errorf("unexpected path %s", r.URL.Path)
@@ -39,7 +40,11 @@ func newTriageServer(t *testing.T, answers map[string]any, status int) (*httptes
 			t.Errorf("authorization header = %q", h)
 		}
 		body, _ := io.ReadAll(r.Body)
+		var got map[string]any
 		_ = json.Unmarshal(body, &got)
+		mu.Lock()
+		lastRequest = got
+		mu.Unlock()
 		if status != http.StatusOK {
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(`{"error":{"message":"boom"}}`))
@@ -48,11 +53,15 @@ func newTriageServer(t *testing.T, answers map[string]any, status int) (*httptes
 		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &got
+	return srv, func() map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastRequest
+	}
 }
 
 func TestSystemOneClient_DuplicateNamesExistingFinding(t *testing.T) {
-	srv, got := newTriageServer(t, map[string]any{
+	srv, lastRequest := newTriageServer(t, map[string]any{
 		"duplicate_of": map[string]any{"type": "choice", "choice": "98", "confidence": 0.91},
 	}, http.StatusOK)
 	c := &SystemOneClient{BaseURL: srv.URL + "/v1", APIKey: "testkey", Model: "decider"}
@@ -66,14 +75,15 @@ func TestSystemOneClient_DuplicateNamesExistingFinding(t *testing.T) {
 	}
 	// The question must offer every existing finding plus "none", and carry the
 	// candidate so the model can compare.
-	if (*got)["model"] != "decider" {
-		t.Fatalf("model not sent: %v", (*got)["model"])
+	got := lastRequest()
+	if got["model"] != "decider" {
+		t.Fatalf("model not sent: %v", got["model"])
 	}
-	state, _ := (*got)["state"].(string)
+	state, _ := got["state"].(string)
 	if !strings.Contains(state, "CANDIDATE FINDING") || !strings.Contains(state, "[98]") {
 		t.Fatalf("state does not carry candidate and existing findings:\n%s", state)
 	}
-	q := (*got)["questions"].(map[string]any)["duplicate_of"].(map[string]any)
+	q := got["questions"].(map[string]any)["duplicate_of"].(map[string]any)
 	if q["type"] != "choice" {
 		t.Fatalf("question type = %v", q["type"])
 	}
@@ -164,7 +174,7 @@ func TestSystemOneClient_NoCallWithoutInput(t *testing.T) {
 // ("nodes=6, no usable existing findings" on a live run) and triage never fired.
 func TestTriageCandidates_SkipsNodesWithoutFindingRow(t *testing.T) {
 	payload := func(name string) []byte {
-		b, _ := json.Marshal(map[string]any{"name": name, "vulnclass": "sqli", "severity": "high", "summary": name + " summary"})
+		b := marshalTestJSON(t, map[string]any{"name": name, "vulnclass": "sqli", "severity": "high", "summary": name + " summary"})
 		return b
 	}
 	nodes := []*db.Node{
@@ -192,7 +202,7 @@ func TestTriageCandidates_SkipsNodesWithoutFindingRow(t *testing.T) {
 // candidate's class or endpoint come first, newest only breaking ties.
 func TestTriageRelevant_PrefersRelevanceOverRecency(t *testing.T) {
 	mk := func(id, findingID int64, class, summary string) *db.Node {
-		b, _ := json.Marshal(map[string]any{"vulnclass": class, "summary": summary})
+		b := marshalTestJSON(t, map[string]any{"vulnclass": class, "summary": summary})
 		return &db.Node{ID: id, Kind: db.KindFinding, Payload: b, FindingID: findingID}
 	}
 	// The relevant finding is OLDER than the noise, so a newest-first cap would drop
@@ -230,8 +240,8 @@ func TestBuildDuplicateState_CapsPerEntry(t *testing.T) {
 }
 
 func TestBuildDuplicateState_Caps(t *testing.T) {
-	var many []TriageCandidate
-	for i := 0; i < 200; i++ {
+	many := make([]TriageCandidate, 0, 200)
+	for i := range 200 {
 		many = append(many, TriageCandidate{FindingID: int64(i), Summary: strings.Repeat("x", 200)})
 	}
 	st := buildDuplicateState(triageCandidate(), many)
@@ -280,13 +290,13 @@ func TestTriageThresholdConcurrentSetAndRead(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 2000; i++ {
+		for i := range 2000 {
 			SetTriageMinConfidence(0.3 + 0.4*float64(i%2))
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 2000; i++ {
+		for range 2000 {
 			_ = triageDuplicateHit(DuplicateAnswer{DuplicateOf: 5, Confidence: 0.6})
 		}
 	}()

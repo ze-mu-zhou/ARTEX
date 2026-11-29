@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // A benign bbot output: one in-scope host, one out-of-scope host, one event
@@ -54,7 +55,7 @@ func TestIngestBbotScopeSplit(t *testing.T) {
 	if err := os.WriteFile(path, []byte(bbotToolFixture), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	input, _ := json.Marshal(map[string]string{"path": path})
+	input := marshalTestJSON(t, map[string]string{"path": path})
 	res, err := tsx.ingestBbot().Call(context.Background(), input, &actool.ToolContext{WorkingDir: runDir})
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +101,7 @@ func TestIngestBbotScopeSplit(t *testing.T) {
 	}
 	inScopeRow := false
 	for _, row := range scope {
-		blob, _ := json.Marshal(row)
+		blob := marshalTestJSON(t, row)
 		if strings.Contains(string(blob), "example.net") || strings.Contains(string(blob), "example.org") {
 			t.Fatalf("task_scope row from intel or free text: %s", blob)
 		}

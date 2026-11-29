@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -8,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestRecordFactSummaryContract(t *testing.T) {
@@ -100,9 +102,9 @@ func TestRecordFactStoredContractRepair(t *testing.T) {
 	if _, ok := old["properties"].(map[string]any)["tested_asset_ids"]; ok {
 		t.Fatal("shared old schema mutated")
 	}
-	first, _ := json.Marshal(schema)
-	second, _ := json.Marshal(DecorateTool(base, "", schema).InputSchema())
-	if string(first) != string(second) {
+	first := marshalTestJSON(t, schema)
+	second := marshalTestJSON(t, DecorateTool(base, "", schema).InputSchema())
+	if !bytes.Equal(first, second) {
 		t.Fatal("repair is not idempotent")
 	}
 	var roundTrip map[string]any
@@ -166,14 +168,14 @@ func TestRecordFactStrictFields(t *testing.T) {
 func TestRecordFactSchemaMatchesStrings(t *testing.T) {
 	props := factItemSchema()["properties"].(map[string]any)
 	summary := regexp.MustCompile(props["summary"].(map[string]any)["pattern"].(string))
-	for _, value := range []string{"", " ", "\t\r\n", "\u00a0\u0085", "\u2003\u3000", "conclusion", "  observed  ", "line one\nline two", " \n trailing\n ", "a\u2028b", "漏洞已确认"} {
+	for _, value := range []string{"", " ", "\t\r\n", "\u00a0\u0085", "\u2003\u3000", "conclusion", "  observed  ", "line one\nline two", " \n trailing\n ", "a\u2028b", "\u6f0f\u6d1e\u5df2\u786e\u8ba4"} {
 		if got, want := summary.MatchString(value), strings.TrimSpace(value) != ""; got != want {
 			t.Errorf("summary %q: schema=%v runtime=%v", value, got, want)
 		}
 	}
 	id := regexp.MustCompile(factAssetIDSchema()["pattern"].(string))
 	for _, value := range []string{"1", "001", "+1", " +001 ", "\u200312\u3000", "", "0", "-1", "1.5", "a"} {
-		raw, _ := json.Marshal(value)
+		raw := marshalTestJSON(t, value)
 		if got, want := id.MatchString(value), pid(raw) > 0; got != want {
 			t.Errorf("asset ID %q: schema=%v runtime=%v", value, got, want)
 		}

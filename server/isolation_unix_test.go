@@ -3,7 +3,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -277,7 +276,7 @@ func TestIsolationSpecHasNoPassword(t *testing.T) {
 	if spec.UID != 10001 || spec.GID != 10002 || spec.ServerPID != os.Getpid() {
 		t.Fatalf("ids = %d:%d pid %d", spec.UID, spec.GID, spec.ServerPID)
 	}
-	if b, _ := json.Marshal(spec); strings.Contains(string(b), "s3cr3t") {
+	if b := mustJSON(spec); strings.Contains(string(b), "s3cr3t") {
 		t.Fatal("the password reached the spec")
 	}
 }

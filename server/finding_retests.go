@@ -12,10 +12,11 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request) {
@@ -191,26 +192,29 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 
 // Seed the editable agent atomically, without an automatic discovery trigger.
 // Once seeded, user edits/deletion survive restarts; a pre-existing key is kept.
-func (s *Server) seedFindingRetester() error {
+func (s *Server) seedFindingRetester(ctx context.Context) error {
 	for _, t := range s.findingRetestTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		bindings, _ := json.Marshal([]string{db.FindingRetestAgentKey})
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			return err
+		}
+		bindings := encodeJSON([]string{db.FindingRetestAgentKey})
 		if err := s.m.pg.SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
 			return err
 		}
 	}
 	const flag = "finding_retester_seed_v1"
-	tx, err := s.m.pg.Begin()
+	tx, err := s.m.pg.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	// Lock this migration, including concurrent server initialization.
-	if _, err = tx.Exec(`SELECT pg_advisory_xact_lock(7337741010)`); err != nil {
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(7337741010)`); err != nil {
 		return err
 	}
 	var done string
-	err = tx.QueryRow(`SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, flag).Scan(&done)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -218,7 +222,7 @@ func (s *Server) seedFindingRetester() error {
 		return nil
 	}
 	var id int64
-	err = tx.QueryRow(`INSERT INTO agents(key,name,description,role,builtin,enabled)
+	err = tx.QueryRowContext(ctx, `INSERT INTO agents(key,name,description,role,builtin,enabled)
 	VALUES ($1,'Vulnerability Retest','Started manually from finding details; reads the original evidence and saves an independent retest conclusion.','assistant',false,true)
 	ON CONFLICT (key) DO NOTHING RETURNING id`, db.FindingRetestAgentKey).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -226,15 +230,15 @@ func (s *Server) seedFindingRetester() error {
 	}
 	if id > 0 {
 		var pid int64
-		if err = tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
+		if err := tx.QueryRowContext(ctx, `INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by)
 		VALUES ($1,1,$2,'built-in default','system') RETURNING id`, id, agent.RetesterDefaultPrompt).Scan(&pid); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, id); err != nil {
 			return err
 		}
 	}
-	if _, err = tx.Exec(`INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES ($1,'true') ON CONFLICT(key) DO UPDATE SET value='true'`, flag); err != nil {
 		return err
 	}
 	return tx.Commit()

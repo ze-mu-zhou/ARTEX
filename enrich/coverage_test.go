@@ -3,6 +3,7 @@ package enrich
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,8 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // ---------------------------------------------------------------------------
@@ -38,7 +40,7 @@ func TestExtractTitle(t *testing.T) {
 		{"no title tag", "<html><body>hello</body></html>", ""},
 		{"empty body", "", ""},
 		{"title across lines", "<title>Line1\nLine2</title>", "Line1\nLine2"},
-		{"unicode", "<title>日本語テスト</title>", "日本語テスト"},
+		{"unicode", "<title>\u65e5\u672c\u8a9eテスト</title>", "\u65e5\u672c\u8a9eテスト"},
 		{"numeric entities", "<title>&#60;test&#62;</title>", "<test>"},
 	}
 	for _, tt := range tests {
@@ -333,7 +335,7 @@ func TestDoHTTPLargeBody(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprint(w, "<html><title>Big Page</title><body>")
 		// Write ~2 MiB of padding; the reader caps at 1 MiB.
-		io.Copy(w, strings.NewReader(strings.Repeat("x", 2<<20))) //nolint:errcheck
+		io.Copy(w, strings.NewReader(strings.Repeat("x", 2<<20)))
 		fmt.Fprint(w, "</body></html>")
 	}))
 	t.Cleanup(ts.Close)
@@ -371,7 +373,7 @@ func TestDoHTTPClientError(t *testing.T) {
 	e := &Engine{
 		client: &http.Client{
 			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return nil, fmt.Errorf("simulated network error")
+				return nil, errors.New("simulated network error")
 			}),
 		},
 	}
@@ -590,11 +592,9 @@ func TestWorkerStopsOnClose(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		e.worker()
-	}()
+	})
 
 	e.Close()
 
@@ -635,8 +635,7 @@ func TestBuildClientWithProxy(t *testing.T) {
 	if c == nil {
 		t.Fatal("buildClient returned nil")
 	}
-	tr, ok := c.Transport.(http.RoundTripper)
-	if !ok || tr == nil {
+	if c.Transport == nil {
 		t.Fatal("expected non-nil transport")
 	}
 	_ = called // proxy is called lazily per-request
@@ -648,7 +647,7 @@ func TestBuildClientCheckRedirect(t *testing.T) {
 		t.Fatal("expected CheckRedirect to be set")
 	}
 	err := c.CheckRedirect(nil, nil)
-	if err != http.ErrUseLastResponse {
+	if !errors.Is(err, http.ErrUseLastResponse) {
 		t.Errorf("CheckRedirect = %v, want ErrUseLastResponse", err)
 	}
 }

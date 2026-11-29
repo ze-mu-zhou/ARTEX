@@ -225,6 +225,7 @@ func TestRedirectHopDialledAgainstHopPinNotOrigin(t *testing.T) {
 	start, _, startPort := hopRedirect(t, "http://b.example:"+finalPort+"/final")
 	aURL, bURL := "http://a.example:"+startPort+"/start", "http://b.example:"+finalPort+"/"
 	setup := func(t *testing.T, pinB bool) (context.Context, TargetScope, *fakeResolver, *dialRecorder) {
+		t.Helper()
 		ic, res, rec := pgDialGate(t, d)
 		rec.route("203.0.113.1:"+startPort, start.Listener.Addr().String())
 		rec.route("203.0.113.2:"+finalPort, final.Listener.Addr().String())

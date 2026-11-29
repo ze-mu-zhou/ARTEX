@@ -56,10 +56,10 @@ func TestRemoteArchiveInterruptionRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			source := filepath.Join(m.dir, "tasks", task.ID, "workspace", "source.txt")
-			if err := os.MkdirAll(filepath.Dir(source), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Dir(source), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(source, []byte("original task data"), 0600); err != nil {
+			if err := os.WriteFile(source, []byte("original task data"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			snapshot, err := m.pg.SnapshotTaskArchive(id)
@@ -72,10 +72,10 @@ func TestRemoteArchiveInterruptionRecovery(t *testing.T) {
 			}
 			packagePath := taskArchivePath(m.dir, job.ID, task.ID)
 			if phase == "compression_partial" {
-				if err := os.MkdirAll(filepath.Dir(packagePath), 0700); err != nil {
+				if err := os.MkdirAll(filepath.Dir(packagePath), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(packagePath+".partial", []byte("incomplete compressed package"), 0600); err != nil {
+				if err := os.WriteFile(packagePath+".partial", []byte("incomplete compressed package"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -134,11 +134,11 @@ func TestRemoteArchiveInterruptionRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 				parent := filepath.Join(taskArchiveRoot(m.dir), ".restore")
-				if err := os.MkdirAll(parent, 0700); err != nil {
+				if err := os.MkdirAll(parent, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				extracted, err := os.MkdirTemp(parent, "interrupted-")
-				if err != nil {
+				extracted := filepath.Join(parent, "interrupted-restore")
+				if err := os.Mkdir(extracted, 0o700); err != nil {
 					t.Fatal(err)
 				}
 				downloaded := filepath.Join(extracted, "download.tar.zst")
@@ -259,38 +259,38 @@ func newRecoveryObjectStore(t *testing.T) (*archivestore.Store, *recoveryObjects
 		data, exists := objects.data[r.URL.Path]
 		w.Header().Set("ETag", `"recovery-etag"`)
 		switch r.Method {
-		case "PUT":
+		case http.MethodPut:
 			if r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" {
 				t.Error("missing SSE")
 			}
 			objects.data[r.URL.Path], _ = io.ReadAll(r.Body)
-		case "HEAD":
+		case http.MethodHead:
 			if !exists {
-				w.WriteHeader(404)
+				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
-		case "GET":
+		case http.MethodGet:
 			if !exists {
-				w.WriteHeader(404)
+				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			var start, end int
 			if n, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil || n != 2 || start < 0 || end >= len(data) || r.Header.Get("If-Match") != `"recovery-etag"` {
-				w.WriteHeader(416)
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 				return
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
-			w.WriteHeader(206)
+			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(data[start : end+1])
-		case "DELETE":
+		case http.MethodDelete:
 			delete(objects.data, r.URL.Path)
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			t.Errorf("unexpected object request %s", r.Method)
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -328,10 +328,10 @@ func TestArchivePartialRecoveryRetainsJournalOnFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			source := filepath.Join(m.dir, "tasks", task.ID, "workspace", "source.txt")
-			if err := os.MkdirAll(filepath.Dir(source), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Dir(source), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(source, []byte("original"), 0600); err != nil {
+			if err := os.WriteFile(source, []byte("original"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			snapshot, err := m.pg.SnapshotTaskArchive(id)
@@ -343,7 +343,7 @@ func TestArchivePartialRecoveryRetainsJournalOnFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			partial := taskArchivePath(m.dir, job.ID, task.ID) + ".partial"
-			if err := os.MkdirAll(filepath.Dir(partial), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Dir(partial), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			var obstruction string
@@ -352,18 +352,18 @@ func TestArchivePartialRecoveryRetainsJournalOnFailure(t *testing.T) {
 					t.Fatal("no staged source")
 				}
 				obstruction = stage.journal.Moves[0].Source
-				if err := os.MkdirAll(obstruction, 0700); err != nil {
+				if err := os.MkdirAll(obstruction, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(partial, []byte("partial"), 0600); err != nil {
+				if err := os.WriteFile(partial, []byte("partial"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				if err := os.Mkdir(partial, 0700); err != nil {
+				if err := os.Mkdir(partial, 0o700); err != nil {
 					t.Fatal(err)
 				}
 				obstruction = filepath.Join(partial, "block-remove")
-				if err := os.WriteFile(obstruction, []byte("fixture"), 0600); err != nil {
+				if err := os.WriteFile(obstruction, []byte("fixture"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

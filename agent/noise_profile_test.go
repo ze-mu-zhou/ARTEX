@@ -56,7 +56,7 @@ func TestRenderNoiseProfileTable(t *testing.T) {
 func TestPromptBuildersNoiseBlock(t *testing.T) {
 	builders := map[string]func() string{
 		"planner": func() string { return plannerSystem("goal", "/data", "/work") },
-		"worker":  func() string { return workerSystem("", "", "/data", "/run") },
+		"worker":  func() string { return workerSystem("", "", "/run") },
 		"pentest": func() string { return chatSystem("pentest", "/data", "/work") },
 		"chat":    func() string { return chatSystem("assistant", "/data", "/work") },
 	}

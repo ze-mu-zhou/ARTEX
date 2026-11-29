@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"slices"
+
+	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // withWebFetch returns tools plus the WebFetch tool of an agent session. Every
@@ -27,7 +29,7 @@ func withWebFetch(ctx context.Context, tools []actool.CoreTool, proxy, caCert st
 	gated := scoped && scope.Enabled != nil && scope.Enabled()
 	webFetch := actool.NewWebFetch(actool.WebFetchConfig{Proxy: proxy, CACert: caCert, CheckRedirect: intercept.RedirectCheck("WebFetch"),
 		DialContext: intercept.PinnedDialer("WebFetch", scoped), DisableDirectRetry: gated})
-	return append(tools[:len(tools):len(tools)], governedFetch{webFetch})
+	return append(slices.Clip(tools), governedFetch{webFetch})
 }
 
 // egressGovernor resolves the governor of a WebFetch call, once per call so a

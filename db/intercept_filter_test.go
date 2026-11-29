@@ -31,7 +31,7 @@ func TestInterceptApprovalFilters(t *testing.T) {
 		}
 		for _, status := range []string{"pending", "allowed", "denied", "timeout"} {
 			for _, source := range []string{"model", "rule", "unknown"} {
-				for i := 0; i < copies; i++ {
+				for i := range copies {
 					var ruleID int64
 					reason := "legacy reason"
 					if source == "rule" {
@@ -60,26 +60,18 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	if _, err := d.Exec(`UPDATE intercept_pending SET created_at='2099-01-01' WHERE task_id IN ($1,$2)`, scope, scope+"-other"); err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct {
+	type filterCase struct {
 		name   string
 		filter InterceptApprovalFilter
 		want   int
-	}{
-		{"all", InterceptApprovalFilter{}, 36},
 	}
+	cases := make([]filterCase, 0, 8)
+	cases = append(cases, filterCase{"all", InterceptApprovalFilter{}, 36})
 	for _, s := range []string{"pending", "allowed", "denied", "timeout"} {
-		cases = append(cases, struct {
-			name   string
-			filter InterceptApprovalFilter
-			want   int
-		}{s, InterceptApprovalFilter{Status: s}, 9})
+		cases = append(cases, filterCase{s, InterceptApprovalFilter{Status: s}, 9})
 	}
 	for _, s := range []string{"model", "rule", "unknown"} {
-		cases = append(cases, struct {
-			name   string
-			filter InterceptApprovalFilter
-			want   int
-		}{s, InterceptApprovalFilter{DecisionSource: s}, 12})
+		cases = append(cases, filterCase{s, InterceptApprovalFilter{DecisionSource: s}, 12})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

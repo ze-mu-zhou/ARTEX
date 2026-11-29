@@ -26,7 +26,11 @@ const bbotMaxLineBytes = 64 << 10
 func readBbotJSONL(r io.Reader) (bbotIngest, int, error) {
 	var out bbotIngest
 	oversized, err := readJSONLines(r, func(line []byte) {
-		res, _ := parseBbotJSONL(bytes.NewReader(line)) // a bytes.Reader never fails
+		res, err := parseBbotJSONL(bytes.NewReader(line))
+		if err != nil {
+			out.Skipped++
+			return
+		}
 		out.InScope = append(out.InScope, res.InScope...)
 		out.Intel = append(out.Intel, res.Intel...)
 		out.Skipped += res.Skipped
@@ -73,7 +77,7 @@ func openBbotOutputIn(base, dir, p string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer w.Close() // a file opened in the root stays open
+	defer closeAfterUse(w) // a file opened in the root stays open
 	rel, err := w.rel(p)
 	if err != nil {
 		return nil, fmt.Errorf("%s is %w %s", p, err, w.dir)
@@ -90,7 +94,7 @@ func openBbotOutputIn(base, dir, p string) (*os.File, error) {
 		return nil, err
 	}
 	if err := checkOpened(f); err != nil {
-		f.Close()
+		closeAfterUse(f)
 		return nil, err
 	}
 	return f, nil
@@ -141,7 +145,7 @@ func (t *ToolSet) runIngestBbot(ctx context.Context, in json.RawMessage, tc *act
 	if err != nil {
 		return actool.Errorf("open: " + err.Error()), nil
 	}
-	defer f.Close()
+	defer closeAfterUse(f)
 	res, oversized, err := readBbotJSONL(f)
 	if err != nil {
 		return actool.Errorf("read: " + err.Error()), nil
@@ -154,7 +158,10 @@ func (t *ToolSet) runIngestBbot(ctx context.Context, in json.RawMessage, tc *act
 		"oversized_lines":    oversized,
 	}
 	if len(items) > 0 {
-		raw, _ := json.Marshal(map[string]any{"assets": items})
+		raw, err := json.Marshal(map[string]any{"assets": items})
+		if err != nil {
+			return toolFailure("marshal bbot assets: " + err.Error())
+		}
 		r, err := t.insertAssets().Call(ctx, raw, nil)
 		if err != nil || r.IsError {
 			return r, err

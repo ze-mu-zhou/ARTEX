@@ -76,20 +76,14 @@ const DefaultSeedIntentBudget = 180 * time.Second
 // DefaultSeedIntentBudget.
 func SeedIntentBudget(taskTimeoutSeconds int, workerRunTimeout time.Duration) time.Duration {
 	if taskTimeoutSeconds > 0 {
-		capDur := time.Duration(taskTimeoutSeconds) * time.Second / 5
-		if capDur < time.Second {
-			capDur = time.Second
-		}
+		capDur := max(time.Duration(taskTimeoutSeconds)*time.Second/5, time.Second)
 		if workerRunTimeout > 0 && workerRunTimeout < capDur {
 			return workerRunTimeout
 		}
 		return capDur
 	}
 	if workerRunTimeout > 0 {
-		capDur := workerRunTimeout / 5
-		if capDur < time.Second {
-			capDur = time.Second
-		}
+		capDur := max(workerRunTimeout/5, time.Second)
 		return capDur
 	}
 	return DefaultSeedIntentBudget
@@ -105,10 +99,9 @@ func clampMaxDuration(deadlineUnix int64, ownBudget time.Duration) (eff time.Dur
 	if deadlineUnix <= 0 {
 		return ownBudget, false
 	}
-	remaining := time.Until(time.Unix(deadlineUnix, 0))
-	if remaining < time.Second {
-		remaining = time.Second // max(1, …): never pass ≤0 (harness treats 0 as unlimited)
-	}
+	remaining := max(time.Until(time.Unix(deadlineUnix, 0)),
+		// max(1, …): never pass ≤0 (harness treats 0 as unlimited)
+		time.Second)
 	// clamped when the task deadline binds this run's time: remaining ≤ own budget,
 	// or the agent has no own time budget (then remaining always binds).
 	clamped = ownBudget <= 0 || remaining <= ownBudget
@@ -127,10 +120,7 @@ func plannerTimeBudgetBlock(tc TaskClock, now time.Time) string {
 	if tc.DeadlineUnix <= 0 {
 		return ""
 	}
-	rem := int64(time.Unix(tc.DeadlineUnix, 0).Sub(now) / time.Second)
-	if rem < 0 {
-		rem = 0
-	}
+	rem := max(int64(time.Unix(tc.DeadlineUnix, 0).Sub(now)/time.Second), 0)
 	if tc.BudgetSeconds > 0 && rem*4 < int64(tc.BudgetSeconds) {
 		return fmt.Sprintf("\n\n[Task time budget]: remaining_seconds=%d (budget_seconds=%d; below 25%% of budget — focus mode: dispatch focused exploitation/verification intents only, NOT broad exploration seeds).", rem, tc.BudgetSeconds)
 	}

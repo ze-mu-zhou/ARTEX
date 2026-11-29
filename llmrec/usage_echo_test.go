@@ -5,15 +5,17 @@ import (
 	"iter"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/google/uuid"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // echoStreamProvider streams one message_start and one message_delta with the
 // given (already normalized) usage, as Norma's providers emit them.
 type echoStreamProvider struct {
 	completeProvider
+
 	start, delta llm.Usage
 }
 

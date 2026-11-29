@@ -11,22 +11,22 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/intercept"
 )
 
-// Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
-// with real tools (Bash: kali tooling through the recording proxy), writes the
-// FACTS it found back into the graph, and stops. It does NOT generate new
-// directions (that is the planner's job) and does NOT keep exploring toward the
-// goal on its own. Multiple workers run concurrently as goroutines.
+// KeenableSearchTitle is the X-Keenable-Title value ARTEX sends. Fixed in v1:
+// the title identifies the calling application to the provider.
+const KeenableSearchTitle = "ARTEX"
+
 // WebSearchOpts is the web-search backend selection the server pushes into each
 // agent (planner/worker/main). Enabled=false leaves the web_search tool off.
 // Backend is "ddgs" (no key), "brave-free" (BraveKey required), "tavily"
@@ -41,10 +41,6 @@ import (
 // messages API (the web_search_20250305 server tool), so each search consumes one
 // model call, and the search request is issued by DeepSeek's servers — it does NOT
 // go through the local Proxy, nor into the traffic recording.
-// KeenableSearchTitle is the X-Keenable-Title value ARTEX sends. Fixed in v1:
-// the title identifies the calling application to the provider.
-const KeenableSearchTitle = "ARTEX"
-
 type WebSearchOpts struct {
 	Enabled     bool
 	Backend     string
@@ -60,6 +56,11 @@ type WebSearchOpts struct {
 	DeepSeekModel   string
 }
 
+// Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
+// with real tools (Bash: kali tooling through the recording proxy), writes the
+// FACTS it found back into the graph, and stops. It does NOT generate new
+// directions (that is the planner's job) and does NOT keep exploring toward the
+// goal on its own. Multiple workers run concurrently as goroutines.
 type Worker struct {
 	findingRecorder FindingRecorder
 	// triage is the advisory decision-model client for closed-list judgements,
@@ -354,8 +355,10 @@ func SetRunDirMaker(f func(base, leaf string) error) { runDirMaker = f }
 // writes fail the same way an unwritable CWD would.
 func makeRunDir(base, leaf string) {
 	if runDirMaker == nil {
-		// 0775: the umask of the server decides the final bits.
-		_ = os.MkdirAll(leaf, 0o775)
+		// Without a separate executor identity only the server needs access.
+		if err := os.MkdirAll(leaf, 0o700); err != nil {
+			slog.Debug("could not create run directory", "dir", leaf, "err", err)
+		}
 		return
 	}
 	if err := runDirMaker(base, leaf); err != nil {
@@ -441,11 +444,6 @@ func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, d
 	return staticPart, dynamicHead
 }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
-	staticPart, dynamicHead := workerSystemParts(proxyAddr, caCert, dataDir, runDir)
-	return staticPart + dynamicHead
-}
-
 // assembleWorkerSystem builds the worker's SystemPrompt segments and
 // DynamicBoundary. When split is false (default), it delegates directly to
 // deferredSystem(staticPart+dynamicTail, def). When split is true
@@ -523,7 +521,7 @@ func writeIntentAutoScope(as *db.AssetStore, taskID int64, assets []*db.Asset, c
 		if a == nil {
 			continue
 		}
-		_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+		logIgnoredErr("add intent auto scope", as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP))
 	}
 }
 
@@ -745,7 +743,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
-	defer s.Close() // release the session's background-task manager (temp dir + processes)
+	defer closeAfterUse(s) // release the session's background-task manager (temp dir + processes)
 
 	// Resume prior conversation if this intent was paused/blocked/exhausted and is
 	// being re-run. The transcript ID is deterministic per intent, so if a prior
@@ -768,12 +766,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	if message != "" {
-		if alreadyRecorded {
+		switch {
+		case alreadyRecorded:
 			input = "Continue executing the new intent entered in the previous human conversation. Do not repeat actions already completed."
-		} else if len(s.Messages()) > 0 {
+		case len(s.Messages()) > 0:
 			input = workerChatMarker(requestID) + "\n[New intent entered via human conversation]\n" + message +
 				"\n\nExecute this human input immediately; after completing it, decide from the context whether the original task needs to continue."
-		} else {
+		default:
 			input += "\n\n" + workerChatMarker(requestID) + "\n[New intent entered via human conversation]\n" + message +
 				"\n\nExecute this human input first."
 		}

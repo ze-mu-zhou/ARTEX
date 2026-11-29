@@ -1,16 +1,15 @@
 package agent
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 )
 
-func hasTool(ts *ToolSet, name string) bool {
+func hasCoverageTool(ts *ToolSet) bool {
 	for _, tool := range ts.DropCoverageTools(ts.WorkerTools()) {
-		if tool.Name() == name {
+		if tool.Name() == "record_coverage" {
 			return true
 		}
 	}
@@ -21,11 +20,11 @@ func hasTool(ts *ToolSet, name string) bool {
 func TestRecordCoverageDisabledPassthrough(t *testing.T) {
 	ts := NewToolSet(nil, "worker-1")
 	ts.SetTaskID(1)
-	if !hasTool(ts, "record_coverage") {
+	if !hasCoverageTool(ts) {
 		t.Fatal("record_coverage missing with coverage on")
 	}
 	ts.SetCoverageEnabled(false)
-	if hasTool(ts, "record_coverage") {
+	if hasCoverageTool(ts) {
 		t.Fatal("record_coverage exposed with coverage off")
 	}
 	res := callGuardTool(t, ts.recordCoverage(), `{"surface":"/q","risk_area":"sqli","outcome":"no_issue_found"}`)
@@ -115,8 +114,8 @@ func TestRenderCoverageLedgerInjection(t *testing.T) {
 
 // The wrap-up lists at most 25 gaps, then counts the rest.
 func TestRenderCoverageLedgerWrapupCap(t *testing.T) {
-	var entries []db.CoverageEntry
-	for i := 0; i < 100; i++ {
+	entries := make([]db.CoverageEntry, 0, 100)
+	for i := range 100 {
 		entries = append(entries, db.CoverageEntry{Surface: "/p" + strings.Repeat("a", i%5) + string(rune('0'+i%10)), RiskArea: "xss", Outcome: db.OutcomeNeedsFollowUp})
 	}
 	got := renderCoverageLedger(db.BuildCoverageLedger(entries, nil, db.CoverageCompleteness{}), true, newDataEnvelope())
@@ -145,8 +144,8 @@ func TestRecordCoverageSeededOnExistingDB(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 	seed := func() {
 		for _, s := range BuiltinToolSeeds() {
-			schema, _ := json.Marshal(s.Schema)
-			agents, _ := json.Marshal(s.Agents)
+			schema := marshalTestJSON(t, s.Schema)
+			agents := marshalTestJSON(t, s.Agents)
 			if err := d.SeedTool(s.Key, s.Desc, schema, agents); err != nil {
 				t.Fatal(err)
 			}

@@ -1,9 +1,9 @@
 package db
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
-	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -47,7 +47,7 @@ type InterceptPending struct {
 
 const interceptRuleCols = `id, name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, created_at, updated_at`
 
-func scanInterceptRule(row interface{ Scan(...any) error }) (InterceptRule, error) {
+func scanInterceptRule(row rowScanner) (InterceptRule, error) {
 	var r InterceptRule
 	err := row.Scan(&r.ID, &r.Name, &r.Enabled, &r.Priority,
 		&r.MatchTarget, &r.MatchType, &r.Pattern, &r.Action, &r.Message,
@@ -58,11 +58,11 @@ func scanInterceptRule(row interface{ Scan(...any) error }) (InterceptRule, erro
 
 // ListInterceptRules returns all rules ordered by priority DESC then id.
 func (d *DB) ListInterceptRules() ([]InterceptRule, error) {
-	rows, err := d.Query(`SELECT ` + interceptRuleCols + ` FROM intercept_rules ORDER BY priority DESC, id`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+interceptRuleCols+` FROM intercept_rules ORDER BY priority DESC, id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []InterceptRule
 	for rows.Next() {
 		r, err := scanInterceptRule(rows)
@@ -75,8 +75,8 @@ func (d *DB) ListInterceptRules() ([]InterceptRule, error) {
 }
 
 // CreateInterceptRule inserts a new rule.
-func (d *DB) CreateInterceptRule(name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
-	row := d.QueryRow(`
+func (d *DB) CreateInterceptRule(name, matchTarget, matchType, pattern, action, message string, priority int, enabled, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
+	row := d.QueryRowContext(context.Background(), `
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 RETURNING `+interceptRuleCols,
@@ -85,8 +85,8 @@ RETURNING `+interceptRuleCols,
 }
 
 // UpdateInterceptRule replaces all editable fields of an existing rule.
-func (d *DB) UpdateInterceptRule(id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
-	row := d.QueryRow(`
+func (d *DB) UpdateInterceptRule(id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
+	row := d.QueryRowContext(context.Background(), `
 UPDATE intercept_rules
    SET name=$2, enabled=$3, priority=$4, match_target=$5,
        match_type=$6, pattern=$7, action=$8, message=$9,
@@ -99,13 +99,13 @@ RETURNING `+interceptRuleCols,
 
 // DeleteInterceptRule removes a rule.
 func (d *DB) DeleteInterceptRule(id int64) error {
-	_, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, id)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM intercept_rules WHERE id=$1`, id)
 	return err
 }
 
 // ToggleInterceptRule flips the enabled state of a rule.
 func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
-	_, err := d.Exec(`UPDATE intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
+	_, err := d.ExecContext(context.Background(), `UPDATE intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
 	return err
 }
 
@@ -131,7 +131,7 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 		ruleIDPtr = &ruleID
 	}
 	var id int64
-	err := d.QueryRow(`
+	err := d.QueryRowContext(context.Background(), `
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
@@ -140,7 +140,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 
 // DecideInterceptPending updates a pending record's status (allowed/denied/timeout).
 func (d *DB) DecideInterceptPending(id int64, status string) error {
-	_, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW() WHERE id=$1`, id, status)
+	_, err := d.ExecContext(context.Background(), `UPDATE intercept_pending SET status=$2, decided_at=NOW() WHERE id=$1`, id, status)
 	return err
 }
 
@@ -173,7 +173,7 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 		decidedBy = "rule"
 	}
 	var id int64
-	err := d.QueryRow(`
+	err := d.QueryRowContext(context.Background(), `
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit, decided_by)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10, $11) RETURNING id`,
 		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), firstAudit(audits), decidedBy).Scan(&id)
@@ -182,18 +182,18 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10, $11) RETURNING id`,
 
 const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source, decided_by`
 
-func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
+func scanInterceptPending(s rowScanner, p *InterceptPending) error {
 	return s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
 		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource, &p.DecidedBy)
 }
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
 func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
-	rows, err := d.Query(`SELECT ` + interceptPendingCols + ` FROM intercept_pending WHERE status='pending' ORDER BY created_at DESC`)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+interceptPendingCols+` FROM intercept_pending WHERE status='pending' ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []InterceptPending
 	for rows.Next() {
 		var p InterceptPending
@@ -209,24 +209,22 @@ func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
 func (d *DB) GetInterceptPending(id int64) (*InterceptPending, error) {
 	var p InterceptPending
 	err := scanInterceptPending(
-		d.QueryRow(`SELECT `+interceptPendingCols+` FROM intercept_pending WHERE id=$1`, id),
+		d.QueryRowContext(context.Background(), `SELECT `+interceptPendingCols+` FROM intercept_pending WHERE id=$1`, id),
 		&p,
 	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	return &p, err
+	return optionalRow(&p, err)
 }
 
 // InterceptApprovalRow is intercept_pending enriched with conversation and rule info.
 type InterceptApprovalRow struct {
 	InterceptPending
+
 	ConvTitle    string `json:"conv_title"`
 	ConvAgentKey string `json:"conv_agent_key"`
 	RuleName     string `json:"rule_name"`
 }
 
-func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *InterceptApprovalRow) error {
+func scanInterceptApprovalRow(rows rowScanner, r *InterceptApprovalRow) error {
 	return rows.Scan(
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
@@ -239,7 +237,7 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 const ModelReasonPrefix = "[model]"
 
 // legacyModelReasonPrefix is what the judge wrote before the UI translation (e233c02).
-const legacyModelReasonPrefix = "[模型]"
+const legacyModelReasonPrefix = "[\u6a21\u578b]"
 
 // isModelReason reports whether reason was written by the model judge. The
 // comparison ignores case: readers used to expect "[Model]" while the writer
@@ -297,20 +295,11 @@ func firstAudit(audits []*InterceptAudit) any {
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)
 // joined with conversation and rule info.
 func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
+	rows, err := d.QueryContext(context.Background(), approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []InterceptApprovalRow
-	for rows.Next() {
-		var r InterceptApprovalRow
-		if err := scanInterceptApprovalRow(rows, &r); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []InterceptApprovalRow(nil), func(r *InterceptApprovalRow) error { return scanInterceptApprovalRow(rows, r) })
 }
 
 // InterceptApprovalFilter combines exact status, decision-source and
@@ -328,20 +317,11 @@ func (d *DB) ListAllInterceptsPage(page, size int, filter InterceptApprovalFilte
 
 // ListTaskIntercepts returns all intercept_pending rows for a specific task (newest first).
 func (d *DB) ListTaskIntercepts(taskID string) ([]InterceptApprovalRow, error) {
-	rows, err := d.Query(approvalRowSelect+` WHERE ip.task_id=$1 ORDER BY ip.created_at DESC`, taskID)
+	rows, err := d.QueryContext(context.Background(), approvalRowSelect+` WHERE ip.task_id=$1 ORDER BY ip.created_at DESC`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []InterceptApprovalRow
-	for rows.Next() {
-		var r InterceptApprovalRow
-		if err := scanInterceptApprovalRow(rows, &r); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return collectRows(rows, []InterceptApprovalRow(nil), func(r *InterceptApprovalRow) error { return scanInterceptApprovalRow(rows, r) })
 }
 
 // ListTaskInterceptsPage is the paginated variant of ListTaskIntercepts.
@@ -350,6 +330,7 @@ func (d *DB) ListTaskInterceptsPage(taskID string, page, size int, filter Interc
 }
 
 func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptApprovalFilter) ([]InterceptApprovalRow, int, error) {
+	ctx := context.Background()
 	if page < 1 {
 		page = 1
 	}
@@ -366,7 +347,7 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	add := func(column, value string) {
 		if value != "" {
 			args = append(args, value)
-			conditions = append(conditions, column+"=$"+fmt.Sprint(len(args)))
+			conditions = append(conditions, column+"=$"+strconv.Itoa(len(args)))
 		}
 	}
 	add("ip.task_id", taskID)
@@ -381,21 +362,21 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
 	var total int
-	if err := d.QueryRow("SELECT COUNT(*) FROM intercept_pending ip"+where, args...).Scan(&total); err != nil {
+	if err := d.QueryRowContext(ctx, "SELECT COUNT(*) FROM intercept_pending ip"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
 	limitArg := len(args) + 1
 	offsetArg := limitArg + 1
 	dataQ := approvalRowSelect + where +
-		" ORDER BY ip.created_at DESC, ip.id DESC LIMIT $" + fmt.Sprint(limitArg) +
-		" OFFSET $" + fmt.Sprint(offsetArg)
+		" ORDER BY ip.created_at DESC, ip.id DESC LIMIT $" + strconv.Itoa(limitArg) +
+		" OFFSET $" + strconv.Itoa(offsetArg)
 	args = append(args, size, offset)
-	rows, err := d.Query(dataQ, args...)
+	rows, err := d.QueryContext(ctx, dataQ, args...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []InterceptApprovalRow{}
 	for rows.Next() {
 		var r InterceptApprovalRow

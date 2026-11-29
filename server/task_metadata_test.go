@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -34,7 +33,7 @@ func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	body, _ := json.Marshal(map[string]any{"name": "  renamed task  ", "pinned": true})
+	body := mustJSON(map[string]any{"name": "  renamed task  ", "pinned": true})
 	req := httptest.NewRequest(http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
@@ -54,7 +53,7 @@ func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 		t.Fatalf("unexpected task patch response: %+v", updated)
 	}
 
-	body, _ = json.Marshal(map[string]any{"name": strings.Repeat("x", maxTaskNameRunes+1)})
+	body = mustJSON(map[string]any{"name": strings.Repeat("x", maxTaskNameRunes+1)})
 	req = httptest.NewRequest(http.MethodPatch, "/api/tasks/"+task.ID, bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec = httptest.NewRecorder()
@@ -91,7 +90,7 @@ func TestConversationBatchDeleteReportsMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	missing := int64(1<<62 - 1)
-	body, _ := json.Marshal(map[string]any{"ids": []int64{first.ID, missing, second.ID}})
+	body := mustJSON(map[string]any{"ids": []int64{first.ID, missing, second.ID}})
 	req := httptest.NewRequest(http.MethodPost, "/api/conversations/delete/batch", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
@@ -114,6 +113,6 @@ func TestConversationBatchDeleteReportsMissing(t *testing.T) {
 		}
 	}
 	if response.Items[1].Error == "" {
-		t.Fatalf("missing conversation %s must include an error", fmt.Sprint(missing))
+		t.Fatalf("missing conversation %s must include an error", strconv.FormatInt(missing, 10))
 	}
 }

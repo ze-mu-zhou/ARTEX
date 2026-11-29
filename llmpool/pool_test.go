@@ -73,8 +73,8 @@ func okProv(name, text string) *fakeProv {
 }
 
 // failProv builds a provider that fails immediately (before any event) with status.
-func failProv(name string, status int) *fakeProv {
-	return &fakeProv{name: name, errs: []error{fmt.Errorf("anthropic: status %d: nope", status)}}
+func failProv(name string) *fakeProv {
+	return &fakeProv{name: name, errs: []error{errors.New("anthropic: status 402: nope")}}
 }
 
 func member(id int64, name string, rank int, p llm.Provider) *Member {
@@ -96,7 +96,7 @@ func drain(seq iter.Seq2[llm.StreamEvent, error]) (string, error) {
 }
 
 func TestFailoverOnNoCredit(t *testing.T) {
-	a, b := failProv("a", 402), okProv("b", "hello")
+	a, b := failProv("a"), okProv("b", "hello")
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, NewRegistry(nil, nil))
 
 	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
@@ -114,7 +114,7 @@ func TestFailoverOnNoCredit(t *testing.T) {
 // A 402 is deterministic: one failure must open the breaker, so the NEXT request
 // skips that profile entirely instead of paying for another round-trip.
 func TestHardFailureTripsBreakerImmediately(t *testing.T) {
-	a, b := failProv("a", 402), okProv("b", "x")
+	a, b := failProv("a"), okProv("b", "x")
 	reg := NewRegistry(nil, nil)
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
 
@@ -190,7 +190,7 @@ func TestNoFailoverAfterEmit(t *testing.T) {
 	a := &fakeProv{
 		name:   "a",
 		events: [][]llm.StreamEvent{{{Type: llm.SETextDelta, Text: "partial"}}},
-		errs:   []error{fmt.Errorf("anthropic: status 500: mid-stream drop")},
+		errs:   []error{errors.New("anthropic: status 500: mid-stream drop")},
 	}
 	b := okProv("b", "full")
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, NewRegistry(nil, nil))
@@ -305,7 +305,7 @@ func TestAllTrippedStillProbesHead(t *testing.T) {
 }
 
 func TestExhaustedChainReportsClearly(t *testing.T) {
-	a, b := failProv("a", 402), failProv("b", 402)
+	a, b := failProv("a"), failProv("b")
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, NewRegistry(nil, nil))
 
 	_, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
@@ -317,7 +317,7 @@ func TestExhaustedChainReportsClearly(t *testing.T) {
 // Equal-rank members take turns leading, so duplicate keys share the load.
 func TestEqualRankRotates(t *testing.T) {
 	a, b := okProv("a", "a"), okProv("b", "b")
-	head := member(1, "head", RankActive, failProv("head", 402))
+	head := member(1, "head", RankActive, failProv("head"))
 	p := New([]*Member{head, member(2, "a", 5, a), member(3, "b", 5, b)}, NewRegistry(nil, nil))
 
 	first := map[string]int{}
@@ -373,7 +373,7 @@ func TestExpiredWindowIsClosed(t *testing.T) {
 // A provider error body in Chinese is cut at 300 bytes; the cut must not split
 // a rune, or the breaker's last_error is rejected by PostgreSQL as invalid UTF-8.
 func TestTrimErrKeepsValidUTF8(t *testing.T) {
-	err := errors.New("openai: status 503: " + strings.Repeat("服务暂时不可用，请稍后重试。", 10))
+	err := errors.New("openai: status 503: " + strings.Repeat("\u670d\u52a1\u6682\u65f6\u4e0d\u53ef\u7528，\u8bf7\u7a0d\u540e\u91cd\u8bd5。", 10))
 	got := trimErr(err)
 	if !utf8.ValidString(got) {
 		t.Fatalf("trimErr returned invalid UTF-8: %q", got)

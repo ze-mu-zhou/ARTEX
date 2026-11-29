@@ -13,10 +13,11 @@ import (
 	"strconv"
 	"unicode/utf8"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/evidence"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
@@ -26,7 +27,7 @@ func (s *Server) evidenceStore() *evidence.Store {
 // Add only new optional properties; preserve edited descriptions, existing
 // properties, agent bindings and disabled flags. The one-time flag also keeps
 // subsequent user unbinding of the evidence reader intact.
-func (s *Server) seedFindingTrafficTools() {
+func (s *Server) seedFindingTrafficTools(ctx context.Context) {
 	const flag = "finding_traffic_tools_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
@@ -64,7 +65,7 @@ func (s *Server) seedFindingTrafficTools() {
 		if len(properties[name]) == 0 {
 			return
 		}
-		_, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
+		_, err = s.m.pg.ExecContext(ctx, `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties',$2::text],$3::jsonb,true),updated_at=now()
 WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)`, key, name, string(properties[name]))
 		if err != nil {
 			log.Printf("[evidence] upgrade tool %s: %v", key, err)
@@ -249,7 +250,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	if err != nil {
 		return out, err
 	}
-	defer f.Close()
+	defer closeQuietly(f, "evidence file")
 	if offset > total {
 		return out, errors.New("offset exceeds the body length")
 	}
@@ -338,12 +339,13 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 			evidenceError(w, err)
 			return
 		}
-		defer f.Close()
+		defer closeQuietly(f, "evidence file")
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"evidence-%d-%s.bin\"", bid, side))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		_, _ = io.Copy(w, f)
+		_, err = io.Copy(w, f)
+		logIgnoredErr("write evidence download", err)
 		return
 	}
 	offset, length := int64(0), int64(8192)
@@ -370,10 +372,11 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 		objSchema(map[string]any{"finding_id": strParam("standalone finding record ID"), "binding_id": strParam("binding ID from the list; omit to return the list"), "side": strParam("request or response, default response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				FindingID      json.RawMessage `json:"finding_id"`
-				BindingID      json.RawMessage `json:"binding_id"`
-				Side           string          `json:"side"`
-				Offset, Length int64
+				FindingID json.RawMessage `json:"finding_id"`
+				BindingID json.RawMessage `json:"binding_id"`
+				Side      string          `json:"side"`
+				Offset    int64           `json:"offset"`
+				Length    int64           `json:"length"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(err.Error()), nil

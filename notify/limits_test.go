@@ -29,7 +29,10 @@ func limitsItem() Item {
 // feishuContent returns the lark_md text of the card's element idx.
 func feishuContent(t *testing.T, m Message, idx int) string {
 	t.Helper()
-	card, _ := feishuCard(m)
+	card, _, err := feishuCard(m)
+	if err != nil {
+		t.Fatal(err)
+	}
 	elements, _ := card["elements"].([]any)
 	if idx >= len(elements) {
 		t.Fatalf("card has %d elements, cannot get element %d", len(elements), idx)
@@ -137,9 +140,9 @@ func TestFeishuUntruncatedItemStaysWithinBodyLimit(t *testing.T) {
 	huge := limitsItem()
 	huge.DetailURL = "https://artex.local/function/findings/detail?id=42"
 	// 36000 bytes of CJK: also checks that the cut lands on a character boundary.
-	huge.Summary = strings.Repeat("漏洞摘要", 3000)
+	huge.Summary = strings.Repeat("\u6f0f\u6d1e\u6458\u8981", 3000)
 	huge.Assets = nil
-	for i := 0; i < 1500; i++ {
+	for i := range 1500 {
 		huge.Assets = append(huge.Assets, "host"+itoa(i+1)+".example.com")
 	}
 

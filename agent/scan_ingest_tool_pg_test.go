@@ -7,8 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // ingest_scan_output (PG): an nmap file writes its assets through insert_assets
@@ -39,7 +40,7 @@ func TestIngestScanOutputPG(t *testing.T) {
 	tool := tsx.ingestScanOutput()
 	call := func(path string) (map[string]any, actool.Result) {
 		t.Helper()
-		in, _ := json.Marshal(map[string]string{"format": "nmap-xml", "path": path})
+		in := marshalTestJSON(t, map[string]string{"format": "nmap-xml", "path": path})
 		res, err := tool.Call(context.Background(), in, &actool.ToolContext{WorkingDir: dir})
 		if err != nil {
 			t.Fatal(err)
@@ -144,7 +145,7 @@ func TestIngestScanOutputJSONPG(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, format+".out"), []byte(formats[format]), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		in, _ := json.Marshal(map[string]string{"format": format, "path": format + ".out"})
+		in := marshalTestJSON(t, map[string]string{"format": format, "path": format + ".out"})
 		res, err := tool.Call(context.Background(), in, &actool.ToolContext{WorkingDir: dir})
 		var out map[string]any
 		if err != nil || res.IsError || json.Unmarshal([]byte(res.Flatten()), &out) != nil ||
@@ -226,7 +227,7 @@ func TestIngestScanOutputUserinfoPG(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "scan.out"), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		in, _ := json.Marshal(map[string]string{"format": format, "path": "scan.out"})
+		in := marshalTestJSON(t, map[string]string{"format": format, "path": "scan.out"})
 		res, err := tool.Call(context.Background(), in, &actool.ToolContext{WorkingDir: dir})
 		var out map[string]any
 		if err != nil || res.IsError || json.Unmarshal([]byte(res.Flatten()), &out) != nil ||

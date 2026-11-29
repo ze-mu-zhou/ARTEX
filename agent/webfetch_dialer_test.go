@@ -15,10 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Step 2.1: the WebFetch tool of every agent kind connects through the pinned
@@ -39,7 +40,7 @@ func (r *tableResolver) LookupIPs(_ context.Context, host string) ([]netip.Addr,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.n++
-	var out []netip.Addr
+	out := make([]netip.Addr, 0, len(r.answers[host]))
 	for _, ip := range r.answers[host] {
 		out = append(out, netip.MustParseAddr(ip))
 	}
@@ -127,7 +128,7 @@ func listener(t *testing.T, body string) (addr, port string, hits *atomic.Int64)
 // runAgentKind runs one scripted WebFetch call with the agent kind on ctx.
 func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Context, rawURL string) {
 	t.Helper()
-	prov := toolCallThenStop("WebFetch", fetchInputJSON(rawURL))
+	prov := toolCallThenStop("WebFetch", fetchInputJSON(t, rawURL))
 	switch kind {
 	case "worker":
 		payload := map[string]any{"summary": "dial probe"}
@@ -135,7 +136,7 @@ func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Con
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := json.Marshal(payload)
+		raw := marshalTestJSON(t, payload)
 		w := NewWorker(prov, "test-model", f.workDir, nil, 0, 3)
 		if _, _, err := w.Execute(ctx, "work#1", f.expID, nil, f.ts, &db.Node{ID: intentID, Payload: raw}, passHooks{}, nil, nil, nil); err != nil {
 			t.Fatal(err)
@@ -244,7 +245,7 @@ func TestWebFetchRetryAfterLiveSwitchIsPinned(t *testing.T) {
 	on.Store(true)
 	pinTarget(t, d, scope, "http://a.example:"+port+"/")
 	call := func(u string) (string, bool) {
-		r, err := tools[0].Call(ctx, json.RawMessage(fetchInputJSON(u)), &actool.ToolContext{})
+		r, err := tools[0].Call(ctx, json.RawMessage(fetchInputJSON(t, u)), &actool.ToolContext{})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -141,7 +141,8 @@ func rawSecrets(t *testing.T, d *DB, r secretRows) string {
 	if !isEncrypted(a) || !isSealed(colMCPEnv, b) || !isEncrypted(c) || !isSealed(colNotifConfig, e) || !isEncrypted(px) {
 		t.Fatal("a stored secret is not encrypted")
 	}
-	vals := []string{a, b, c, e, px}
+	vals := make([]string, 0, 5+len(secretSettingKeys))
+	vals = append(vals, a, b, c, e, px)
 	for _, k := range secretSettingKeys {
 		var v string
 		if err := d.QueryRow(`SELECT value FROM settings WHERE key=$1`, k).Scan(&v); err != nil || !isEncrypted(v) {
@@ -172,18 +173,22 @@ func assertPlainReads(t *testing.T, d *DB, r secretRows) {
 			}
 		}
 	}
+	var gotSb175 strings.Builder
 	for k, want := range secretSettingValues {
 		if v, ok, err := d.GetSetting(k); err != nil || !ok || v != want {
 			t.Fatalf("GetSetting(%s) = %q %v %v", k, v, ok, err)
 		}
-		got += want
+		gotSb175.WriteString(want)
 	}
+	got += gotSb175.String()
 	ms, _ := d.ListMCP()
+	var gotSb182 strings.Builder
 	for _, m := range ms {
 		if m.ID == r.mcp {
-			got += string(m.Env)
+			gotSb182.WriteString(string(m.Env))
 		}
 	}
+	got += gotSb182.String()
 	if creds, err := d.TaskCredentials(r.task); err == nil && len(creds) == 1 {
 		got += creds[0].Password
 	}

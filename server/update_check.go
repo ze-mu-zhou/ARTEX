@@ -62,7 +62,7 @@ func (u *updateCheck) newerVersion(ctx context.Context, now time.Time, current s
 // fetchLatestRelease sends only a generic User-Agent: no cookies, no host or
 // user identifiers.
 func fetchLatestRelease(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, updateCheckURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, updateCheckURL, http.NoBody)
 	if err != nil {
 		return "", err
 	}
@@ -72,7 +72,7 @@ func fetchLatestRelease(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer closeQuietly(resp.Body, "update response")
 	if resp.StatusCode != http.StatusOK {
 		return "", errors.New("update check: " + resp.Status)
 	}

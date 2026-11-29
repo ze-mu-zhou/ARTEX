@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -87,9 +88,6 @@ func IsTerminal(status string) bool {
 	return status == "done" || status == "failed" || status == "timeout"
 }
 
-// CreateTask creates an exploration + task in one transaction and returns the task.
-// timeoutSeconds is the task-level wall-clock budget (0 = no limit); deadline_at is
-// stamped later at first real run (see engine), not here.
 // MinPlanHeartbeatSeconds is the floor of the planner heartbeat interval = default = 10min.
 // Anything below it (including a missing 0 / negative / misconfigured small value) is
 // raised to 10min, to avoid hammering the planner.
@@ -144,6 +142,9 @@ func normalizeHeartbeat(sec int) int {
 	return sec
 }
 
+// CreateTask creates an exploration + task in one transaction and returns the task.
+// timeoutSeconds is the task-level wall-clock budget (0 = no limit); deadline_at is
+// stamped later at first real run (see engine), not here.
 func (d *DB) CreateTask(description, goal string, llmProfileID *int64, timeoutSeconds, planHeartbeatSeconds int) (*Task, error) {
 	var ids []int64
 	if llmProfileID != nil {
@@ -192,13 +193,14 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		return nil, err
 	}
 	opts.CompanyIDs = companyIDs
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var expID int64
-	if err := tx.QueryRow(`INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`, description, goal).Scan(&expID); err != nil {
+	if err := tx.QueryRowContext(ctx, `INSERT INTO explorations(description, goal) VALUES ($1,$2) RETURNING id`, description, goal).Scan(&expID); err != nil {
 		return nil, err
 	}
 	// origin fact: the exploration graph's root, a KindFact node (state='origin')
@@ -206,32 +208,52 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	// it, and the seeded target asset is anchored to it as lineage (the asset graph
 	// is global and shared, not isolated per task). Being a fact (not a special 'begin' kind) lets every
 	// intent uniformly connect to a fact node, including the first ones.
-	originPayload, _ := json.Marshal(map[string]any{
+	originPayload, err := json.Marshal(map[string]any{
 		"summary":     "Task origin: " + description + "; Goal: " + goal,
 		"description": description,
 		"goal":        goal,
 	})
-	if _, err := tx.Exec(`
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
 		return nil, err
 	}
+	t, err := insertTaskRecord(ctx, tx, description, goal, expID, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
+		return nil, err
+	}
+	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
+		return nil, err
+	}
+	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
+		return nil, err
+	}
+	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
+		return nil, err
+	}
+	if len(opts.LLMProfileIDs) == 0 {
+		t.LLMFailoverState = "default"
+	} else {
+		t.LLMFailoverState = "ready"
+	}
+	return t, tx.Commit()
+}
+
+func insertTaskRecord(ctx context.Context, tx *sql.Tx, description, goal string, expID int64, opts TaskCreateOptions) (*Task, error) {
 	if opts.TimeoutSeconds < 0 {
 		opts.TimeoutSeconds = 0
 	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
-	var categoryName string
-	if opts.CategoryID != nil {
-		if *opts.CategoryID <= 0 {
-			return nil, fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
-		}
-		if err := tx.QueryRow(`SELECT name FROM task_categories WHERE id=$1`, *opts.CategoryID).Scan(&categoryName); err != nil {
-			if err == sql.ErrNoRows {
-				return nil, ErrTaskCategoryNotFound
-			}
-			return nil, err
-		}
+	categoryName, err := taskCategoryName(ctx, tx, opts.CategoryID)
+	if err != nil {
+		return nil, err
 	}
 	var active *int64
 	if len(opts.LLMProfileIDs) > 0 {
@@ -259,30 +281,28 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	t.LLMRotate = rotate
 	t.TargetGate = opts.TargetGate != nil && *opts.TargetGate
-	if err := tx.QueryRow(`
+	if err := tx.QueryRowContext(ctx, `
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate)
 VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12)
 RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
-	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
-		return nil, err
+	return t, nil
+}
+
+func taskCategoryName(ctx context.Context, tx *sql.Tx, id *int64) (string, error) {
+	if id == nil {
+		return "", nil
 	}
-	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
-		return nil, err
+	if *id <= 0 {
+		return "", fmt.Errorf("%w: category id must be positive", ErrTaskCategoryInvalid)
 	}
-	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
-		return nil, err
+	var name string
+	err := tx.QueryRowContext(ctx, `SELECT name FROM task_categories WHERE id=$1`, *id).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrTaskCategoryNotFound
 	}
-	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
-		return nil, err
-	}
-	if len(opts.LLMProfileIDs) == 0 {
-		t.LLMFailoverState = "default"
-	} else {
-		t.LLMFailoverState = "ready"
-	}
-	return t, tx.Commit()
+	return name, err
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {
@@ -295,7 +315,8 @@ func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {
 		return err
 	}
 	var inserted int
-	err := tx.QueryRow(`
+	ctx := context.Background()
+	err := tx.QueryRowContext(ctx, `
 WITH requested(company_id, position) AS (
     SELECT company_id, position
     FROM unnest($2::bigint[]) WITH ORDINALITY AS requested(company_id, position)
@@ -318,7 +339,7 @@ SELECT count(*) FROM inserted`, taskID, companyIDs).Scan(&inserted)
 	// Updating task_ids fires sync_task_asset_links, which first creates generic
 	// source rows. The provenance upsert must therefore run afterwards so the
 	// company name and creation-time reason remain visible to operators.
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 UPDATE assets
 SET task_ids=CASE
     WHEN $1=ANY(task_ids) THEN task_ids
@@ -327,7 +348,7 @@ END
 WHERE company_id=ANY($2::bigint[])`, taskID, companyIDs); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
 SELECT $1, asset.id, $3, 'associated with company at task creation: ' || company.name
 FROM assets asset
@@ -350,12 +371,16 @@ func insertTaskRelations(tx *sql.Tx, taskID int64, sourceIDs []int64) error {
 			return fmt.Errorf("invalid or duplicate source task id %d", sourceID)
 		}
 		seen[sourceID] = true
-		res, err := tx.Exec(`INSERT INTO task_relations(task_id, source_task_id)
+		res, err := tx.ExecContext(context.Background(), `INSERT INTO task_relations(task_id, source_task_id)
 SELECT $1, id FROM tasks WHERE id=$2 AND deleted_at IS NULL`, taskID, sourceID)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
 			return fmt.Errorf("source task %d not found", sourceID)
 		}
 	}
@@ -369,7 +394,7 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 			return fmt.Errorf("invalid or duplicate LLM profile id %d", profileID)
 		}
 		seen[profileID] = true
-		if _, err := tx.Exec(`INSERT INTO task_llm_profiles(task_id, profile_id, position) VALUES ($1,$2,$3)`, taskID, profileID, position); err != nil {
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO task_llm_profiles(task_id, profile_id, position) VALUES ($1,$2,$3)`, taskID, profileID, position); err != nil {
 			return err
 		}
 	}
@@ -380,7 +405,7 @@ const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
 description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(plan_quiet_mode,true), COALESCE(coverage_enabled,true), COALESCE(llm_rotate,false), first_run_at, deadline_at, target_gate`
 
-func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
+func scanTask(sc rowScanner) (*Task, error) {
 	var t Task
 	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.PlanQuietMode, &t.CoverageEnabled, &t.LLMRotate, &t.FirstRunAt, &t.DeadlineAt, &t.TargetGate); err != nil {
 		return nil, err
@@ -391,19 +416,19 @@ func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 
 // SetParentRef records a task's parent task id (orchestration agent spawn_task association).
 func (d *DB) SetParentRef(id int64, parentRef string) error {
-	_, err := d.Exec(`UPDATE tasks SET parent_ref=NULLIF($2,'') WHERE id=$1`, id, parentRef)
+	_, err := d.ExecContext(context.Background(), `UPDATE tasks SET parent_ref=NULLIF($2,'') WHERE id=$1`, id, parentRef)
 	return err
 }
 
 // ListTasks returns alive tasks with pinned tasks first, then newest ids.
 func (d *DB) ListTasks() ([]*Task, error) {
 	// id is a BIGSERIAL, so tasks created at the same instant still have a stable, unique order.
-	rows, err := d.Query(`SELECT ` + taskCols + ` FROM tasks WHERE deleted_at IS NULL
+	rows, err := d.QueryContext(context.Background(), `SELECT `+taskCols+` FROM tasks WHERE deleted_at IS NULL
 ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []*Task
 	for rows.Next() {
 		t, err := scanTask(rows)
@@ -415,7 +440,7 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, id DESC`)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows.Close()
+	closeRows(rows)
 	if err := d.hydrateTasksContext(out); err != nil {
 		return nil, err
 	}
@@ -435,7 +460,7 @@ type TaskPatch struct {
 // UpdateTask applies a partial task name/pin mutation and returns the updated row.
 // Re-pinning an already pinned task preserves its original position.
 func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
-	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
+	task, err := scanTask(d.QueryRowContext(context.Background(), `UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
@@ -446,23 +471,17 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 	target_gate = CASE WHEN $7::boolean THEN $8 ELSE target_gate END
 WHERE id=$1 AND deleted_at IS NULL
 RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.PlanQuietMode != nil, patch.PlanQuietMode, patch.TargetGate != nil, patch.TargetGate))
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[Task](nil, err)
 	}
 	return task, nil
 }
 
 // GetTask returns one alive task (nil if not found/deleted).
 func (d *DB) GetTask(id int64) (*Task, error) {
-	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))
+	t, err := scanTask(d.QueryRowContext(context.Background(), `SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))
 	if err != nil {
-		if err.Error() == "sql: no rows in result set" {
-			return nil, nil
-		}
-		return nil, err
+		return optionalRow[Task](nil, err)
 	}
 	if err := d.hydrateTaskContext(t); err != nil {
 		return nil, err
@@ -472,7 +491,7 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 
 // SetPaused persists a task's paused flag.
 func (d *DB) SetPaused(id int64, paused bool) error {
-	_, err := d.Exec(`UPDATE tasks SET paused=$1 WHERE id=$2`, paused, id)
+	_, err := d.ExecContext(context.Background(), `UPDATE tasks SET paused=$1 WHERE id=$2`, paused, id)
 	return err
 }
 
@@ -482,7 +501,7 @@ func (d *DB) Enqueue(id int64, mode string) error {
 	if mode != "bootstrap" && mode != "resume" {
 		return fmt.Errorf("invalid queue mode %q", mode)
 	}
-	_, err := d.Exec(`UPDATE tasks
+	_, err := d.ExecContext(context.Background(), `UPDATE tasks
 SET queued=true,
     queued_at=CASE WHEN queued THEN COALESCE(queued_at, now()) ELSE now() END,
     queue_mode=CASE
@@ -496,7 +515,7 @@ WHERE id=$1`, id, mode)
 // Dequeue removes the concurrency hold. clearMode is false when a user pauses a
 // queued task, preserving whether its next admission must bootstrap or resume.
 func (d *DB) Dequeue(id int64, clearMode bool) error {
-	_, err := d.Exec(`UPDATE tasks
+	_, err := d.ExecContext(context.Background(), `UPDATE tasks
 SET queued=false,
     queued_at=NULL,
     queue_mode=CASE WHEN $2 THEN '' ELSE queue_mode END
@@ -518,7 +537,7 @@ func (d *DB) SetQueued(id int64, queued bool) error {
 // stable); moving back to a non-terminal state clears it, so a re-run has no stale
 // finish time (and no stale end_reason).
 func (d *DB) SetStatus(id int64, status string) error {
-	_, err := d.Exec(`
+	_, err := d.ExecContext(context.Background(), `
 UPDATE tasks
    SET status = $1,
        completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
@@ -534,7 +553,7 @@ UPDATE tasks
 // endReason is stored with the status in the same statement (empty = normal end,
 // EndReasonBudget = run-budget wrap-up); a losing writer stores nothing.
 func (d *DB) SetTerminalStatusGuarded(id int64, status, endReason string) (won bool, err error) {
-	res, err := d.Exec(`
+	res, err := d.ExecContext(context.Background(), `
 UPDATE tasks
    SET status = $1,
        completed_at = COALESCE(completed_at, now()),
@@ -543,14 +562,14 @@ UPDATE tasks
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ClearRunEndReason drops the end_reason of a task that is running again (a
 // revived run). A terminal task keeps its reason.
 func (d *DB) ClearRunEndReason(id int64) error {
-	_, err := d.Exec(`UPDATE tasks SET end_reason='' WHERE id=$1 AND end_reason<>'' AND status NOT IN ('done','failed','timeout')`, id)
+	_, err := d.ExecContext(context.Background(), `UPDATE tasks SET end_reason='' WHERE id=$1 AND end_reason<>'' AND status NOT IN ('done','failed','timeout')`, id)
 	return err
 }
 
@@ -560,7 +579,7 @@ func (d *DB) ClearRunEndReason(id int64) error {
 // leaves deadline_at NULL (no limit). Returns the resulting deadline (nil = unlimited/unchanged).
 func (d *DB) StampFirstRun(id int64, timeoutSeconds int) (*time.Time, error) {
 	var deadline *time.Time
-	err := d.QueryRow(`
+	err := d.QueryRowContext(context.Background(), `
 UPDATE tasks
    SET first_run_at = COALESCE(first_run_at, now()),
        deadline_at  = CASE
@@ -604,46 +623,93 @@ func (d *DB) DeleteTaskCascadePrepared(
 	prepare func(TaskDeletePreparation) error,
 ) (TaskDeleteResult, error) {
 	var result TaskDeleteResult
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var expID int64
-	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE`, id).Scan(&expID); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT exploration_id FROM tasks WHERE id=$1 FOR UPDATE`, id).Scan(&expID); err != nil {
 		if err == sql.ErrNoRows {
 			return result, nil // already gone
 		}
 		return result, err
 	}
 
+	if err := prepareTaskAssetDeletion(ctx, tx, id, expID, deleteAssets, prepare); err != nil {
+		return result, err
+	}
+	if deleteAssets {
+		if err := deleteTaskAssets(ctx, tx, id, expID, &result); err != nil {
+			return result, err
+		}
+	}
+	if deleteFindings {
+		res, err := tx.ExecContext(ctx, `DELETE FROM findings WHERE task_id = $1`, id)
+		if err != nil {
+			return result, err
+		}
+		result.FindingsDeleted, err = res.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+	}
+	if deleteLLMRecords {
+		res, err := tx.ExecContext(ctx, `DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
+		if err != nil {
+			return result, err
+		}
+		result.LLMRecordsDeleted, err = res.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+	}
+	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
+	// task — it is kept as historical accounting even after the task is gone.
+	// Target pins and approval rows are kept as history too: the pins are revoked,
+	// the open target requests settled, in this transaction.
+	if err := revokeTaskPins(tx, id); err != nil {
+		return result, err
+	}
+	if err := settleTaskTargetRequests(tx, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tasks WHERE id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM explorations WHERE id=$1`, expID); err != nil {
+		return result, err
+	}
+	return result, tx.Commit()
+}
+
+func prepareTaskAssetDeletion(ctx context.Context, tx *sql.Tx, id, expID int64, deleteAssets bool, prepare func(TaskDeletePreparation) error) error {
 	// SHARE ROW EXCLUSIVE conflicts with every INSERT/UPDATE/DELETE on these
 	// tables and with another coordinated deletion. Taking both in one fixed order
 	// prevents phantoms (a distinct asset row for the same host) as well as new
 	// ownership/anchor references until the deletion transaction commits.
 	if deleteAssets || prepare != nil {
-		if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return result, err
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
 		}
 	}
-	if prepare != nil {
-		hosts, err := hostsForTaskDeletion(tx, id, expID)
-		if err != nil {
-			return result, err
-		}
-		if err := prepare(TaskDeletePreparation{
-			ExplorationID: expID,
-			TrafficHosts:  hosts,
-		}); err != nil {
-			return result, err
-		}
+	if prepare == nil {
+		return nil
 	}
-	if deleteAssets {
-		// Ownership is the union of explicit task_ids and this exploration's anchors.
-		// An asset is deletable only when no other live task references it through
-		// either mechanism. This covers legacy anchor-only seeds without destroying
-		// evidence anchored by another task.
-		res, err := tx.Exec(`
+	hosts, err := hostsForTaskDeletion(tx, id, expID)
+	if err != nil {
+		return err
+	}
+	return prepare(TaskDeletePreparation{ExplorationID: expID, TrafficHosts: hosts})
+}
+
+func deleteTaskAssets(ctx context.Context, tx *sql.Tx, id, expID int64, result *TaskDeleteResult) error {
+	// Ownership is the union of explicit task_ids and this exploration's anchors.
+	// An asset is deletable only when no other live task references it through
+	// either mechanism. This covers legacy anchor-only seeds without destroying
+	// evidence anchored by another task.
+	res, err := tx.ExecContext(ctx, `
 WITH candidate_assets AS (
   SELECT id FROM assets WHERE $1 = ANY(task_ids)
   UNION
@@ -668,59 +734,34 @@ deletable AS (
   )
 )
 DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
-		if err != nil {
-			return result, err
-		}
-		result.AssetsDeleted, _ = res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	result.AssetsDeleted, err = res.RowsAffected()
+	if err != nil {
+		return err
+	}
 
-		res, err = tx.Exec(`UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, id)
-		if err != nil {
-			return result, err
-		}
-		result.AssetsDetached, _ = res.RowsAffected()
+	res, err = tx.ExecContext(ctx, `UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, id)
+	if err != nil {
+		return err
 	}
-	if deleteFindings {
-		res, err := tx.Exec(`DELETE FROM findings WHERE task_id = $1`, id)
-		if err != nil {
-			return result, err
-		}
-		result.FindingsDeleted, _ = res.RowsAffected()
+	result.AssetsDetached, err = res.RowsAffected()
+	if err != nil {
+		return err
 	}
-	if deleteLLMRecords {
-		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
-		if err != nil {
-			return result, err
-		}
-		result.LLMRecordsDeleted, _ = res.RowsAffected()
-	}
-	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
-	// task — it is kept as historical accounting even after the task is gone.
-	// Target pins and approval rows are kept as history too: the pins are revoked,
-	// the open target requests settled, in this transaction.
-	if err := revokeTaskPins(tx, id); err != nil {
-		return result, err
-	}
-	if err := settleTaskTargetRequests(tx, id); err != nil {
-		return result, err
-	}
-	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
-		return result, err
-	}
-	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {
-		return result, err
-	}
-	return result, tx.Commit()
+	return nil
 }
 
 // ExtendTaskTimeout increases timeout_seconds and pushes deadline_at forward by
 // addSeconds (or sets deadline_at to now + addSeconds if the task already started).
 func (d *DB) ExtendTaskTimeout(id int64, addSeconds int) (int, *time.Time, error) {
 	if addSeconds <= 0 {
-		return 0, nil, fmt.Errorf("seconds must be positive")
+		return 0, nil, errors.New("seconds must be positive")
 	}
 	var timeoutSeconds int
 	var deadline *time.Time
-	err := d.QueryRow(`
+	err := d.QueryRowContext(context.Background(), `
 UPDATE tasks
    SET timeout_seconds = CASE
            WHEN timeout_seconds > 0 THEN timeout_seconds + $2

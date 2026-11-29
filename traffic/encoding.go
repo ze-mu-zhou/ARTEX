@@ -13,13 +13,13 @@ import (
 )
 
 // decodeBody undoes a single Content-Encoding layer (gzip, deflate or br) and
-// returns at most limit decoded bytes. The proxy records bodies as they crossed
+// returns at most maxIndexBody decoded bytes. The proxy records bodies as they crossed
 // the wire, so a compressed body has to be decoded before its text can be
 // indexed or matched. ok is false when the body is not encoded, the encoding is
 // unsupported or stacked, or nothing decodes. A truncated or corrupt stream
 // yields what decoded before the error. The output is bounded because the body
 // comes from the target.
-func decodeBody(header http.Header, body []byte, limit int) (out []byte, ok bool) {
+func decodeBody(header http.Header, body []byte) (out []byte, ok bool) {
 	enc := strings.ToLower(strings.TrimSpace(header.Get("Content-Encoding")))
 	if enc == "" || enc == "identity" || len(body) == 0 || strings.Contains(enc, ",") {
 		return nil, false
@@ -44,7 +44,7 @@ func decodeBody(header http.Header, body []byte, limit int) (out []byte, ok bool
 	default:
 		return nil, false
 	}
-	out, err := io.ReadAll(io.LimitReader(zr, int64(limit)))
+	out, err := io.ReadAll(io.LimitReader(zr, maxIndexBody))
 	if err != nil && len(out) == 0 {
 		return nil, false
 	}
@@ -60,7 +60,7 @@ func indexBody(header http.Header, body []byte) (text string, ok bool) {
 		// A binary content type is never indexed, encoded or not.
 		return "", false
 	}
-	dec, ok := decodeBody(header, body, maxIndexBody)
+	dec, ok := decodeBody(header, body)
 	if !ok {
 		return "", false
 	}

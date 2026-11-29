@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -49,31 +50,7 @@ func looksLikeIPAddress(value string) bool {
 		return false
 	}
 	if strings.Count(value, ":") >= 2 {
-		// Require an IPv6-looking prefix. This still catches malformed values such
-		// as 2001:db8::zz without treating ordinary colon-delimited keywords as IPs.
-		parts := strings.Split(value, ":")
-		validSegments := 0
-		for _, part := range parts {
-			if part == "" {
-				if validSegments > 0 || strings.HasPrefix(value, "::") {
-					return true
-				}
-				continue
-			}
-			if len(part) > 4 {
-				return false
-			}
-			for _, r := range part {
-				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
-					return false
-				}
-			}
-			validSegments++
-			if validSegments >= 2 {
-				return true
-			}
-		}
-		return false
+		return hasIPv6Prefix(value)
 	}
 	if !strings.Contains(value, ".") {
 		return false
@@ -84,6 +61,34 @@ func looksLikeIPAddress(value string) bool {
 		}
 	}
 	return true
+}
+
+// Require an IPv6-looking prefix. This still catches malformed values such
+// as 2001:db8::zz without treating ordinary colon-delimited keywords as IPs.
+func hasIPv6Prefix(value string) bool {
+	parts := strings.Split(value, ":")
+	validSegments := 0
+	for _, part := range parts {
+		if part == "" {
+			if validSegments > 0 || strings.HasPrefix(value, "::") {
+				return true
+			}
+			continue
+		}
+		if len(part) > 4 {
+			return false
+		}
+		for _, r := range part {
+			if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
+				return false
+			}
+		}
+		validSegments++
+		if validSegments >= 2 {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseScopeInput validates an explicitly typed rule. Legacy callers can omit
@@ -107,13 +112,13 @@ func ParseScopeInput(input ScopeInput) (ParsedScope, error) {
 	case "icp":
 		value := NormalizeICP(raw)
 		if value == "" {
-			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("ICP must not be empty")
+			return ParsedScope{Kind: kind, Raw: raw}, errors.New("ICP must not be empty")
 		}
 		return ParsedScope{Kind: kind, Value: value, Raw: raw}, nil
 	case "keyword":
 		value := normalizeKeyword(raw)
 		if value == "" {
-			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("company keyword must not be empty")
+			return ParsedScope{Kind: kind, Raw: raw}, errors.New("company keyword must not be empty")
 		}
 		return ParsedScope{Kind: kind, Value: value, Raw: raw}, nil
 	default:
@@ -127,7 +132,7 @@ func ParseScopeInput(input ScopeInput) (ParsedScope, error) {
 func ParseAutoScopeLine(line string) (ParsedScope, error) {
 	raw := strings.TrimSpace(line)
 	if raw == "" {
-		return ParsedScope{}, fmt.Errorf("empty line")
+		return ParsedScope{}, errors.New("empty line")
 	}
 
 	if _, _, err := net.ParseCIDR(raw); err == nil {
@@ -168,7 +173,7 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 func scopeHostname(raw string) (host string, wildcard bool, err error) {
 	candidate := strings.TrimSpace(raw)
 	if candidate == "" {
-		return "", false, fmt.Errorf("hostname is empty")
+		return "", false, errors.New("hostname is empty")
 	}
 	if strings.HasPrefix(candidate, "//") {
 		candidate = "http:" + candidate
@@ -178,18 +183,18 @@ func scopeHostname(raw string) (host string, wildcard bool, err error) {
 	parsed, err := url.Parse(candidate)
 	if err != nil || parsed.Host == "" {
 		if err == nil {
-			err = fmt.Errorf("missing hostname")
+			err = errors.New("missing hostname")
 		}
 		return "", false, err
 	}
 	host = strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
 	host, wildcard = strings.CutPrefix(host, "*.")
 	if host == "" {
-		return "", false, fmt.Errorf("hostname is empty")
+		return "", false, errors.New("hostname is empty")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if wildcard {
-			return "", false, fmt.Errorf("a wildcard needs a domain, not an IP")
+			return "", false, errors.New("a wildcard needs a domain, not an IP")
 		}
 		return ip.String(), false, nil
 	}
@@ -199,20 +204,21 @@ func scopeHostname(raw string) (host string, wildcard bool, err error) {
 	}
 	host = strings.ToLower(host)
 	if len(host) > 253 {
-		return "", false, fmt.Errorf("domain exceeds 253 characters")
+		return "", false, errors.New("domain exceeds 253 characters")
 	}
 	labels := strings.Split(host, ".")
 	if len(labels) < 2 {
-		return "", false, fmt.Errorf("domain needs at least two labels")
+		return "", false, errors.New("domain needs at least two labels")
 	}
 	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", false, fmt.Errorf("invalid domain label")
+			return "", false, errors.New("invalid domain label")
 		}
 		for _, r := range label {
-			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
-				return "", false, fmt.Errorf("domain contains invalid characters")
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+				continue
 			}
+			return "", false, errors.New("domain contains invalid characters")
 		}
 	}
 	return host, wildcard, nil
@@ -225,7 +231,7 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 	raw := strings.TrimSpace(line)
 	r := ParsedScope{Raw: raw}
 	if raw == "" {
-		return r, fmt.Errorf("empty line")
+		return r, errors.New("empty line")
 	}
 	// CIDR first because URL parsing treats its slash as a path separator.
 	if _, ipnet, err := net.ParseCIDR(raw); err == nil {

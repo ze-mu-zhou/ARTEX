@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -48,10 +49,10 @@ var telegramClient = notify.NewGuardedClient(telegramClientWindow)
 
 // A bot token is "<bot id>:<secret>". Rejecting anything else keeps a pasted
 // value with a slash or whitespace from changing the request path.
-var telegramTokenRe = regexp.MustCompile(`^[0-9]{1,20}:[A-Za-z0-9_-]{20,100}$`)
+var telegramTokenRe = regexp.MustCompile(`^\d{1,20}:[A-Za-z0-9_-]{20,100}$`)
 
 // Chat ids are signed integers; groups and channels are negative.
-var telegramChatIDRe = regexp.MustCompile(`^-?[0-9]{1,20}$`)
+var telegramChatIDRe = regexp.MustCompile(`^-?\d{1,20}$`)
 
 type telegramTransport struct{}
 
@@ -86,7 +87,7 @@ func (telegramTransport) Validate(cfg map[string]any) error {
 }
 
 // User ids are positive integers.
-var telegramUserIDRe = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+var telegramUserIDRe = regexp.MustCompile(`^[1-9]\d{0,19}$`)
 
 func (telegramTransport) ValidateUserID(id string) error {
 	if !telegramUserIDRe.MatchString(id) {
@@ -243,7 +244,7 @@ func (t telegramTransport) sendMessage(ctx context.Context, cfg map[string]any, 
 		return "", err
 	}
 	if msg.MessageID == 0 {
-		return "", fmt.Errorf("telegram sendMessage: no message id in the result")
+		return "", errors.New("telegram sendMessage: no message id in the result")
 	}
 	return strconv.FormatInt(msg.MessageID, 10), nil
 }
@@ -312,7 +313,11 @@ func (t telegramTransport) call(ctx context.Context, cfg map[string]any, method 
 		}
 		return fmt.Errorf("telegram %s: %s", method, notify.RedactTransportError(err))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Debug("close Telegram response body", "err", err)
+		}
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, telegramBodyLimit))
 	if err != nil {
 		return fmt.Errorf("telegram %s: read response: %w", method, err)
@@ -364,7 +369,10 @@ func telegramError(method string, status int, env telegramResponse[json.RawMessa
 }
 
 func cfgString(cfg map[string]any, key string) string {
-	s, _ := cfg[key].(string)
+	s, ok := cfg[key].(string)
+	if !ok {
+		return ""
+	}
 	return strings.TrimSpace(s)
 }
 

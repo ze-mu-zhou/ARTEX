@@ -85,7 +85,10 @@ func addUsage(s Spend, u llm.Usage) Spend {
 // ARTEX_INTENT_BUDGET_{TOKENS,TURNS}. Unset, 0 or invalid = Unlimited.
 func BudgetsFromEnv() (task, intent Budget) {
 	env := func(k string) int64 {
-		n, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv(k)), 10, 64)
+		n, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(k)), 10, 64)
+		if err != nil {
+			return Unlimited
+		}
 		return n
 	}
 	return NewBudget(env("ARTEX_TASK_BUDGET_TOKENS"), env("ARTEX_TASK_BUDGET_TURNS")),
@@ -255,10 +258,17 @@ func WithIntentMeter(ctx context.Context, m *IntentMeter) context.Context {
 	return context.WithValue(ctx, intentMeterKey{}, m)
 }
 
+func budgetRoundFrom(ctx context.Context) BudgetRound {
+	if r, ok := ctx.Value(budgetRoundKey{}).(BudgetRound); ok {
+		return r
+	}
+	return BudgetRound{}
+}
+
 // plannerBudgetBlock is the code-owned budget text appended to the planner's
 // situational block (same pattern as the endgame words); empty without a budget.
 func plannerBudgetBlock(ctx context.Context) string {
-	r, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
+	r := budgetRoundFrom(ctx)
 	s := ""
 	if r.Line != "" {
 		s += "\n\n" + r.Line
@@ -272,8 +282,8 @@ func plannerBudgetBlock(ctx context.Context) string {
 // turnCap is the worker's MaxTurns for this run: its own, clamped by the
 // intent's effective remaining turns (never 0, which harness reads as unlimited).
 func (w *Worker) turnCap(ctx context.Context) int {
-	m, _ := ctx.Value(intentMeterKey{}).(*IntentMeter)
-	if m == nil {
+	m, ok := ctx.Value(intentMeterKey{}).(*IntentMeter)
+	if !ok || m == nil {
 		return w.maxTurns
 	}
 	rem := m.Remaining().Turns

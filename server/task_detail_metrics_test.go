@@ -87,7 +87,7 @@ VALUES ($1,'intent','{}','running'), ($1,'intent','{}','done')`, task.ExpID); er
 		InFlight   int           `json:"in_flight"`
 		Findings   findingCounts `json:"findings"`
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID, http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -109,7 +109,7 @@ VALUES ($1,'intent','{}','running'), ($1,'intent','{}','done')`, task.ExpID); er
 	}
 
 	// The list endpoint must report the same numbers for the same task.
-	listReq := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	listReq := httptest.NewRequest(http.MethodGet, "/api/tasks", http.NoBody)
 	listReq.Header.Set("Authorization", "Bearer "+token)
 	listRec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(listRec, listReq)

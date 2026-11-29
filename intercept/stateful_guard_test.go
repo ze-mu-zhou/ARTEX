@@ -51,6 +51,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 		{
 			name: "concurrent_mutating_intent_rejected_with_worker_only_guidance",
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
+				t.Helper()
 				g.RecordBaseline("task-1", "target.lab.local")
 				ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 1)
 				if !ok {
@@ -89,6 +90,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 		{
 			name: "long_600s_tool_call_safe_under_default_900s_ttl",
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
+				t.Helper()
 				g.RecordBaseline("task-1", "target.lab.local")
 				if ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 10); !ok {
 					t.Fatal("setup lease failed")
@@ -104,6 +106,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 			name: "heartbeat_refresh_prevents_steal_past_total_ttl",
 			env:  map[string]string{StatefulLeaseTTLEnv: "600"},
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
+				t.Helper()
 				g.RecordBaseline("task-1", "target.lab.local")
 				if ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 1); !ok {
 					t.Fatal("setup lease failed")
@@ -123,6 +126,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 			name: "stale_lease_takeover_after_ttl_logs_warn_and_blocks_old_holder",
 			env:  map[string]string{StatefulLeaseTTLEnv: "300"},
 			setup: func(t *testing.T, g *StatefulTargetGuard, advance func(time.Duration)) {
+				t.Helper()
 				g.RecordBaseline("task-1", "target.lab.local")
 				if ok, _ := g.AcquireMutationLease("task-1", "target.lab.local", 77); !ok {
 					t.Fatal("setup lease failed")
@@ -132,7 +136,8 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 			intentID: 88,
 			tool:     "Bash",
 			input:    `{"command":"curl -X POST https://target.lab.local/api/v1/mutate -d '{}'"}`,
-			verify: func(t *testing.T, g *StatefulTargetGuard, _ context.Context, _ func(time.Duration)) {
+			verify: func(t *testing.T, g *StatefulTargetGuard, ctx context.Context, _ func(time.Duration)) {
+				t.Helper()
 				sts := g.LeaseStatuses("task-1", "target.lab.local")
 				if len(sts) != 1 || sts[0].HolderIntentID != 88 || sts[0].Stale {
 					t.Fatalf("expected intent #88 fresh holder after stale takeover, got %+v", sts)
@@ -140,7 +145,7 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 				// Old holder's late heartbeat must not steal back or refresh intent #88.
 				g.Heartbeat("task-1", 77)
 				// Old holder attempting another mutation after takeover must be rejected.
-				oldCtx := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 77)
+				oldCtx := WithStatefulActor(WithStatefulGuard(ctx, g), "task-1", 77)
 				err := CheckStatefulTool(oldCtx, "Bash", json.RawMessage(`{"command":"curl -X POST https://target.lab.local/api/v1/mutate -d '{}'"}`), "", "")
 				if err == nil || !strings.Contains(err.Error(), "intent #88") {
 					t.Fatalf("expected old holder #77 blocked by new holder #88, got %v", err)
@@ -157,15 +162,16 @@ func TestStatefulTargetGuardTableDriven(t *testing.T) {
 			intentID: 2,
 			tool:     "Bash",
 			input:    `{"command":"curl -X POST https://target.lab.local/api/v1/mutate -d '{}'"}`,
-			verify: func(t *testing.T, g *StatefulTargetGuard, _ context.Context, _ func(time.Duration)) {
+			verify: func(t *testing.T, g *StatefulTargetGuard, ctx context.Context, _ func(time.Duration)) {
+				t.Helper()
 				// RecordStatefulReadOnly must not record baselines when disabled.
-				roCtx := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 2)
+				roCtx := WithStatefulActor(WithStatefulGuard(ctx, g), "task-1", 2)
 				RecordStatefulReadOnly(roCtx, "WebFetch", json.RawMessage(`{"url":"https://ro.lab.local/"}`), "", "")
 				if g.HasBaseline("task-1", "ro.lab.local") {
 					t.Fatalf("expected RecordStatefulReadOnly bypassed when guard off")
 				}
 				// TouchStatefulHeartbeat must not update lastBeat when disabled.
-				hbCtx := WithStatefulActor(WithStatefulGuard(context.Background(), g), "task-1", 1)
+				hbCtx := WithStatefulActor(WithStatefulGuard(ctx, g), "task-1", 1)
 				TouchStatefulHeartbeat(hbCtx)
 				sts := g.LeaseStatuses("task-1", "target.lab.local")
 				if len(sts) != 1 || sts[0].LastHeartbeatAgeSeconds != 50 {
@@ -385,7 +391,7 @@ func TestClassifyHTTPActionCommandFlags(t *testing.T) {
 		{`wget --method=DELETE https://target.lab.local/api/1`, true},
 	}
 	for _, c := range cases {
-		input, _ := json.Marshal(map[string]string{"command": c.command})
+		input := mustMarshal(map[string]string{"command": c.command})
 		hosts, mutating := ClassifyHTTPAction("Bash", input, "", "")
 		if len(hosts) != 1 || hosts[0] != "target.lab.local" {
 			t.Errorf("%s: hosts = %v, want [target.lab.local]", c.command, hosts)

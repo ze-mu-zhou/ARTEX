@@ -127,7 +127,7 @@ func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
 
 func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
 	if t == nil {
-		return false, fmt.Errorf("task not found")
+		return false, errors.New("task not found")
 	}
 	if mode != "bootstrap" {
 		mode = "resume"
@@ -139,19 +139,19 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// cannot revive that stale handle after StopTask clears its Engine maps.
 	current, exists := s.m.Task(t.ID)
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
-		return false, fmt.Errorf("task is being deleted")
+		return false, errors.New("task is being deleted")
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
-		return false, fmt.Errorf("task is being deleted")
+		return false, errors.New("task is being deleted")
 	}
 	defer s.engine.decInflight(t.ID)
 	lifecycle := t.lifecycleSnapshot()
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
-			return false, fmt.Errorf("a terminal task cannot be resumed")
+			return false, errors.New("a terminal task cannot be resumed")
 		}
 		if !lifecycle.Paused {
-			return false, fmt.Errorf("only a paused task can be resumed")
+			return false, errors.New("only a paused task can be resumed")
 		}
 		mode = s.resumeAdmissionMode(t)
 	}
@@ -391,7 +391,7 @@ func (s *Server) reviveTask(t *Task) {
 // emit, when non-nil, is forwarded to DecomposeGoals so LLM steps are visible in the UI.
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) ([]goalSpec, error) {
 	if t == nil {
-		return nil, fmt.Errorf("task is nil")
+		return nil, errors.New("task is nil")
 	}
 	if strings.TrimSpace(t.Goal) == "" {
 		return nil, fmt.Errorf("task %s has empty goal", t.ID)
@@ -434,7 +434,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		}
 	}
 	if len(specs) == 0 {
-		return nil, fmt.Errorf("goal decomposition produced no valid goals")
+		return nil, errors.New("goal decomposition produced no valid goals")
 	}
 	return specs, nil
 }

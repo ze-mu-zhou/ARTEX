@@ -58,7 +58,7 @@ func TestWaitCancelsRuntimeWithShutdown(t *testing.T) {
 	if err := e.Wait(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(context.Cause(rt.ctx), agent.AbortShutdown) {
+	if !errors.Is(context.Cause(rt.ctx), agent.ErrAbortShutdown) {
 		t.Fatalf("cause=%v, want shutdown", context.Cause(rt.ctx))
 	}
 }
@@ -68,7 +68,7 @@ func TestPauseCancelsWithNamedCause(t *testing.T) {
 	execCtx := e.execContextFor(context.Background(), "t1")
 	workCtx, workCancel := context.WithCancelCause(execCtx)
 	defer workCancel(nil)
-	e.Pause("t1", agent.AbortPausedByUser)
+	e.Pause("t1", agent.ErrAbortPausedByUser)
 	if code, _, _, ok := agent.AbortReason(workCtx); !ok || code != "paused_by_user" {
 		t.Fatalf("code=%q ok=%v, want paused_by_user", code, ok)
 	}
@@ -179,11 +179,11 @@ func TestControlWorkRejectsConcurrentController(t *testing.T) {
 
 func TestSettleDrainAndGoalMetCausesAreDistinct(t *testing.T) {
 	for _, tc := range []struct {
-		cause *agent.AbortCause
+		cause *agent.AbortCauseError
 		code  string
 	}{
-		{agent.AbortSettleDrainTimeout, "settle_drain_timeout"},
-		{agent.AbortGoalMet, "goal_met"},
+		{agent.ErrAbortSettleDrainTimeout, "settle_drain_timeout"},
+		{agent.ErrAbortGoalMet, "goal_met"},
 	} {
 		e := NewEngine(nil)
 		ctx := e.execContextFor(context.Background(), "t1")
@@ -196,7 +196,7 @@ func TestSettleDrainAndGoalMetCausesAreDistinct(t *testing.T) {
 
 func TestExecContextWhilePausedCarriesRaceGuardCause(t *testing.T) {
 	e := NewEngine(nil)
-	e.Pause("t1", agent.AbortPausedByUser)
+	e.Pause("t1", agent.ErrAbortPausedByUser)
 	ctx := e.execContextFor(context.Background(), "t1")
 	if ctx.Err() == nil {
 		t.Fatal("paused task received a live execution context")
@@ -209,7 +209,7 @@ func TestExecContextWhilePausedCarriesRaceGuardCause(t *testing.T) {
 func TestResumeYieldsFreshContext(t *testing.T) {
 	e := NewEngine(nil)
 	old := e.execContextFor(context.Background(), "t1")
-	e.Pause("t1", agent.AbortPausedByUser)
+	e.Pause("t1", agent.ErrAbortPausedByUser)
 	if old.Err() == nil {
 		t.Fatal("Pause did not cancel old context")
 	}
@@ -223,7 +223,7 @@ func TestTaskPauseCauseSurvivesImmediateResume(t *testing.T) {
 	e := NewEngine(nil)
 	task := &Task{ID: "t1", notify: make(chan struct{}, 1)}
 	old := e.execContextFor(context.Background(), task.ID)
-	e.Pause(task.ID, agent.AbortPausedByUser)
+	e.Pause(task.ID, agent.ErrAbortPausedByUser)
 	e.Resume(task)
 	if e.IsPaused(task.ID) {
 		t.Fatal("resume did not clear the task pause flag")
@@ -231,16 +231,16 @@ func TestTaskPauseCauseSurvivesImmediateResume(t *testing.T) {
 	if old.Err() == nil || !taskExecutionPaused(context.Cause(old)) {
 		t.Fatalf("old execution cause=%v was not retained as a task pause", context.Cause(old))
 	}
-	if taskExecutionPaused(agent.AbortGoalMet) {
+	if taskExecutionPaused(agent.ErrAbortGoalMet) {
 		t.Fatal("goal completion was misclassified as a task pause")
 	}
 }
 
 func TestDeleteCancellationReturnsRunningIntentToFrontier(t *testing.T) {
-	if !taskExecutionPaused(agent.AbortTaskDeleted) {
+	if !taskExecutionPaused(agent.ErrAbortTaskDeleted) {
 		t.Fatal("delete cancellation must settle a running intent as open so AbortDelete can resume it")
 	}
-	if taskExecutionPaused(agent.AbortGoalMet) {
+	if taskExecutionPaused(agent.ErrAbortGoalMet) {
 		t.Fatal("terminal task cancellation must not reopen completed work")
 	}
 }
@@ -262,7 +262,7 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 	cancel()
 	task := &Task{ID: "t1", notify: make(chan struct{}, 1)}
 	s := &Server{engine: e, ctx: ctx}
-	e.Pause(task.ID, agent.AbortPausedByUser)
+	e.Pause(task.ID, agent.ErrAbortPausedByUser)
 
 	s.startAdmittedTask(task, "bootstrap")
 	if e.IsPaused(task.ID) {

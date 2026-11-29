@@ -155,7 +155,7 @@ func (f *notifyFixture) deliver(t *testing.T, chID int64, baseURL string) {
 // own validation paths along the way.
 func (f *notifyFixture) createChannel(t *testing.T, payload map[string]any) int64 {
 	t.Helper()
-	raw, _ := json.Marshal(payload)
+	raw := mustJSON(payload)
 	r := f.request("POST", "/api/notify/channels", string(raw))
 	if r.Code != 200 {
 		t.Fatalf("failed to create channel %d: %s", r.Code, r.Body)
@@ -173,6 +173,7 @@ func (f *notifyFixture) createChannel(t *testing.T, payload map[string]any) int6
 // fakeWebhook is a fake receiver that records the request bodies it gets.
 type fakeWebhook struct {
 	*httptest.Server
+
 	mu     sync.Mutex
 	bodies []map[string]any
 }
@@ -326,7 +327,7 @@ func TestNotifyChannelAPIMasksSecretsAndPreservesOnUpdate(t *testing.T) {
 
 	// PATCH with only a rename + echoing back the masked credentials: the real
 	// credentials must be preserved unchanged.
-	body, _ := json.Marshal(map[string]any{
+	body := mustJSON(map[string]any{
 		"name":   "renamed",
 		"config": map[string]any{"webhook": fmt.Sprint(mine.Config["webhook"]), "secret": fmt.Sprint(mine.Config["secret"])},
 	})
@@ -346,7 +347,7 @@ func TestNotifyChannelAPIMasksSecretsAndPreservesOnUpdate(t *testing.T) {
 
 	// Explicitly clearing the secret should take effect (as opposed to
 	// "echoing back the mask = keep unchanged").
-	body, _ = json.Marshal(map[string]any{"config": map[string]any{"secret": ""}})
+	body = mustJSON(map[string]any{"config": map[string]any{"secret": ""}})
 	if r := f.request("PATCH", fmt.Sprintf("/api/notify/channels/%d", chID), string(body)); r.Code != 200 {
 		t.Fatalf("clearing secret failed %d: %s", r.Code, r.Body)
 	}
@@ -379,7 +380,7 @@ func TestNotifyChannelAPICreateValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, _ := json.Marshal(tc.payload)
+			raw := mustJSON(tc.payload)
 			r := f.request("POST", "/api/notify/channels", string(raw))
 			if r.Code != 400 {
 				t.Fatalf("expected 400, got %d: %s", r.Code, r.Body)
@@ -429,7 +430,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 		"mode":   db.NotifyModeDigest,
 		"config": map[string]any{"webhook": hook.URL},
 	})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		f.record(t, fmt.Sprintf("digest vuln %d", i+1), "high")
 	}
 	ctx := context.Background()
@@ -511,7 +512,7 @@ func TestNotifyStatusChangeDelivery(t *testing.T) {
 	// finding_created one may also go out in the same round. The status-change one
 	// is actually created later, but do not rely on ordering — search them all.
 	found := false
-	for i := 0; i < hook.count(); i++ {
+	for i := range hook.count() {
 		text := markdownText(t, hook.body(t, i))
 		if strings.Contains(text, "Status change") && strings.Contains(text, "Fixed") {
 			found = true
@@ -594,7 +595,7 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 	}
 	ch := f.channel(t, chID)
 	// Keep delivering until the retry budget is exhausted.
-	for i := 0; i < db.MaxNotifyAttempts; i++ {
+	for range db.MaxNotifyAttempts {
 		f.n.stepRealtime(ctx, ch, 50, "")
 		if _, err := f.pg.Exec(`UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 minute' WHERE channel_id=$1`, chID); err != nil {
 			t.Fatal(err)
@@ -709,11 +710,11 @@ func TestNotifyMetaAndSettingsRoundTrip(t *testing.T) {
 // out-of-range values are rejected without touching the stored value.
 func TestNotifyLimitSettingsRoundTrip(t *testing.T) {
 	f := newNotifyFixture(t)
-	clear := func() {
+	reset := func() {
 		f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingNotifySummaryMaxRunes, settingNotifyAssetsMaxShown)
 	}
-	clear()
-	t.Cleanup(clear)
+	reset()
+	t.Cleanup(reset)
 	expect := func(step string, summary, assets int) {
 		t.Helper()
 		payload := f.s.settingsPayload()
@@ -759,9 +760,9 @@ func TestNotifyLimitSettingsRoundTrip(t *testing.T) {
 // goes out whole.
 func TestNotifySummaryLimitReachesDelivery(t *testing.T) {
 	f := newNotifyFixture(t)
-	clear := func() { f.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingNotifySummaryMaxRunes) }
-	clear()
-	t.Cleanup(clear)
+	reset := func() { f.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingNotifySummaryMaxRunes) }
+	reset()
+	t.Cleanup(reset)
 	hook := newFakeWebhook(t)
 	chID := f.createChannel(t, map[string]any{
 		"name":   "summary limit",
@@ -881,7 +882,7 @@ func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 	// Make the titles long, so 60 entries far exceed 4096 bytes and segmentation
 	// is guaranteed.
 	longName := strings.Repeat("very long vulnerability name", 6)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		f.record(t, longName+strconv.Itoa(i+1), "high")
 	}
 	ctx := context.Background()
@@ -1119,7 +1120,7 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 // "unset", while anything unparseable or outside the bounds falls back to the
 // default instead of reaching the renderer.
 func TestNotifyLimitValue(t *testing.T) {
-	const def, max = 120, 4000
+	const def, limit = 120, 4000
 	cases := []struct {
 		v    string
 		ok   bool
@@ -1128,14 +1129,14 @@ func TestNotifyLimitValue(t *testing.T) {
 		{"", false, def},
 		{"0", true, 0},
 		{" 500 ", true, 500},
-		{"4000", true, max},
+		{"4000", true, limit},
 		{"4001", true, def},
 		{"-1", true, def},
 		{"abc", true, def},
 		{"", true, def},
 	}
 	for _, tc := range cases {
-		if got := notifyLimitValue(tc.v, tc.ok, def, max); got != tc.want {
+		if got := notifyLimitValue(tc.v, tc.ok, def, limit); got != tc.want {
 			t.Errorf("notifyLimitValue(%q, %v) = %d, want %d", tc.v, tc.ok, got, tc.want)
 		}
 	}

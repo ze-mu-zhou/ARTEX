@@ -9,9 +9,10 @@ import (
 	"strconv"
 	"strings"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // TaskBrief is a compact coordination snapshot giving a worker immediate visibility
@@ -67,9 +68,8 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 			if g.State == "met" {
 				continue
 			}
-			var p map[string]any
-			_ = json.Unmarshal(g.Payload, &p)
-			txt, _ := p["text"].(string)
+			p := nodeFields(g)
+			txt := strField(p, "text")
 			txt = strings.TrimSpace(txt)
 			if txt == "" {
 				continue
@@ -87,9 +87,8 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 			if in.State != "open" && in.State != "running" && in.State != "paused" {
 				continue
 			}
-			var p map[string]any
-			_ = json.Unmarshal(in.Payload, &p)
-			summ, _ := p["summary"].(string)
+			p := nodeFields(in)
+			summ := strField(p, "summary")
 			entry := map[string]any{
 				"id":      in.ID,
 				"state":   in.State,
@@ -126,7 +125,7 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 				continue
 			}
 			cf := compactFact(f)
-			summ, _ := cf["summary"].(string)
+			summ := strField(cf, "summary")
 			brief.LastFacts = append(brief.LastFacts, map[string]any{
 				"id":      f.ID,
 				"summary": truncOutput(strings.TrimSpace(summ), 160),
@@ -139,9 +138,8 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 			if len(brief.LastFindings) >= taskBriefRecentCap {
 				break
 			}
-			var fp map[string]any
-			_ = json.Unmarshal(fd.Payload, &fp)
-			summ, _ := fp["summary"].(string)
+			fp := nodeFields(fd)
+			summ := strField(fp, "summary")
 			brief.LastFindings = append(brief.LastFindings, map[string]any{
 				"id":      fd.ID,
 				"summary": truncOutput(strings.TrimSpace(summ), 160),
@@ -208,29 +206,38 @@ func (t *ToolSet) extractIntentTargetHosts(it intentItem) []string {
 			add(u.Hostname())
 		}
 	}
-	if t.as != nil {
-		if ids := pidList(it.AssetIDs); len(ids) > 0 {
-			if assets, err := t.as.GetByIDs(ids); err == nil {
-				for _, a := range assets {
-					if a == nil {
-						continue
-					}
-					if a.Domain != "" {
-						add(a.Domain)
-					}
-					if a.URL != "" {
-						if u, perr := url.Parse(a.URL); perr == nil && u.Hostname() != "" {
-							add(u.Hostname())
-						}
-					}
-					if a.IP != "" {
-						add(a.IP)
-					}
-				}
+	t.addLeaseAssetHosts(it.AssetIDs, add)
+	return hosts
+}
+
+func (t *ToolSet) addLeaseAssetHosts(rawIDs []json.RawMessage, add func(string)) {
+	if t.as == nil {
+		return
+	}
+	ids := pidList(rawIDs)
+	if len(ids) == 0 {
+		return
+	}
+	assets, err := t.as.GetByIDs(ids)
+	if err != nil {
+		return
+	}
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		if a.Domain != "" {
+			add(a.Domain)
+		}
+		if a.URL != "" {
+			if u, perr := url.Parse(a.URL); perr == nil && u.Hostname() != "" {
+				add(u.Hostname())
 			}
 		}
+		if a.IP != "" {
+			add(a.IP)
+		}
 	}
-	return hosts
 }
 
 // checkActiveLeaseForNewIntent prevents the planner from queuing a competing

@@ -18,8 +18,7 @@ import (
 func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
 	zw := zip.NewWriter(out)
 	if err := writeFindingsZipEntries(zw, findings, stage, now); err != nil {
-		zw.Close()
-		return err
+		return errors.Join(err, zw.Close())
 	}
 	return zw.Close()
 }
@@ -47,7 +46,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 			if err != nil {
 				return err
 			}
-			if err = json.NewEncoder(w).Encode(b); err != nil {
+			if err := json.NewEncoder(w).Encode(b); err != nil {
 				return err
 			}
 			for _, side := range []string{"request", "response"} {
@@ -56,7 +55,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 					if err != nil {
 						return err
 					}
-					defer body.Close()
+					defer closeQuietly(body, "evidence body")
 					w, err := zw.Create(prefix + side + ".http")
 					if err != nil {
 						return err
@@ -89,30 +88,42 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 	return nil
 }
 
-func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+func buildFindingsEvidenceZip(findings []*db.DBFinding, stage string, now time.Time) error {
+	root, err := os.OpenRoot(stage)
 	if err != nil {
 		return err
 	}
-	writeErr := writeFindingsEvidenceZip(f, findings, stage, now)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return err
-	}
-	// Re-read every compressed entry to validate the finished ZIP, including CRCs,
-	// before the caller starts an HTTP download response.
-	archive, err := zip.OpenReader(path)
+	defer closeQuietly(root, "export directory")
+	f, err := root.OpenFile("findings.zip", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
-	defer archive.Close()
+	if err := writeFindingsEvidenceZip(f, findings, stage, now); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	// Verify CRCs using the same file descriptor that received the export.
+	verifyErr := verifyFindingsZip(f)
+	return errors.Join(verifyErr, f.Close())
+}
+
+func verifyFindingsZip(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	archive, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		return err
+	}
 	for _, entry := range archive.File {
 		r, err := entry.Open()
 		if err != nil {
 			return err
 		}
-		_, readErr := io.Copy(io.Discard, r)
+		_, readErr := io.Copy(io.Discard, r) //nolint:gosec // Entries were compressed by this server into this private file immediately before verification.
 		if err := errors.Join(readErr, r.Close()); err != nil {
 			return err
 		}

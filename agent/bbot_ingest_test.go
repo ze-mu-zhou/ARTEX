@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"reflect"
 	"strconv"
 	"strings"
@@ -64,7 +63,7 @@ func TestParseBbotJSONLTypedOnly(t *testing.T) {
 	}
 
 	// Unknown keys are ignored, not promoted.
-	blob, _ := json.Marshal(res)
+	blob := marshalTestJSON(t, res)
 	for _, s := range []string{"unknown-field-marker", "add_task_scope"} {
 		if strings.Contains(string(blob), s) {
 			t.Errorf("unknown key value %q reached the result: %s", s, blob)

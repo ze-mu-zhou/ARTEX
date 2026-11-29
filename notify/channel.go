@@ -167,9 +167,9 @@ func cfgBool(cfg map[string]any, key string) bool {
 	}
 }
 
-// cfgStrings reads a string-array config item, trimming whitespace and dropping
-// empty strings.
-func cfgStrings(cfg map[string]any, key string) []string {
+// emailRecipients reads the configured recipient addresses and discards blank entries.
+func emailRecipients(cfg map[string]any) []string {
+	const key = "to"
 	raw, ok := cfg[key].([]any)
 	if !ok {
 		// Also accept a single string, to simplify form submissions with one value.

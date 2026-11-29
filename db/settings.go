@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"strconv"
 )
 
@@ -11,8 +13,12 @@ import (
 // GetSetting returns the stored value and ok=false when the key is unset. A
 // secret setting (secretSettingKeys) is decrypted.
 func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
-	err = d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
-	if err == sql.ErrNoRows {
+	return d.getSetting(context.Background(), key)
+}
+
+func (d *DB) getSetting(ctx context.Context, key string) (value string, ok bool, err error) {
+	err = d.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
@@ -36,11 +42,15 @@ func sealSetting(key, value string) (string, error) {
 
 // SetSetting upserts a setting value.
 func (d *DB) SetSetting(key, value string) error {
+	return d.setSetting(context.Background(), key, value)
+}
+
+func (d *DB) setSetting(ctx context.Context, key, value string) error {
 	value, err := sealSetting(key, value)
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(`
+	_, err = d.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
 	return err
@@ -53,10 +63,14 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key
 // fast-fail path — on a read error or a concurrent race, the existing value will not be
 // silently overwritten by ON CONFLICT DO UPDATE.
 func (d *DB) InsertSettingIfAbsent(key, value string) (inserted bool, err error) {
+	return d.insertSettingIfAbsent(context.Background(), key, value)
+}
+
+func (d *DB) insertSettingIfAbsent(ctx context.Context, key, value string) (inserted bool, err error) {
 	if value, err = sealSetting(key, value); err != nil {
 		return false, err
 	}
-	res, err := d.Exec(`
+	res, err := d.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO NOTHING`, key, value)
 	if err != nil {
@@ -73,22 +87,23 @@ ON CONFLICT (key) DO NOTHING`, key, value)
 // transaction. A failure leaves both rows unchanged. The returned version is
 // the value new sessions must carry.
 func (d *DB) RotatePassword(hashKey, hash, versionKey string) (int64, error) {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	sealed, err := sealSetting(hashKey, hash)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, hashKey, sealed); err != nil {
 		return 0, err
 	}
 	var raw string
-	if err := tx.QueryRow(`
+	if err := tx.QueryRowContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, '1')
 ON CONFLICT (key) DO UPDATE
 SET value = (settings.value::bigint + 1)::text, updated_at = now()
@@ -109,16 +124,17 @@ RETURNING value`, versionKey).Scan(&raw); err != nil {
 // version to 1 in the same transaction. inserted is false when the hash
 // already exists; the version row is then left as it was.
 func (d *DB) InsertPassword(hashKey, hash, versionKey string) (version int64, inserted bool, err error) {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	sealed, err := sealSetting(hashKey, hash)
 	if err != nil {
 		return 0, false, err
 	}
-	res, err := tx.Exec(`
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO NOTHING`, hashKey, sealed)
 	if err != nil {
@@ -131,7 +147,7 @@ ON CONFLICT (key) DO NOTHING`, hashKey, sealed)
 	if n == 0 {
 		return 0, false, nil
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO settings(key, value) VALUES ($1, '1')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, versionKey); err != nil {
 		return 0, false, err

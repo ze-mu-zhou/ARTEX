@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -91,7 +92,7 @@ func TestHealthReportsIsolation(t *testing.T) {
 	WithIsolationStatus(IsolationStatus{Mode: IsolationDegraded, Reason: "the server is not root"})(s)
 
 	w := httptest.NewRecorder()
-	s.health(w, httptest.NewRequest("GET", "/api/health", nil))
+	s.health(w, httptest.NewRequest(http.MethodGet, "/api/health", http.NoBody))
 	if got := strings.TrimSpace(w.Body.String()); got != `{"ok":true}` {
 		t.Fatalf("no token: %s, want no isolation status", got)
 	}
@@ -100,7 +101,7 @@ func TestHealthReportsIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/health", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/health", http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+tok)
 	w = httptest.NewRecorder()
 	s.health(w, r)

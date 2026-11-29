@@ -21,17 +21,15 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
-func startEchoServer(t *testing.T, network, addr string) (net.Listener, *atomic.Int32) {
+func startEchoServer(t *testing.T) (net.Listener, *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen(network, addr)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen %s %s: %v", network, addr, err)
+		t.Fatal(err)
 	}
 	var accepted atomic.Int32
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
@@ -45,7 +43,7 @@ func startEchoServer(t *testing.T, network, addr string) (net.Listener, *atomic.
 				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
-	}()
+	})
 	t.Cleanup(func() {
 		_ = ln.Close()
 		wg.Wait()
@@ -156,7 +154,8 @@ func socks5DialUserPass(t *testing.T, proxyAddr, user, pass, host string, port i
 		_ = c.Close()
 		t.Fatalf("method selection = %v, want [5 2]", sel)
 	}
-	auth := []byte{socks5UserPassVer, byte(len(user))}
+	auth := make([]byte, 0, 3+len(user)+len(pass))
+	auth = append(auth, socks5UserPassVer, byte(len(user)))
 	auth = append(auth, []byte(user)...)
 	auth = append(auth, byte(len(pass)))
 	auth = append(auth, []byte(pass)...)
@@ -356,6 +355,7 @@ func TestSOCKS5HandshakeSuccessAuthAndHalfCloseNoHTTPExchange(t *testing.T) {
 
 type fakeRemoteAddrConn struct {
 	net.Conn
+
 	remote net.Addr
 }
 
@@ -496,7 +496,7 @@ func TestSOCKS5DeniedTargetRefusedBeforeDial(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echoLn, accepted := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	echoLn, accepted := startEchoServer(t)
 	host, portStr, _ := net.SplitHostPort(echoLn.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 
@@ -541,7 +541,7 @@ func TestSOCKS5GovernorRefusalBeforeDial(t *testing.T) {
 	// 1 token burst, very slow refill: 2nd request must wait far longer than PaceTimeout.
 	egress.SetProfile(egress.Profile{Name: "tight", RPS: 0.01, Burst: 1, MaxPerHost: 1, MaxGlobal: 1})
 
-	echoLn, _ := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	echoLn, _ := startEchoServer(t)
 	host, portStr, _ := net.SplitHostPort(echoLn.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 
@@ -588,7 +588,7 @@ func TestSOCKS5ByteCapsTruncationAndBlobSpill(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echoLn, _ := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	echoLn, _ := startEchoServer(t)
 	host, portStr, _ := net.SplitHostPort(echoLn.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 
@@ -673,7 +673,7 @@ func TestSOCKS5IPv4IPv6HostnameAndDNSFailure(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echo4, _ := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	echo4, _ := startEchoServer(t)
 	_, p4s, _ := net.SplitHostPort(echo4.Addr().String())
 	p4, _ := strconv.Atoi(p4s)
 
@@ -770,7 +770,7 @@ func TestSOCKS5ConcurrentStreamsMaxLimitAndIdleTimeout(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echoLn, _ := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	echoLn, _ := startEchoServer(t)
 	host, portStr, _ := net.SplitHostPort(echoLn.Addr().String())
 	port, _ := strconv.Atoi(portStr)
 
@@ -855,7 +855,7 @@ func TestRawTCPAtomicBlobSpillConcurrent(t *testing.T) {
 	const workers = 8
 	var wg sync.WaitGroup
 	hashes := make([]string, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()

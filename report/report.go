@@ -5,6 +5,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -57,7 +58,9 @@ func parseFinding(n *db.Node) findingView {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
-	_ = json.Unmarshal(n.Payload, &p)
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		slog.Warn("decode report finding", "err", err)
+	}
 	return findingView{VulnClass: p.VulnClass, Name: p.Name, Severity: p.Severity, Summary: p.Summary, PoC: p.Evidence.PoC}
 }
 
@@ -74,7 +77,7 @@ func Markdown(in Input) string {
 	fmt.Fprintf(&b, "## Summary\n\n")
 	fmt.Fprintf(&b, "- Confirmed findings: **%d**\n", len(in.Findings))
 	fmt.Fprintf(&b, "- Assets: ")
-	var types []string
+	types := make([]string, 0, len(in.AssetCounts))
 	for t := range in.AssetCounts {
 		types = append(types, t)
 	}
@@ -110,7 +113,7 @@ func Markdown(in Input) string {
 			// The same warning, from the same helper, that the findings export prints: a
 			// report written against older evidence is stale on both surfaces or on neither.
 			b.WriteString(staleReportNotice(f.Q.ReportStale()))
-			b.WriteString(detailedReport(f.Q.Report, "**Detailed report:**"))
+			b.WriteString(detailedReport(f.Q.Report))
 		}
 	}
 

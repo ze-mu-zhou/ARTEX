@@ -10,7 +10,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+// vmByte implements Go's narrowing conversion, which retains the low eight bits.
+func vmByte(v int64) byte { return byte(v & 0xff) }
 
 // PanicError wraps a runtime panic raised by hook code.
 type PanicError struct{ Value any }
@@ -84,7 +88,7 @@ func (sc *env) assign(name string, v any) bool {
 }
 
 type vm struct {
-	ctx      context.Context
+	done     <-chan struct{}
 	prog     *Program
 	steps    int
 	maxSteps int
@@ -101,8 +105,12 @@ func (e *vm) step() {
 	if e.steps > e.maxSteps {
 		e.fail(ErrStepLimit)
 	}
-	if e.steps&63 == 0 && e.ctx.Err() != nil {
-		e.fail(ErrTimeout)
+	if e.steps&63 == 0 {
+		select {
+		case <-e.done:
+			e.fail(ErrTimeout)
+		default:
+		}
 	}
 }
 
@@ -116,9 +124,6 @@ func (e *vm) alloc(n int64) {
 }
 
 func (p *Program) run(ctx context.Context, opts RunOptions, args []any) (retErr error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	maxSteps, memLimit := opts.MaxSteps, opts.MaxMemory
 	if maxSteps <= 0 {
 		maxSteps = DefaultMaxSteps
@@ -135,7 +140,11 @@ func (p *Program) run(ctx context.Context, opts RunOptions, args []any) (retErr 
 			retErr = &PanicError{Value: r}
 		}
 	}()
-	v := (&vm{ctx: ctx, prog: p, maxSteps: maxSteps, memLimit: memLimit}).callFunc(p.entry, args)
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	v := (&vm{done: done, prog: p, maxSteps: maxSteps, memLimit: memLimit}).callFunc(p.entry, args)
 	if v == nil {
 		return nil
 	}
@@ -229,7 +238,10 @@ func (e *vm) execStmt(stmt ast.Stmt, sc *env) (flowSignal, any) {
 			e.failf("unsupported local decl %T", s.Decl)
 		}
 		for _, sp := range gd.Specs {
-			vs := sp.(*ast.ValueSpec)
+			vs, ok := sp.(*ast.ValueSpec)
+			if !ok {
+				e.failf("unsupported variable declaration %T", sp)
+			}
 			for i, name := range vs.Names {
 				val := zeroValue(vs.Type)
 				if i < len(vs.Values) {
@@ -421,7 +433,7 @@ func (e *vm) execAssign(s *ast.AssignStmt, sc *env) {
 	}
 	for i, lhs := range s.Lhs {
 		v := vals[i]
-		switch s.Tok {
+		switch s.Tok { //nolint:exhaustive // Only the supported Go tokens are evaluated here.
 		case token.DEFINE:
 			id, ok := lhs.(*ast.Ident)
 			if !ok {
@@ -514,7 +526,7 @@ func (e *vm) setIndex(col, key, val any) {
 		e.alloc(int64(len(k)) + int64(len(vs))*16)
 		c[k] = vs
 	case []byte:
-		c[checkIdx(e.int(key), len(c))] = byte(e.int(val))
+		c[checkIdx(e.int(key), len(c))] = vmByte(e.int(val))
 	case []any:
 		c[checkIdx(e.int(key), len(c))] = val
 	default:
@@ -597,7 +609,7 @@ func (e *vm) eval(expr ast.Expr, sc *env) any {
 }
 
 func cmpOrdered[T cmp.Ordered](op token.Token, a, b T) (bool, bool) {
-	switch op {
+	switch op { //nolint:exhaustive // Only the supported Go tokens are evaluated here.
 	case token.LSS:
 		return a < b, true
 	case token.LEQ:
@@ -633,7 +645,7 @@ func (e *vm) evalBinary(op token.Token, lv, rv any) any {
 		if res, ok := cmpOrdered(op, a, b); ok {
 			return res
 		}
-		switch op {
+		switch op { //nolint:exhaustive // Only the supported Go tokens are evaluated here.
 		case token.ADD:
 			return a + b
 		case token.SUB:
@@ -651,7 +663,7 @@ func (e *vm) evalBinary(op token.Token, lv, rv any) any {
 	if res, ok := cmpOrdered(op, ln, rn); ok {
 		return res
 	}
-	switch op {
+	switch op { //nolint:exhaustive // Only the supported Go tokens are evaluated here.
 	case token.ADD:
 		return ln + rn
 	case token.SUB:
@@ -727,7 +739,7 @@ func (e *vm) evalCompositeLit(x *ast.CompositeLit, sc *env) any {
 			e.alloc(int64(len(x.Elts)))
 			out := make([]byte, len(x.Elts))
 			for i, el := range x.Elts {
-				out[i] = byte(e.int(e.eval(el, sc)))
+				out[i] = vmByte(e.int(e.eval(el, sc)))
 			}
 			return out
 		}
@@ -839,7 +851,7 @@ func (e *vm) callBuiltin(name string, args []any) any {
 					out = append(out, b...)
 				} else {
 					e.alloc(1)
-					out = append(out, byte(e.int(a)))
+					out = append(out, vmByte(e.int(a)))
 				}
 			}
 			return out
@@ -869,7 +881,12 @@ func (e *vm) callBuiltin(name string, args []any) any {
 				e.alloc(int64(len(v)))
 				return string(v)
 			case int64:
-				return string(rune(v))
+				// Match Go's explicit conversion to a 32-bit rune before UTF-8 encoding.
+				code := v & 0xffffffff
+				if code > utf8.MaxRune {
+					return string(utf8.RuneError)
+				}
+				return string(rune(code))
 			}
 		}
 	case "int", "int64":
@@ -877,7 +894,7 @@ func (e *vm) callBuiltin(name string, args []any) any {
 	case "float64":
 		return e.float(args[0])
 	case "byte":
-		return int64(byte(e.int(args[0])))
+		return int64(vmByte(e.int(args[0])))
 	case "panic":
 		if len(args) == 1 {
 			panic(args[0])
@@ -1017,7 +1034,7 @@ func (e *vm) getField(obj any, field string) any {
 }
 
 func parseBasicLit(l *ast.BasicLit) (any, error) {
-	switch l.Kind {
+	switch l.Kind { //nolint:exhaustive // Only the supported Go tokens are evaluated here.
 	case token.INT:
 		return strconv.ParseInt(l.Value, 0, 64)
 	case token.FLOAT:
@@ -1026,10 +1043,11 @@ func parseBasicLit(l *ast.BasicLit) (any, error) {
 		return strconv.Unquote(l.Value)
 	case token.CHAR:
 		s, err := strconv.Unquote(l.Value)
-		if err != nil || len(s) == 0 {
+		if err != nil || s == "" {
 			return nil, fmt.Errorf("invalid char literal %s", l.Value)
 		}
-		return int64([]rune(s)[0]), nil
+		first, _ := utf8.DecodeRuneInString(s)
+		return int64(first), nil
 	}
 	return nil, fmt.Errorf("unsupported literal %s", l.Kind)
 }

@@ -134,7 +134,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	default:
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 
@@ -147,34 +147,36 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	}
 	relayConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 	if !s.trackConn(relayConn) {
-		_ = relayConn.Close()
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		closeAfterUse(relayConn)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 	defer s.untrackConn(relayConn)
-	defer relayConn.Close()
+	defer closeAfterUse(relayConn)
 
 	// 3. Bind upstream IPv4 UDP socket for forwarding to verified targets.
 	upstreamConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 	if !s.trackConn(upstreamConn) {
-		_ = upstreamConn.Close()
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		closeAfterUse(upstreamConn)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 	defer s.untrackConn(upstreamConn)
-	defer upstreamConn.Close()
+	defer closeAfterUse(upstreamConn)
 
 	// Clear handshake deadline and send BND.ADDR + BND.PORT on TCP control conn.
-	_ = client.SetDeadline(time.Time{})
-	relayAddr := relayConn.LocalAddr().(*net.UDPAddr)
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+	relayAddr := relayConn.LocalAddr()
 	if err := writeSOCKS5Reply(client, socks5RepSuccess, relayAddr); err != nil {
 		return
 	}
@@ -209,9 +211,9 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	closeAssoc := func() {
 		closeOnce.Do(func() {
 			assocCancel()
-			_ = relayConn.Close()
-			_ = upstreamConn.Close()
-			_ = client.Close()
+			closeAfterUse(relayConn)
+			closeAfterUse(upstreamConn)
+			closeAfterUse(client)
 		})
 	}
 	defer closeAssoc()
@@ -322,7 +324,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 				continue
 			}
 			touchIdle()
-			s.recordUDPCapture(RawUDPCapture{
+			s.recordUDPCapture(context.WithoutCancel(assocCtx), RawUDPCapture{
 				AssociationID: assocID,
 				Host:          dstHost,
 				Port:          dstPort,
@@ -369,7 +371,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 				continue
 			}
 			touchIdle()
-			s.recordUDPCapture(RawUDPCapture{
+			s.recordUDPCapture(context.WithoutCancel(assocCtx), RawUDPCapture{
 				AssociationID: assocID,
 				Host:          origHost,
 				Port:          from.Port,
@@ -431,13 +433,13 @@ func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr s
 	return dstAddr, nil
 }
 
-func (s *socks5Server) recordUDPCapture(rec RawUDPCapture) {
+func (s *socks5Server) recordUDPCapture(ctx context.Context, rec RawUDPCapture) {
 	if s.cfg.OnRecordUDP != nil {
 		s.cfg.OnRecordUDP(rec)
 		return
 	}
 	if s.t != nil && s.t.db != nil {
-		if _, err := s.t.RecordRawUDPDatagram(rec, s.cfg.UDPPreviewBytes); err != nil {
+		if _, err := s.t.recordRawUDPDatagram(ctx, rec, s.cfg.UDPPreviewBytes); err != nil {
 			slog.Error("[traffic/socks5-udp] failed to record UDP datagram", "assoc", rec.AssociationID, "dst_host", rec.Host, "dst_port", rec.Port, "err", err)
 		}
 	}

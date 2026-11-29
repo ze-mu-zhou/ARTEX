@@ -2,9 +2,10 @@
 # Verify ARTEX locally, reproducing the checks from .github/workflows/ci.yml.
 #
 # Usage:
-#   scripts/verify.sh [--full] [--security] [--go-only] [--web-only] [--keep-going]
+#   scripts/verify.sh [--full] [--lint] [--security] [--go-only] [--web-only] [--keep-going]
 #
-#   --full       also run `go test -race` (the CI package list) and the web static build
+#   --full       also run `go test -race`, `golangci-lint`, `govulncheck`, and the web static build
+#   --lint       run `golangci-lint run ./...` using .golangci.yml (requires golangci-lint in PATH)
 #   --security   run `govulncheck ./...` (requires govulncheck in PATH)
 #   --go-only    run only the Go checks
 #   --web-only   run only the web checks
@@ -16,9 +17,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { sed -n '2,14p' "$0" | sed 's/^# \?//'; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \?//'; }
 
 FULL=0
+LINT=0
 SECURITY=0
 GO_ONLY=0
 WEB_ONLY=0
@@ -26,6 +28,7 @@ KEEP_GOING=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --full) FULL=1; shift ;;
+    --lint) LINT=1; shift ;;
     --security) SECURITY=1; shift ;;
     --go-only) GO_ONLY=1; shift ;;
     --web-only) WEB_ONLY=1; shift ;;
@@ -36,6 +39,10 @@ while [ $# -gt 0 ]; do
 done
 if [ "$GO_ONLY" -eq 1 ] && [ "$WEB_ONLY" -eq 1 ]; then
   echo "--go-only and --web-only are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$LINT" -eq 1 ] && [ "$WEB_ONLY" -eq 1 ]; then
+  echo "--lint requires the Go checks and cannot be combined with --web-only" >&2
   exit 2
 fi
 if [ "$SECURITY" -eq 1 ] && [ "$WEB_ONLY" -eq 1 ]; then
@@ -116,7 +123,12 @@ if want_go; then
   run_step "go vet" go vet ./...
   run_step "go test -p 1" go test -p 1 ./...
 
-  if [ "$SECURITY" -eq 1 ]; then
+  if [ "$LINT" -eq 1 ] || [ "$FULL" -eq 1 ]; then
+    require_cmd golangci-lint
+    run_step "golangci-lint" golangci-lint run ./...
+  fi
+
+  if [ "$SECURITY" -eq 1 ] || [ "$FULL" -eq 1 ]; then
     require_cmd govulncheck
     run_step "govulncheck" govulncheck ./...
   fi

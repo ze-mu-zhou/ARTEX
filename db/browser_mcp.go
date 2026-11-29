@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,7 @@ var npxMetaFlags = map[string]bool{
 }
 
 func playwrightMCPPackageIndex(args []string) (int, bool) {
-	for i := 0; i < len(args); i++ {
+	for i := range args {
 		a := args[i]
 		if npxMetaFlags[a] {
 			continue
@@ -98,15 +99,19 @@ func hasCLIFlag(args []string, flag string) bool {
 // still has none. Gated by a settings flag so an operator who later puts npx
 // back is not rewritten on the next start. Any other command or package is
 // left as-is.
-func (d *DB) migrateStockBrowserMCP() error {
-	if v, _, _ := d.GetSetting(browserMCPDirectBinSetting); v == "done" {
+func (d *DB) migrateStockBrowserMCP(ctx context.Context) error {
+	v, _, err := d.getSetting(ctx, browserMCPDirectBinSetting)
+	if err != nil {
+		return err
+	}
+	if v == "done" {
 		return nil
 	}
 	var command string
 	var argsRaw []byte
-	err := d.QueryRow(`SELECT COALESCE(command,''), args FROM mcp_servers WHERE name=$1`, browserMCPName).Scan(&command, &argsRaw)
+	err = d.QueryRowContext(ctx, `SELECT COALESCE(command,''), args FROM mcp_servers WHERE name=$1`, browserMCPName).Scan(&command, &argsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return d.SetSetting(browserMCPDirectBinSetting, "done")
+		return d.setSetting(ctx, browserMCPDirectBinSetting, "done")
 	}
 	if err != nil {
 		return fmt.Errorf("read browser mcp: %w", err)
@@ -114,7 +119,7 @@ func (d *DB) migrateStockBrowserMCP() error {
 	var args []string
 	if len(argsRaw) > 0 {
 		if err := json.Unmarshal(argsRaw, &args); err != nil {
-			return d.SetSetting(browserMCPDirectBinSetting, "done")
+			return d.setSetting(ctx, browserMCPDirectBinSetting, "done")
 		}
 	}
 	newCommand, newArgs, ok := rewriteBrowserMCPRow(command, args)
@@ -123,9 +128,9 @@ func (d *DB) migrateStockBrowserMCP() error {
 		if err != nil {
 			return fmt.Errorf("encode browser mcp args: %w", err)
 		}
-		if _, err := d.Exec(`UPDATE mcp_servers SET command=$1, args=$2 WHERE name=$3`, newCommand, string(raw), browserMCPName); err != nil {
+		if _, err := d.ExecContext(ctx, `UPDATE mcp_servers SET command=$1, args=$2 WHERE name=$3`, newCommand, string(raw), browserMCPName); err != nil {
 			return fmt.Errorf("update browser mcp: %w", err)
 		}
 	}
-	return d.SetSetting(browserMCPDirectBinSetting, "done")
+	return d.setSetting(ctx, browserMCPDirectBinSetting, "done")
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -47,7 +48,7 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 // Database failures are returned rather than represented as an unavailable model.
 func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
-		return taskLLMResolution{}, fmt.Errorf("database unavailable")
+		return taskLLMResolution{}, errors.New("database unavailable")
 	}
 	a, err := s.m.pg.GetAgentByKey(agentKey)
 	if err != nil {

@@ -20,7 +20,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
-func makeSockaddrInBytes(family uint16, port uint16, ip [4]byte) []byte {
+func makeSockaddrInBytes(family, port uint16, ip [4]byte) []byte {
 	var raw [sockaddrInSize]byte
 	binary.NativeEndian.PutUint16(raw[0:2], family)
 	binary.BigEndian.PutUint16(raw[2:4], port)
@@ -350,7 +350,7 @@ func TestTransparentTCPDeniedTargetAndGovernorRefusedBeforeDial(t *testing.T) {
 		t.Cleanup(func() { egress.SetProfile(prev) })
 		egress.SetProfile(egress.Profile{Name: "off"})
 
-		echo, accepted := startEchoServer(t, "tcp4", "127.0.0.1:0")
+		echo, accepted := startEchoServer(t)
 		echoAddr := echo.Addr().(*net.TCPAddr)
 
 		tr, err := Open(t.TempDir(), "127.0.0.1:0")
@@ -404,7 +404,7 @@ func TestTransparentTCPDeniedTargetAndGovernorRefusedBeforeDial(t *testing.T) {
 		// 1 token burst, very slow refill: 2nd connection exceeds PaceTimeout and is refused BEFORE dial.
 		egress.SetProfile(egress.Profile{Name: "tight", RPS: 0.01, Burst: 1, MaxPerHost: 1, MaxGlobal: 1})
 
-		echo, _ := startEchoServer(t, "tcp4", "127.0.0.1:0")
+		echo, _ := startEchoServer(t)
 		echoAddr := echo.Addr().(*net.TCPAddr)
 
 		var dialCalls atomic.Int32
@@ -465,7 +465,7 @@ func TestTransparentTCPByteCapsTruncationBlobSpillAndConcurrency(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echo, _ := startEchoServer(t, "tcp4", "127.0.0.1:0")
+	echo, _ := startEchoServer(t)
 	echoAddr := echo.Addr().(*net.TCPAddr)
 
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"sort"
 	"strconv"
@@ -46,7 +47,7 @@ func (d *DB) TaskLLMSpend(taskID string) (tokens, turns int64, err error) {
 	if d == nil || taskID == "" {
 		return 0, 0, nil
 	}
-	err = d.QueryRow(`SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COUNT(*)
+	err = d.QueryRowContext(context.Background(), `SELECT COALESCE(SUM(input_tokens + output_tokens), 0), COUNT(*)
 FROM llm_usage
 WHERE task_id=$1 AND worker IN ('planner', 'worker', 'judge', 'compactor')`, taskID).Scan(&tokens, &turns)
 	return tokens, turns, err
@@ -59,7 +60,7 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
 	}
-	_, err := d.Exec(`
+	_, err := d.ExecContext(context.Background(), `
 INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
 VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
@@ -72,6 +73,7 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 // Accurate even with per-agent model bindings, pool rotation/failover, and
 // interrupted runs, since every call (success or error) is metered.
 func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
+	ctx := context.Background()
 	// Keep the predicate sargable for non-empty task IDs so PostgreSQL can use
 	// idx_llm_usage_model(task_id, model) instead of sequentially scanning the
 	// table via COALESCE(task_id, '').
@@ -80,7 +82,7 @@ func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
 		err  error
 	)
 	if taskID == "" {
-		rows, err = d.Query(`
+		rows, err = d.QueryContext(ctx, `
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
@@ -89,7 +91,7 @@ WHERE task_id IS NULL OR task_id = ''
 GROUP BY model
 ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`)
 	} else {
-		rows, err = d.Query(`
+		rows, err = d.QueryContext(ctx, `
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
@@ -101,7 +103,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []ModelTokenStat{}
 	for rows.Next() {
 		var m ModelTokenStat
@@ -131,7 +133,7 @@ type ProfileUsage struct {
 // UsageByProfile returns global token spend grouped by profile name, most-used
 // first. profile_name may be empty for calls made on env/non-persisted configs.
 func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
@@ -142,7 +144,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []ProfileUsage{}
 	for rows.Next() {
 		var p ProfileUsage
@@ -159,6 +161,22 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	if err != nil {
 		return nil, err
 	}
+	out = mergeArchivedProfileUsage(out, archived)
+	if err := applyCostEur(d, out); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		left := out[i].InputTokens + out[i].OutputTokens
+		right := out[j].InputTokens + out[j].OutputTokens
+		if left != right {
+			return left > right
+		}
+		return out[i].ProfileName < out[j].ProfileName
+	})
+	return out, nil
+}
+
+func mergeArchivedProfileUsage(out []ProfileUsage, archived []taskArchiveAggregate) []ProfileUsage {
 	byName := make(map[string]ProfileUsage, len(out))
 	for _, current := range out {
 		byName[current.ProfileName] = current
@@ -180,18 +198,7 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	for _, current := range byName {
 		out = append(out, current)
 	}
-	if err := applyCostEur(d, out); err != nil {
-		return nil, err
-	}
-	sort.Slice(out, func(i, j int) bool {
-		left := out[i].InputTokens + out[i].OutputTokens
-		right := out[j].InputTokens + out[j].OutputTokens
-		if left != right {
-			return left > right
-		}
-		return out[i].ProfileName < out[j].ProfileName
-	})
-	return out, nil
+	return out
 }
 
 // ProfileDayUsage is one (profile, UTC calendar day) token bucket for the daily
@@ -211,7 +218,7 @@ func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
 	if days <= 0 {
 		days = 365
 	}
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT COALESCE(profile_name,'') AS profile_name,
        to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read),0)
@@ -222,7 +229,7 @@ ORDER BY day`, days)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []ProfileDayUsage{}
 	for rows.Next() {
 		var p ProfileDayUsage
@@ -238,6 +245,10 @@ ORDER BY day`, days)
 	if err != nil {
 		return nil, err
 	}
+	return mergeArchivedDailyUsage(out, archived, days), nil
+}
+
+func mergeArchivedDailyUsage(out []ProfileDayUsage, archived []taskArchiveAggregate, days int) []ProfileDayUsage {
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
 	byKey := make(map[string]ProfileDayUsage, len(out))
 	for _, current := range out {
@@ -268,7 +279,7 @@ ORDER BY day`, days)
 		}
 		return out[i].ProfileName < out[j].ProfileName
 	})
-	return out, nil
+	return out
 }
 
 // JudgeDayUsage is one UTC-day token bucket for the intercept fallback judge,
@@ -301,7 +312,8 @@ func (d *DB) JudgeUsageStats(days int) (JudgeUsage, error) {
 		days = 30
 	}
 	var u JudgeUsage
-	err := d.QueryRow(`
+	ctx := context.Background()
+	err := d.QueryRowContext(ctx, `
 SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
@@ -310,7 +322,7 @@ WHERE worker = 'judge'`).Scan(&u.Calls, &u.InputTokens, &u.OutputTokens,
 	if err != nil {
 		return JudgeUsage{}, err
 	}
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(ctx, `
 SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
        COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0)
 FROM llm_usage
@@ -320,7 +332,7 @@ ORDER BY day`, days)
 	if err != nil {
 		return JudgeUsage{}, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	u.Daily = []JudgeDayUsage{}
 	for rows.Next() {
 		var day JudgeDayUsage
@@ -351,11 +363,11 @@ func ParseExpID(s string) int64 {
 // matching profile wins, and duplicate names are a configuration error the
 // operator sees as a weird number, not a crash.
 func applyCostEur(d *DB, out []ProfileUsage) error {
-	rows, err := d.Query(`SELECT name, COALESCE(price_input_per_m,0), COALESCE(price_output_per_m,0), COALESCE(price_cache_read_per_m,0), COALESCE(price_cache_write_per_m,0) FROM llm_profiles`)
+	rows, err := d.QueryContext(context.Background(), `SELECT name, COALESCE(price_input_per_m,0), COALESCE(price_output_per_m,0), COALESCE(price_cache_read_per_m,0), COALESCE(price_cache_write_per_m,0) FROM llm_profiles`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	type prices struct{ in, outp, cr, cw float64 }
 	byName := map[string]prices{}
 	seen := map[string]bool{}
@@ -383,10 +395,7 @@ func applyCostEur(d *DB, out []ProfileUsage) error {
 		// fresh share is therefore input minus cache reads minus cache writes;
 		// charging either subset at full input price as well bills it twice.
 		// Clamped at zero for gateways that report the buckets disjointly.
-		fresh := out[i].InputTokens - out[i].CacheReadTokens - out[i].CacheWriteTokens
-		if fresh < 0 {
-			fresh = 0
-		}
+		fresh := max(out[i].InputTokens-out[i].CacheReadTokens-out[i].CacheWriteTokens, 0)
 		cost := float64(fresh)/1e6*pr.in + float64(out[i].OutputTokens)/1e6*pr.outp +
 			float64(out[i].CacheReadTokens)/1e6*pr.cr + float64(out[i].CacheWriteTokens)/1e6*pr.cw
 		c := cost

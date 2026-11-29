@@ -27,7 +27,7 @@ func TestSharedHeadersEverywhere(t *testing.T) {
 
 	for _, path := range []string{"/", "/settings/", "/api/health", "/api/stats"} {
 		res := httptest.NewRecorder()
-		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 		sent := res.Result().Header
 		for name, want := range sharedHeaders {
 			if got := sent.Get(name); got != want {
@@ -42,7 +42,7 @@ func TestConsoleOnlyHeaders(t *testing.T) {
 
 	for _, path := range []string{"/", "/settings/"} {
 		res := httptest.NewRecorder()
-		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+		handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 		sent := res.Result().Header
 		for name, want := range consoleOnlyHeaders {
 			if got := sent.Get(name); got != want {
@@ -52,7 +52,7 @@ func TestConsoleOnlyHeaders(t *testing.T) {
 	}
 
 	res := httptest.NewRecorder()
-	handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	handler.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/health", http.NoBody))
 	sent := res.Result().Header
 	for name := range consoleOnlyHeaders {
 		if got := sent.Get(name); got != "" {
@@ -68,12 +68,12 @@ func TestHSTSOnlyOverHTTPS(t *testing.T) {
 	handler := (&Server{}).Handler()
 
 	plain := httptest.NewRecorder()
-	handler.ServeHTTP(plain, httptest.NewRequest(http.MethodGet, "/", nil))
+	handler.ServeHTTP(plain, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
 	if got := plain.Result().Header.Get("Strict-Transport-Security"); got != "" {
 		t.Errorf("http: HSTS = %q, want none", got)
 	}
 
-	tlsReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	tlsReq := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 	tlsReq.TLS = &tls.ConnectionState{}
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, tlsReq)
@@ -88,7 +88,7 @@ func TestHSTSFromTrustedProxy(t *testing.T) {
 	trusted := &Server{trustedProxies: mustTrusted(t, "127.0.0.1/32")}
 	handler := trusted.Handler()
 
-	proxied := httptest.NewRequest(http.MethodGet, "/", nil)
+	proxied := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 	proxied.RemoteAddr = "127.0.0.1:5555"
 	proxied.Header.Set("X-Forwarded-Proto", "https")
 	res := httptest.NewRecorder()
@@ -98,7 +98,7 @@ func TestHSTSFromTrustedProxy(t *testing.T) {
 	}
 
 	untrusted := (&Server{}).Handler()
-	spoof := httptest.NewRequest(http.MethodGet, "/", nil)
+	spoof := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 	spoof.RemoteAddr = "127.0.0.1:5555"
 	spoof.Header.Set("X-Forwarded-Proto", "https")
 	res = httptest.NewRecorder()

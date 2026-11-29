@@ -47,8 +47,8 @@ func TestFix410ReleasedDefaultsRefreshed(t *testing.T) {
 	s := &Server{m: m}
 	const flag = "tool_schema_refresh_record_fact_facts_only"
 	seed := recordFactSeed(t)
-	seedSchema, _ := json.Marshal(seed.Schema)
-	seedAgents, _ := json.Marshal(seed.Agents)
+	seedSchema := mustJSON(seed.Schema)
+	seedAgents := mustJSON(seed.Agents)
 	defer func() {
 		_ = m.pg.UpsertToolForce("record_fact", seed.Desc, seedSchema, seedAgents)
 		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, flag)
@@ -60,7 +60,7 @@ func TestFix410ReleasedDefaultsRefreshed(t *testing.T) {
 	start := func(desc, factsDesc string) (string, any) {
 		t.Helper()
 		str := func(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
-		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{
+		schema := mustJSON(map[string]any{"type": "object", "properties": map[string]any{
 			"facts":      map[string]any{"type": "array", "description": factsDesc, "items": map[string]any{"type": "object"}},
 			"summary":    str("a [one-sentence summary] of this exploration's conclusion (a condensation of detail)"),
 			"intent_id":  map[string]any{"type": "integer", "description": "the id of the intent that produced this fact (the intent you claimed; the default for each item in batch mode)"},
@@ -75,9 +75,9 @@ func TestFix410ReleasedDefaultsRefreshed(t *testing.T) {
 		if _, err := m.pg.Exec(`DELETE FROM settings WHERE key=$1`, flag); err != nil {
 			t.Fatal(err)
 		}
-		s.seedFactInputSchema()
-		s.seedFactSourceSchema()
-		s.refreshRecordFactContract()
+		s.seedFactInputSchema(t.Context())
+		s.seedFactSourceSchema(t.Context())
+		s.refreshRecordFactContract(t.Context())
 		if v, _, _ := m.pg.GetSetting(flag); v != "true" {
 			t.Errorf("flag = %q after the refresh, want true", v)
 		}

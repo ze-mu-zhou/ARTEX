@@ -112,9 +112,11 @@ func bm25Score(query string, tools []actool.CoreTool) ([]float64, error) {
 	for i, t := range tools {
 		text := t.Name() + " " + t.Description()
 		if props, ok := t.InputSchema()["properties"].(map[string]any); ok {
+			var textSb115 strings.Builder
 			for p := range props {
-				text += " " + p
+				textSb115.WriteString(" " + p)
 			}
+			text += textSb115.String()
 		}
 		tf := map[string]int{}
 		for _, w := range tokenize(text) {
@@ -180,13 +182,17 @@ func applyToolRAG(ctx context.Context, agentKey string, tools []actool.CoreTool,
 	if kerr != nil || k <= 0 {
 		k = toolRAGDefaultK
 	}
-	query, _ := ctx.Value(toolQueryKey{}).(string)
+	query, ok := ctx.Value(toolQueryKey{}).(string)
+	if !ok {
+		query = ""
+	}
 	out, projected, err := projectTools(query, tools, toolRAGKeep(deferred), k, score)
-	if err != nil {
+	switch {
+	case err != nil:
 		slog.Warn("[tool-rag] scoring failed, using full catalog", "agent", agentKey, "tools", len(tools), "err", err)
-	} else if !projected {
+	case !projected:
 		slog.Info("[tool-rag] using full catalog (empty query or under threshold)", "agent", agentKey, "tools", len(tools), "min_catalog", toolRAGMinCatalog)
-	} else {
+	default:
 		names := make([]string, len(out))
 		for i, t := range out {
 			names[i] = t.Name()

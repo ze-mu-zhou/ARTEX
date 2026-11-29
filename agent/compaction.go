@@ -19,6 +19,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -26,9 +27,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Compactor performs background cold-node compaction for many explorations.
@@ -110,27 +112,27 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
 	round, err = ts.BumpRound()
 	if err != nil {
-		return
+		return round, uncompressed, activeDigests, err
 	}
 	g, _, err := loadColdGraph(ts)
 	if err != nil {
-		return
+		return round, uncompressed, activeDigests, err
 	}
 	stamps, err := ts.ColdStamps()
 	if err != nil {
-		return
+		return round, uncompressed, activeDigests, err
 	}
 	hot := g.hotSet()
 	structCold := g.structuralCold(hot)
 	ops := computeStampOps(structCold, stamps, round)
-	if err = ts.ApplyStampOps(toDBStampOps(ops)); err != nil {
-		return
+	if err := ts.ApplyStampOps(toDBStampOps(ops)); err != nil {
+		return round, uncompressed, activeDigests, err
 	}
 	applyStampsInPlace(stamps, ops)
 	elig := g.eligibleCold(structCold, stamps, round, c.params)
 	covered, err := ts.CoveredMembers()
 	if err != nil {
-		return
+		return round, uncompressed, activeDigests, err
 	}
 	for id := range elig {
 		if _, ok := covered[id]; !ok {
@@ -139,10 +141,10 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 	}
 	ad, err := ts.ActiveDigests()
 	if err != nil {
-		return
+		return round, uncompressed, activeDigests, err
 	}
 	activeDigests = len(ad)
-	return
+	return round, uncompressed, activeDigests, err
 }
 
 // minor folds the not-yet-covered eligible-cold set into new digest segments
@@ -408,7 +410,9 @@ func digestSigGen(n *db.Node) (string, int) {
 		Signature  string `json:"signature"`
 		Generation int    `json:"generation"`
 	}
-	_ = json.Unmarshal(n.Payload, &p)
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		slog.Debug("could not decode digest metadata", "node_id", n.ID, "err", err)
+	}
 	return p.Signature, p.Generation
 }
 
@@ -419,7 +423,9 @@ func digestMemberIDs(n *db.Node) []int64 {
 			Intents []int64 `json:"intents"`
 		} `json:"member_ids"`
 	}
-	_ = json.Unmarshal(n.Payload, &p)
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		slog.Debug("could not decode digest member IDs", "node_id", n.ID, "err", err)
+	}
 	return append(append([]int64{}, p.MemberIDs.Facts...), p.MemberIDs.Intents...)
 }
 
@@ -480,32 +486,7 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	var sb strings.Builder
 	sb.WriteString("[Member nodes (to be compressed)]:\n")
 	for _, m := range b.Members {
-		n := nodeByID[m]
-		kind := "fact"
-		if n != nil && n.Kind == db.KindIntent {
-			kind = "intent"
-		}
-		state := ""
-		if n != nil {
-			state = n.State
-		}
-		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
-		// provenance (#124, F4): source is the fact's declared source, origin the
-		// writer recorded by the server.
-		var attrs []string
-		if conf := nodeConfidence(n); conf != "" {
-			attrs = append(attrs, "confidence="+conf)
-		}
-		if src := nodeSource(n); src != "" {
-			attrs = append(attrs, "source="+src)
-		}
-		if n != nil && n.Origin != "" {
-			attrs = append(attrs, "origin="+n.Origin)
-		}
-		if len(attrs) > 0 {
-			line += " (" + strings.Join(attrs, ", ") + ")"
-		}
-		sb.WriteString(line)
+		sb.WriteString(compressionMemberLine(m, nodeByID[m]))
 		sb.WriteByte('\n')
 	}
 	// internal edges among members
@@ -535,6 +516,34 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 		}
 	}
 	return sb.String()
+}
+
+func compressionMemberLine(m int64, n *db.Node) string {
+	kind := "fact"
+	if n != nil && n.Kind == db.KindIntent {
+		kind = "intent"
+	}
+	state := ""
+	if n != nil {
+		state = n.State
+	}
+	line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
+	// provenance (#124, F4): source is the fact's declared source, origin the
+	// writer recorded by the server.
+	var attrs []string
+	if conf := nodeConfidence(n); conf != "" {
+		attrs = append(attrs, "confidence="+conf)
+	}
+	if src := nodeSource(n); src != "" {
+		attrs = append(attrs, "source="+src)
+	}
+	if n != nil && n.Origin != "" {
+		attrs = append(attrs, "origin="+n.Origin)
+	}
+	if len(attrs) > 0 {
+		line += " (" + strings.Join(attrs, ", ") + ")"
+	}
+	return line
 }
 
 // isThinkingBetweenToolsError reports an Anthropic 400 telling the caller that
@@ -568,7 +577,7 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 	}
 	body := strings.TrimSpace(msg.Text())
 	if body == "" {
-		return "", fmt.Errorf("empty body from model")
+		return "", errors.New("empty body from model")
 	}
 	return body, nil
 }

@@ -2,13 +2,15 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/Autumn-27/norma/llm"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpool"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // healthHooks runs one logical call on p and reports every physical attempt to
@@ -32,7 +34,7 @@ func TestTaskLLMRecordsHealthOnSuccess(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			reg := llmpool.NewRegistry(nil, nil)
-			reg.RecordCall(ctx, 7, false, false, fmt.Errorf("openai: status 500: down"))
+			reg.RecordCall(ctx, 7, false, false, errors.New("openai: status 500: down"))
 			if st := reg.Get(7); st.Fails != 1 {
 				t.Fatalf("seed state=%+v, want one failure", st)
 			}
@@ -50,16 +52,16 @@ func TestTaskLLMRecordsHealthOnSuccess(t *testing.T) {
 func TestTaskLLMRecordsNonFailoverErrorLikeThePool(t *testing.T) {
 	resetLLMFailStreaksForTest()
 	ctx := context.Background()
-	bad := fmt.Errorf("openai: status 400: bad request")
+	bad := errors.New("openai: status 400: bad request")
 	reg := llmpool.NewRegistry(nil, nil)
-	reg.RecordCall(ctx, 7, false, false, fmt.Errorf("openai: status 500: down"))
+	reg.RecordCall(ctx, 7, false, false, errors.New("openai: status 500: down"))
 	runLogicalCall(ctx, false, "health-atomic-400", healthHooks(reg, &scriptedLLMProvider{err: bad}, 7))
 	if st := reg.Get(7); st.Fails != 0 || st.Trips != 0 {
 		t.Fatalf("atomic state=%+v after 400, want clean", st)
 	}
 
 	reg2 := llmpool.NewRegistry(nil, nil)
-	reg2.RecordCall(ctx, 8, false, false, fmt.Errorf("openai: status 500: down"))
+	reg2.RecordCall(ctx, 8, false, false, errors.New("openai: status 500: down"))
 	runLogicalCall(ctx, true, "health-stream-400", healthHooks(reg2, &scriptedLLMProvider{err: bad}, 8))
 	if st := reg2.Get(8); st.Fails != 1 || st.Trips != 0 {
 		t.Fatalf("stream state=%+v after 400, want the failure kept", st)
@@ -73,7 +75,7 @@ func TestTaskLLMRecordsEveryStreamAttempt(t *testing.T) {
 	defer withZeroRetryBackoff()()
 	ctx := context.Background()
 	reg := llmpool.NewRegistry(nil, nil)
-	p := &scriptedLLMProvider{err: fmt.Errorf("openai: status 500: down")}
+	p := &scriptedLLMProvider{err: errors.New("openai: status 500: down")}
 	runLogicalCall(ctx, true, "health-retry", healthHooks(reg, p, 7))
 	if p.calls != 2 {
 		t.Fatalf("provider calls=%d, want one attempt plus one retry", p.calls)
@@ -90,7 +92,7 @@ func TestTaskLLMRecordsCommittedFailureAsNoHealthEvent(t *testing.T) {
 	reg := llmpool.NewRegistry(nil, nil)
 	p := &scriptedLLMProvider{
 		events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "partial"}},
-		err:    fmt.Errorf("openai: status 500: mid-stream drop"),
+		err:    errors.New("openai: status 500: mid-stream drop"),
 	}
 	runLogicalCall(context.Background(), true, "health-committed", healthHooks(reg, p, 7))
 	if st := reg.Get(7); st.Fails != 0 || st.Trips != 0 {
@@ -103,7 +105,7 @@ func TestTaskLLMRecordsCommittedFailureAsNoHealthEvent(t *testing.T) {
 func TestTaskLLMRecordsNoHealthWithoutProfile(t *testing.T) {
 	resetLLMFailStreaksForTest()
 	reg := llmpool.NewRegistry(nil, nil)
-	p := &scriptedLLMProvider{err: fmt.Errorf("openai: status 500: down")}
+	p := &scriptedLLMProvider{err: errors.New("openai: status 500: down")}
 	runLogicalCall(context.Background(), true, "health-none", healthHooks(reg, p, 0))
 	if n := len(reg.Snapshot()); n != 0 {
 		t.Fatalf("%d states recorded with healthProfileID 0", n)
@@ -135,11 +137,11 @@ func TestStreamHooksRecordBreakerHealth(t *testing.T) {
 	r := &taskLLMRuntime{s: &Server{llmHealth: reg}}
 	h := r.streamHooks()
 	ctx := context.Background()
-	h.recordHealth(ctx, 0, false, false, fmt.Errorf("openai: status 500: down"))
+	h.recordHealth(ctx, 0, false, false, errors.New("openai: status 500: down"))
 	if n := len(reg.Snapshot()); n != 0 {
 		t.Fatalf("%d states recorded for profile 0", n)
 	}
-	h.recordHealth(ctx, 7, false, false, fmt.Errorf("openai: status 500: down"))
+	h.recordHealth(ctx, 7, false, false, errors.New("openai: status 500: down"))
 	if st := reg.Get(7); st.Fails != 1 {
 		t.Fatalf("state=%+v, want one failure", st)
 	}

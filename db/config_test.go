@@ -107,8 +107,8 @@ func TestConfigStores(t *testing.T) {
 	list, _ := d.ListProfiles()
 	for _, p := range list {
 		if p.ID == pid {
-			b, _ := json.Marshal(p)
-			if string(b) == "" || contains(string(b), "secret123") {
+			b := mustMarshalJSON(t, p)
+			if len(b) == 0 || contains(string(b), "secret123") {
 				t.Fatalf("api key leaked in list json: %s", b)
 			}
 			if p.APIKeyHint != "…t123" {

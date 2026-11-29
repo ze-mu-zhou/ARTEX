@@ -87,9 +87,9 @@ func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message
 	// parameters, 401 bad token, 403 blocked, 404 chat not found) are
 	// configuration problems that retries will not fix.
 	if res.ErrorCode == 429 {
-		return 0, fmt.Errorf("Telegram rate limit: %s", res.Description)
+		return 0, fmt.Errorf("rate limited by Telegram: %s", res.Description)
 	}
-	return 0, Permanent(fmt.Errorf("Telegram returned error %d: %s", res.ErrorCode, res.Description))
+	return 0, Permanent(fmt.Errorf("delivery to Telegram returned error %d: %s", res.ErrorCode, res.Description))
 }
 
 // telegramEndpoint builds the sendMessage URL. An empty base_url uses the
@@ -123,7 +123,7 @@ func telegramHTML(m Message) (string, int) {
 		// characters too (runeSize).
 		footer := ""
 		if m.HomeURL != "" {
-			footer = fmt.Sprintf("\n\n<a href=\"%s\">View all on the platform</a>", telegramEscapeAttr(m.HomeURL))
+			footer = "\n\n<a href=\"" + telegramEscapeAttr(m.HomeURL) + "\">View all on the platform</a>"
 		}
 		// Each line is measured as it is written below: escaped, with its
 		// newline. Measuring the raw line let an escaped digest outgrow the
@@ -145,8 +145,8 @@ func telegramHTML(m Message) (string, int) {
 	}
 	it := m.Items[0]
 	if it.IsStatusChange() {
-		b.WriteString(fmt.Sprintf("\n<b>Status change</b>: %s → %s",
-			telegramEscape(StatusLabel(it.FromStatus)), telegramEscape(StatusLabel(it.ToStatus))))
+		fmt.Fprintf(&b, "\n<b>Status change</b>: %s → %s",
+			telegramEscape(StatusLabel(it.FromStatus)), telegramEscape(StatusLabel(it.ToStatus)))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
 		b.WriteString("\n<b>Type</b>: " + telegramEscape(it.VulnClass))
@@ -158,7 +158,7 @@ func telegramHTML(m Message) (string, int) {
 		b.WriteString("\n<b>Summary</b>: " + telegramEscape(s))
 	}
 	if it.DetailURL != "" {
-		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">View details</a>", telegramEscapeAttr(it.DetailURL)))
+		fmt.Fprintf(&b, "\n\n<a href=\"%s\">View details</a>", telegramEscapeAttr(it.DetailURL))
 	}
 	return TruncateHTML(b.String(), telegramTextLimit), 1
 }

@@ -10,8 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // assetInterceptCandidates extracts the domain/IP/URL candidate strings of an
@@ -31,16 +32,15 @@ func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string)
 	add(&ips, item.IP)
 	add(&ips, item.ServiceIP)
 	add(&urls, item.URL)
-	if item.URL != "" {
-		if u, err := url.Parse(item.URL); err == nil {
-			if h := u.Hostname(); h != "" {
-				if net.ParseIP(h) != nil {
-					add(&ips, h)
-				} else {
-					add(&domains, h)
-				}
-			}
-		}
+	u, err := url.Parse(item.URL)
+	if err != nil || u.Hostname() == "" {
+		return domains, ips, urls
+	}
+	host := u.Hostname()
+	if net.ParseIP(host) != nil {
+		add(&ips, host)
+	} else {
+		add(&domains, host)
 	}
 	return domains, ips, urls
 }
@@ -251,7 +251,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				Assets []assetInputItem `json:"assets"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf("invalid input: " + err.Error()), nil
+				return toolFailure("invalid input: " + err.Error())
 			}
 			// task_id is authoritatively assigned by the program (worker: SetTaskID) and
 			// not accepted from the model — prevents assets going unattributed or
@@ -404,7 +404,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					if t.ownerNode > 0 {
 						summary = fmt.Sprintf("registered via insert_assets by worker intent #%d", t.ownerNode)
 					}
-					_ = t.as.SetTaskAssetSource(taskID, id, "agent", summary, sourceNodeID)
+					logIgnoredErr("set task asset source", t.as.SetTaskAssetSource(taskID, id, "agent", summary, sourceNodeID))
 				}
 				// Auto-join the test scope (source='auto'): only for this item explicitly
 				// inserted by the worker at top level, adding a conservative scope per its
@@ -424,7 +424,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					if svcIP == "" {
 						svcIP = item.IP
 					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+					logIgnoredErr("add auto scope for inserted asset", t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP))
 				}
 			}
 
@@ -472,7 +472,7 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 			}
 			companyID, _, err := t.cs.UpsertCompany(a.Company, a.Logo)
 			if err != nil {
-				return actool.Errorf("failed to create/get company: " + err.Error()), nil
+				return toolFailure("failed to create/get company: " + err.Error())
 			}
 			lines := splitLines(a.Scope)
 			added, skipped, invalid, errMsgs := t.cs.AddScope(companyID, lines, a.Reason)
@@ -524,11 +524,14 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				Value string `json:"value"`
 			}
 			var a struct {
-				Entries    []scopeEntry `json:"entries"`
-				scopeEntry              // single mode
-				Reason     string       `json:"reason"`
+				scopeEntry // single mode
+
+				Entries []scopeEntry `json:"entries"`
+				Reason  string       `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := decodeOptionalToolInput(in, &a); err != nil {
+				return toolFailure("invalid input: " + err.Error())
+			}
 			items := a.Entries
 			if len(items) == 0 {
 				items = []scopeEntry{a.scopeEntry}
@@ -580,7 +583,9 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 				Page     int    `json:"page"`
 				PageSize int    `json:"page_size"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := decodeOptionalToolInput(in, &a); err != nil {
+				return toolFailure("invalid input: " + err.Error())
+			}
 			a.Page = clampToolPage(a.Page)
 			a.PageSize = clampToolLimit(a.PageSize, 10)
 			offset := (a.Page - 1) * a.PageSize
@@ -624,7 +629,9 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				Limit  int     `json:"limit"`
 				Offset int     `json:"offset"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := decodeOptionalToolInput(in, &a); err != nil {
+				return toolFailure("invalid input: " + err.Error())
+			}
 			a.Limit = clampToolLimit(a.Limit, 10)
 			a.Offset = clampToolOffset(a.Offset)
 
@@ -641,7 +648,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				return actool.Errorf("dsl must not be empty when id/ids are not passed: unconditional queries over all assets are not allowed; please provide query conditions"), nil
 			}
 			if err != nil {
-				return actool.Errorf("DSL error: " + err.Error()), nil
+				return toolFailure("DSL error: " + err.Error())
 			}
 			return jsonResult(map[string]any{
 				"count":  len(assets),
@@ -668,10 +675,12 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			var a struct {
 				Search string `json:"search"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := decodeOptionalToolInput(in, &a); err != nil {
+				return toolFailure("invalid input: " + err.Error())
+			}
 			cos, err := t.cs.ListCompanies()
 			if err != nil {
-				return actool.Errorf("failed to query companies: " + err.Error()), nil
+				return toolFailure("failed to query companies: " + err.Error())
 			}
 			q := strings.ToLower(strings.TrimSpace(a.Search))
 			type companyOut struct {
@@ -699,7 +708,7 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 // splitLines splits a multi-line string into non-empty trimmed lines.
 func splitLines(s string) []string {
 	var out []string
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" {
 			out = append(out, line)

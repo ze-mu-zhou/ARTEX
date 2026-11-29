@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"iter"
 
-	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/sidequestion"
 )
 
 // noaRequestOverhead covers request framing the input estimate does not count.
@@ -24,6 +25,7 @@ var ErrNoaBudget = errors.New("noa request budget exceeded")
 // alone is over the window, sending it only buys a provider rejection.
 type noaBudgetProvider struct {
 	llm.Provider
+
 	window int
 }
 

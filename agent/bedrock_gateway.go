@@ -15,16 +15,17 @@ import (
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
+	"golang.org/x/net/http/httpguts"
 )
 
-// BedrockGatewayHeaders are newline-separated HTTP headers, stored encrypted with
+// ParseBedrockGatewayHeaders parses newline-separated HTTP headers stored encrypted with
 // the profile. The bearer token is held separately in the existing API key field.
 func ParseBedrockGatewayHeaders(raw string) (http.Header, error) {
 	h := make(http.Header)
 	if len(raw) > 8192 {
 		return nil, errors.New("custom headers exceed 8 KiB")
 	}
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -35,7 +36,7 @@ func ParseBedrockGatewayHeaders(raw string) (http.Header, error) {
 		name, value, ok := strings.Cut(line, ":")
 		name = strings.TrimSpace(name)
 		value = strings.TrimSpace(value)
-		if !ok || !validHeaderName(name) || !validHeaderValue(value) {
+		if !ok || !httpguts.ValidHeaderFieldName(name) || !validHeaderValue(value) {
 			return nil, errors.New("invalid custom header")
 		}
 		switch strings.ToLower(name) {
@@ -49,18 +50,6 @@ func ParseBedrockGatewayHeaders(raw string) (http.Header, error) {
 		h.Set(name, value)
 	}
 	return h, nil
-}
-
-func validHeaderName(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, c := range []byte(s) {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))) {
-			return false
-		}
-	}
-	return true
 }
 
 func validHeaderValue(s string) bool {
@@ -77,16 +66,24 @@ func validHeaderValue(s string) bool {
 
 func validateBedrockGateway(baseURL, token, model, headers string) (http.Header, error) {
 	u, err := url.Parse(baseURL)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
-		return nil, errors.New("Bedrock gateway requires an HTTPS base URL (HTTP only for localhost)")
+	if err != nil || !validBedrockURL(u) {
+		return nil, &bedrockGatewayError{"Bedrock gateway requires an HTTPS base URL (HTTP only for localhost)"}
 	}
 	if !validHeaderValue(strings.TrimSpace(token)) {
-		return nil, errors.New("Bedrock gateway requires a bearer token")
+		return nil, &bedrockGatewayError{"Bedrock gateway requires a bearer token"}
 	}
 	if strings.TrimSpace(model) == "" || strings.ContainsAny(model, "?#\r\n") {
-		return nil, errors.New("Bedrock gateway requires a valid model ID")
+		return nil, &bedrockGatewayError{"Bedrock gateway requires a valid model ID"}
 	}
 	return ParseBedrockGatewayHeaders(headers)
+}
+
+func validBedrockURL(u *url.URL) bool {
+	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := u.Hostname()
+	return u.Scheme == "https" || u.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
 }
 
 // bedrockGatewayTransport adapts Norma's Anthropic Messages request/response
@@ -103,30 +100,17 @@ type bedrockGatewayTransport struct {
 }
 
 func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Path != strings.TrimRight(mustURLPath(t.baseURL), "/")+"/v1/messages" {
+	u, err := url.Parse(t.baseURL)
+	if err != nil {
+		return nil, errors.New("invalid Bedrock gateway URL")
+	}
+	if req.URL.Path != strings.TrimRight(u.Path, "/")+"/v1/messages" {
 		return nil, errors.New("unexpected Bedrock gateway request path")
 	}
-	raw, err := io.ReadAll(req.Body)
-	_ = req.Body.Close()
+	raw, streaming, err := bedrockRequestBody(req)
 	if err != nil {
 		return nil, err
 	}
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, err
-	}
-	var streaming bool
-	if err := json.Unmarshal(body["stream"], &streaming); err != nil {
-		return nil, errors.New("missing stream mode")
-	}
-	delete(body, "stream")
-	delete(body, "model")
-	body["anthropic_version"] = json.RawMessage(`"bedrock-2023-05-31"`)
-	raw, err = json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	u, _ := url.Parse(t.baseURL)
 	basePath, escapedBasePath := strings.TrimRight(u.Path, "/"), strings.TrimRight(u.EscapedPath(), "/")
 	u.Path = basePath + "/model/" + t.model + "/invoke"
 	u.RawPath = escapedBasePath + "/model/" + url.PathEscape(t.model) + "/invoke"
@@ -134,6 +118,38 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 		u.Path += "-with-response-stream"
 		u.RawPath += "-with-response-stream"
 	}
+	resp, err := t.invokeWithFallback(req, u, raw, streaming)
+	if err != nil {
+		return resp, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return sanitizedGatewayResponse(resp), nil
+	}
+	return adaptBedrockResponse(resp, streaming)
+}
+
+func bedrockRequestBody(req *http.Request) ([]byte, bool, error) {
+	raw, err := io.ReadAll(req.Body)
+	closeAfterUse(req.Body)
+	if err != nil {
+		return nil, false, err
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, false, err
+	}
+	var streaming bool
+	if err := json.Unmarshal(body["stream"], &streaming); err != nil {
+		return nil, false, errors.New("missing stream mode")
+	}
+	delete(body, "stream")
+	delete(body, "model")
+	body["anthropic_version"] = json.RawMessage(`"bedrock-2023-05-31"`)
+	raw, err = json.Marshal(body)
+	return raw, streaming, err
+}
+
+func (t *bedrockGatewayTransport) invokeWithFallback(req *http.Request, u *url.URL, raw []byte, streaming bool) (*http.Response, error) {
 	t.mu.Lock()
 	preferChat := t.chatRequest
 	t.mu.Unlock()
@@ -149,48 +165,56 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 	}
 	// A tool-bearing Anthropic body is rejected by OpenAI-shaped InvokeModel
 	// endpoints. Retry once as a chat completion and keep that shape.
-	if resp.StatusCode == http.StatusBadRequest && !sentChat {
-		if rewritten, ok := anthropicRequestToChatCompletion(raw); ok {
-			_ = resp.Body.Close()
-			resp, err = t.invoke(req, u, rewritten, streaming)
-			if err != nil {
-				return resp, err
-			}
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				t.mu.Lock()
-				t.chatRequest = true
-				t.mu.Unlock()
-			}
-		}
+	if resp.StatusCode != http.StatusBadRequest || sentChat {
+		return resp, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Gateways may echo authorization material in error bodies or headers.
-		// Keep the status for callers and retries without exposing that echo.
-		// Preserve only the quota classification used by the outer transport.
-		quotaExhausted := false
-		if resp.StatusCode == http.StatusTooManyRequests {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			quotaExhausted = IsQuotaExhaustedMessage(string(raw))
-		}
-		_ = resp.Body.Close()
-		message := fmt.Sprintf("Bedrock gateway returned HTTP %d", resp.StatusCode)
-		if quotaExhausted {
-			message += ": quota_exceeded"
-		}
-		body := []byte(fmt.Sprintf(`{"message":%q}`, message))
-		copy := *resp
-		copy.Body = io.NopCloser(bytes.NewReader(body))
-		copy.ContentLength = int64(len(body))
-		copy.Header = make(http.Header)
-		copy.Header.Set("Content-Type", "application/json")
-		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
-			copy.Header.Set("Retry-After", retryAfter)
-		}
-		return &copy, nil
+	rewritten, ok := anthropicRequestToChatCompletion(raw)
+	if !ok {
+		return resp, nil
 	}
+	closeAfterUse(resp.Body)
+	resp, err = t.invoke(req, u, rewritten, streaming)
+	if err != nil {
+		return resp, err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		t.mu.Lock()
+		t.chatRequest = true
+		t.mu.Unlock()
+	}
+	return resp, nil
+}
+
+func sanitizedGatewayResponse(resp *http.Response) *http.Response {
+	// Gateways may echo authorization material in error bodies or headers.
+	// Keep the status for callers and retries without exposing that echo.
+	// Preserve only the quota classification used by the outer transport.
+	quotaExhausted := false
+	if resp.StatusCode == http.StatusTooManyRequests {
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		quotaExhausted = readErr == nil && IsQuotaExhaustedMessage(string(raw))
+	}
+	closeAfterUse(resp.Body)
+	message := fmt.Sprintf("Bedrock gateway returned HTTP %d", resp.StatusCode)
+	if quotaExhausted {
+		message += ": quota_exceeded"
+	}
+	body := []byte(fmt.Sprintf(`{"message":%q}`, message))
+	cloned := *resp
+	cloned.Body = io.NopCloser(bytes.NewReader(body))
+	cloned.ContentLength = int64(len(body))
+	cloned.Header = make(http.Header)
+	cloned.Header.Set("Content-Type", "application/json")
+	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+		cloned.Header.Set("Retry-After", retryAfter)
+	}
+	return &cloned
+}
+
+func adaptBedrockResponse(resp *http.Response, streaming bool) (*http.Response, error) {
 	if !streaming {
 		rawBody, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+		closeAfterUse(resp.Body)
 		if err != nil {
 			return nil, err
 		}
@@ -202,7 +226,7 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 	}
 	if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "application/vnd.amazon.eventstream") {
 		rawBody, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
+		closeAfterUse(resp.Body)
 		if err != nil {
 			return nil, err
 		}
@@ -216,101 +240,116 @@ func (t *bedrockGatewayTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return sseResponse(resp, sse), nil
 	}
 	reader, writer := io.Pipe()
-	go func() {
-		defer resp.Body.Close()
-		defer writer.Close()
-		decoder := eventstream.NewDecoder()
-		chat := &chatChunkWriter{w: writer}
-		sawChat := false
-		for {
-			frame, err := decoder.Decode(resp.Body, nil)
-			if err == io.EOF {
-				if sawChat {
-					if err := chat.close(); err != nil {
-						writer.CloseWithError(err)
-					}
+	go relayBedrockStream(resp.Body, writer)
+	cloned := *resp
+	cloned.Body = &bedrockStreamBody{PipeReader: reader, upstream: resp.Body}
+	cloned.Header = cloneHeader(resp.Header)
+	cloned.Header.Set("Content-Type", "text/event-stream")
+	cloned.Header.Del("Content-Length")
+	cloned.ContentLength = -1
+	return &cloned, nil
+}
+
+func relayBedrockStream(upstream io.ReadCloser, writer *io.PipeWriter) {
+	defer closeAfterUse(upstream)
+	defer closeAfterUse(writer)
+	decoder := eventstream.NewDecoder()
+	chat := &chatChunkWriter{w: writer}
+	sawChat := false
+	for {
+		frame, err := decoder.Decode(upstream, nil)
+		if errors.Is(err, io.EOF) {
+			if sawChat {
+				if err := chat.close(); err != nil {
+					writer.CloseWithError(err)
 				}
-				return
 			}
-			if err != nil {
+			return
+		}
+		if err != nil {
+			writer.CloseWithError(err)
+			return
+		}
+		payload, err := bedrockFramePayload(frame)
+		if err != nil {
+			writer.CloseWithError(err)
+			return
+		}
+		switch bedrockPayloadKind(payload) {
+		case "chat":
+			sawChat = true
+			if err = chat.write(payload); err != nil {
 				writer.CloseWithError(err)
 				return
 			}
-			if kind := fmt.Sprint(frame.Headers.Get(":message-type")); kind == "exception" || kind == "error" {
-				writer.CloseWithError(errors.New("Bedrock gateway stream exception"))
-				return
-			}
-			if fmt.Sprint(frame.Headers.Get(":message-type")) != "event" || fmt.Sprint(frame.Headers.Get(":event-type")) != "chunk" {
-				writer.CloseWithError(errors.New("unexpected Bedrock gateway event frame"))
-				return
-			}
-			payload := frame.Payload
-			var wrapper struct {
-				Bytes string `json:"bytes"`
-			}
-			if json.Unmarshal(payload, &wrapper) == nil && wrapper.Bytes != "" {
-				payload, err = base64.StdEncoding.DecodeString(wrapper.Bytes)
-				if err != nil {
-					writer.CloseWithError(err)
-					return
-				}
-			}
-			switch bedrockPayloadKind(payload) {
-			case "chat":
-				sawChat = true
-				if err = chat.write(payload); err != nil {
-					writer.CloseWithError(err)
-					return
-				}
-			case "anthropic":
-				if sawChat {
-					writer.CloseWithError(errors.New("invalid Bedrock gateway event"))
-					return
-				}
-				var compact bytes.Buffer
-				if err = json.Compact(&compact, payload); err != nil {
-					writer.CloseWithError(err)
-					return
-				}
-				var event struct {
-					Type string `json:"type"`
-				}
-				_ = json.Unmarshal(payload, &event)
-				if _, err = fmt.Fprintf(writer, "event: %s\ndata: %s\n\n", event.Type, compact.Bytes()); err != nil {
-					return
-				}
-			default:
+		case "anthropic":
+			if sawChat {
 				writer.CloseWithError(errors.New("invalid Bedrock gateway event"))
 				return
 			}
+			if !writeAnthropicEvent(writer, payload) {
+				return
+			}
+		default:
+			writer.CloseWithError(errors.New("invalid Bedrock gateway event"))
+			return
 		}
-	}()
-	copy := *resp
-	copy.Body = &bedrockStreamBody{PipeReader: reader, upstream: resp.Body}
-	copy.Header = cloneHeader(resp.Header)
-	copy.Header.Set("Content-Type", "text/event-stream")
-	copy.Header.Del("Content-Length")
-	copy.ContentLength = -1
-	return &copy, nil
+	}
+}
+
+func bedrockFramePayload(frame eventstream.Message) ([]byte, error) {
+	if kind := frame.Headers.Get(":message-type").String(); kind == "exception" || kind == "error" {
+		return nil, &bedrockGatewayError{"Bedrock gateway stream exception"}
+	}
+	if frame.Headers.Get(":message-type").String() != "event" || frame.Headers.Get(":event-type").String() != "chunk" {
+		return nil, errors.New("unexpected Bedrock gateway event frame")
+	}
+	payload := frame.Payload
+	var wrapper struct {
+		Bytes string `json:"bytes"`
+	}
+	if json.Unmarshal(payload, &wrapper) == nil && wrapper.Bytes != "" {
+		return base64.StdEncoding.DecodeString(wrapper.Bytes)
+	}
+	return payload, nil
+}
+
+func writeAnthropicEvent(writer *io.PipeWriter, payload []byte) bool {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, payload); err != nil {
+		writer.CloseWithError(err)
+		return false
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(payload, &event); err != nil {
+		writer.CloseWithError(errors.New("invalid Bedrock gateway event"))
+		return false
+	}
+	if _, err := fmt.Fprintf(writer, "event: %s\ndata: %s\n\n", event.Type, compact.Bytes()); err != nil {
+		return false
+	}
+	return true
 }
 
 func jsonResponse(resp *http.Response, body []byte) *http.Response {
-	copy := *resp
-	copy.Body = io.NopCloser(bytes.NewReader(body))
-	copy.ContentLength = int64(len(body))
-	copy.Header = cloneHeader(resp.Header)
-	copy.Header.Set("Content-Type", "application/json")
-	return &copy
+	cloned := *resp
+	cloned.Body = io.NopCloser(bytes.NewReader(body))
+	cloned.ContentLength = int64(len(body))
+	cloned.Header = cloneHeader(resp.Header)
+	cloned.Header.Set("Content-Type", "application/json")
+	return &cloned
 }
 
 func sseResponse(resp *http.Response, sse string) *http.Response {
-	copy := *resp
-	copy.Body = io.NopCloser(strings.NewReader(sse))
-	copy.Header = cloneHeader(resp.Header)
-	copy.Header.Set("Content-Type", "text/event-stream")
-	copy.Header.Del("Content-Length")
-	copy.ContentLength = -1
-	return &copy
+	cloned := *resp
+	cloned.Body = io.NopCloser(strings.NewReader(sse))
+	cloned.Header = cloneHeader(resp.Header)
+	cloned.Header.Set("Content-Type", "text/event-stream")
+	cloned.Header.Del("Content-Length")
+	cloned.ContentLength = -1
+	return &cloned
 }
 
 func cloneHeader(h http.Header) http.Header {
@@ -329,8 +368,8 @@ func (t *bedrockGatewayTransport) invoke(req *http.Request, u *url.URL, raw []by
 	q.ContentLength = int64(len(raw))
 	q.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
 	q.Header = req.Header.Clone()
-	q.Header.Del("x-api-key")
-	q.Header.Del("anthropic-version")
+	q.Header.Del("X-Api-Key")
+	q.Header.Del("Anthropic-Version")
 	q.Header.Set("Authorization", "Bearer "+t.token)
 	q.Header.Set("Content-Type", "application/json")
 	q.Header.Set("X-Amzn-Bedrock-Accept", "application/json")
@@ -474,31 +513,7 @@ func openAIMessages(m anthInMessage) []oaOutMessage {
 		return nil
 	}
 	if m.Role == "assistant" {
-		msg := oaOutMessage{Role: "assistant"}
-		var text strings.Builder
-		var reasoning strings.Builder
-		for _, b := range blocks {
-			switch b.Type {
-			case "text":
-				text.WriteString(b.Text)
-			case "thinking":
-				reasoning.WriteString(b.Thinking)
-			case "tool_use":
-				call := oaOutCall{ID: b.ID, Type: "function"}
-				if call.ID == "" {
-					call.ID = fmt.Sprintf("tool_%d", len(msg.ToolCalls))
-				}
-				call.Function.Name = b.Name
-				call.Function.Arguments = toolArguments(b.Input)
-				msg.ToolCalls = append(msg.ToolCalls, call)
-			}
-		}
-		msg.Content = text.String()
-		msg.Reasoning = reasoning.String()
-		if msg.Content == "" && len(msg.ToolCalls) == 0 {
-			msg.Content = "…"
-		}
-		return []oaOutMessage{msg}
+		return []oaOutMessage{openAIAssistantMessage(blocks)}
 	}
 	var text strings.Builder
 	var toolMsgs []oaOutMessage
@@ -514,6 +529,34 @@ func openAIMessages(m anthInMessage) []oaOutMessage {
 		toolMsgs = append(toolMsgs, oaOutMessage{Role: "user", Content: s})
 	}
 	return toolMsgs
+}
+
+func openAIAssistantMessage(blocks []anthInBlock) oaOutMessage {
+	msg := oaOutMessage{Role: "assistant"}
+	var text strings.Builder
+	var reasoning strings.Builder
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			text.WriteString(b.Text)
+		case "thinking":
+			reasoning.WriteString(b.Thinking)
+		case "tool_use":
+			call := oaOutCall{ID: b.ID, Type: "function"}
+			if call.ID == "" {
+				call.ID = fmt.Sprintf("tool_%d", len(msg.ToolCalls))
+			}
+			call.Function.Name = b.Name
+			call.Function.Arguments = toolArguments(b.Input)
+			msg.ToolCalls = append(msg.ToolCalls, call)
+		}
+	}
+	msg.Content = text.String()
+	msg.Reasoning = reasoning.String()
+	if msg.Content == "" && len(msg.ToolCalls) == 0 {
+		msg.Content = "…"
+	}
+	return msg
 }
 
 func toolArguments(raw json.RawMessage) string {
@@ -582,8 +625,7 @@ func bedrockShapeError(raw []byte) error {
 		var choices []struct {
 			FinishReason string `json:"finish_reason"`
 		}
-		_ = json.Unmarshal(c, &choices)
-		if len(choices) > 0 {
+		if err := json.Unmarshal(c, &choices); err == nil && len(choices) > 0 {
 			finish = choices[0].FinishReason
 		}
 	}
@@ -654,9 +696,16 @@ type anthUsage struct {
 	OutputTokens int `json:"output_tokens"`
 }
 
-func anthropicFromChatCompletion(raw []byte) ([]byte, bool) {
+// parseChatCompletion distinguishes a chat completion from other gateway response formats.
+func parseChatCompletion(raw []byte) (chatDoc, bool) {
 	var doc chatDoc
-	if json.Unmarshal(raw, &doc) != nil || doc.Object != "chat.completion" {
+	err := json.Unmarshal(raw, &doc)
+	return doc, err == nil && doc.Object == "chat.completion"
+}
+
+func anthropicFromChatCompletion(raw []byte) ([]byte, bool) {
+	doc, ok := parseChatCompletion(raw)
+	if !ok {
 		return nil, false
 	}
 	msg := anthMessage{Type: "message", Role: "assistant", Content: []anthBlock{}}
@@ -757,8 +806,8 @@ func mapFinishReason(s string) string {
 // chatCompletionToSSE replays a non-streamed chat.completion as Anthropic SSE
 // for a gateway that ignored the streaming request.
 func chatCompletionToSSE(raw []byte) (string, bool, error) {
-	var doc chatDoc
-	if json.Unmarshal(raw, &doc) != nil || doc.Object != "chat.completion" {
+	_, ok := parseChatCompletion(raw)
+	if !ok {
 		return "", false, nil
 	}
 	var b strings.Builder
@@ -971,26 +1020,26 @@ func (c *chatChunkWriter) close() error {
 	return c.finish("end_turn")
 }
 
-func mustURLPath(raw string) string { u, _ := url.Parse(raw); return u.Path }
-
 func validEventType(s string) bool {
 	if s == "" {
 		return false
 	}
 	for _, c := range []byte(s) {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
-			return false
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' {
+			continue
 		}
+		return false
 	}
 	return true
 }
 
 type bedrockStreamBody struct {
 	*io.PipeReader
+
 	upstream io.ReadCloser
 }
 
 func (b *bedrockStreamBody) Close() error {
-	_ = b.upstream.Close()
+	closeAfterUse(b.upstream)
 	return b.PipeReader.Close()
 }

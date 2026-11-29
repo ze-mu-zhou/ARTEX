@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,7 +83,7 @@ type NotificationEvent struct {
 
 const notificationChannelCols = `id, name, kind, enabled, config, mode, filter, rate_per_min, created_at, updated_at`
 
-func scanNotificationChannel(sc interface{ Scan(...any) error }) (*NotificationChannel, error) {
+func scanNotificationChannel(sc rowScanner) (*NotificationChannel, error) {
 	var c NotificationChannel
 	var enabled bool
 	if err := sc.Scan(&c.ID, &c.Name, &c.Kind, &enabled, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin, &c.CreatedAt, &c.UpdatedAt); err != nil {
@@ -105,7 +106,7 @@ ORDER BY enabled DESC, id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*NotificationChannel{}
 	for rows.Next() {
 		c, err := scanNotificationChannel(rows)
@@ -121,7 +122,7 @@ ORDER BY enabled DESC, id`)
 func (d *DB) NotificationChannelByID(ctx context.Context, id int64) (*NotificationChannel, error) {
 	row := d.QueryRowContext(ctx, `SELECT `+notificationChannelCols+` FROM notification_channels WHERE id=$1`, id)
 	c, err := scanNotificationChannel(row)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotificationChannelNotFound
 	}
 	return c, err
@@ -167,17 +168,21 @@ func (d *DB) SaveNotificationChannel(ctx context.Context, c *NotificationChannel
 		var id int64
 		err := d.QueryRowContext(ctx, `INSERT INTO notification_channels(name,kind,enabled,config,mode,filter,rate_per_min)
 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-			c.Name, c.Kind, enabled, string(cfg), c.Mode, string(c.Filter), c.RatePerMin).Scan(&id)
+			c.Name, c.Kind, enabled, cfg, c.Mode, string(c.Filter), c.RatePerMin).Scan(&id)
 		return id, err
 	}
 	res, err := d.ExecContext(ctx, `UPDATE notification_channels
 SET name=$2, kind=$3, enabled=$4, config=$5, mode=$6, filter=$7, rate_per_min=$8
 WHERE id=$1`,
-		c.ID, c.Name, c.Kind, enabled, string(cfg), c.Mode, string(c.Filter), c.RatePerMin)
+		c.ID, c.Name, c.Kind, enabled, cfg, c.Mode, string(c.Filter), c.RatePerMin)
 	if err != nil {
 		return 0, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
 		return 0, ErrNotificationChannelNotFound
 	}
 	return c.ID, nil
@@ -194,7 +199,11 @@ func (d *DB) SetNotificationChannelEnabled(ctx context.Context, id int64, enable
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
 			return ErrNotificationChannelNotFound
 		}
 		if !enabled {
@@ -215,7 +224,11 @@ func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrNotificationChannelNotFound
 	}
 	return nil
@@ -264,7 +277,10 @@ func RecordNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, fin
 		return false
 	}
 	// Release the savepoint so a long transaction does not accumulate useless savepoints.
-	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT notify_event`)
+	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT notify_event`); err != nil {
+		slog.Error("failed to release notification savepoint", "finding", findingID, "err", err)
+		return false
+	}
 	return true
 }
 
@@ -305,17 +321,51 @@ func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, de
 	if err != nil {
 		return 0, 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after a successful commit
+	defer rollbackTx(tx)
 
 	channels, err := listEnabledNotificationChannelsTx(ctx, tx)
 	if err != nil {
 		return 0, 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, kind, finding_id, snapshot FROM notification_events
-WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
+	events, parsedSnaps, err := pendingNotificationEvents(ctx, tx, limit)
 	if err != nil {
 		return 0, 0, err
 	}
+	if len(events) == 0 {
+		return 0, 0, tx.Commit()
+	}
+
+	var deliveryEvents, deliveryChannels []int64
+	eventIDs := make([]int64, len(events))
+	for i, snap := range parsedSnaps {
+		eventIDs[i] = events[i].ID
+		for _, ch := range channels {
+			if notify.Match(notify.ParseFilter(ch.Filter), snap) {
+				deliveryEvents = append(deliveryEvents, events[i].ID)
+				deliveryChannels = append(deliveryChannels, ch.ID)
+			}
+		}
+	}
+	if len(deliveryEvents) > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id)
+SELECT event_id, channel_id FROM unnest($1::bigint[], $2::bigint[]) AS deliveries(event_id, channel_id)`, deliveryEvents, deliveryChannels); err != nil {
+			return 0, 0, err
+		}
+	}
+	// Mark every event, including those that matched no channel.
+	if _, err := tx.ExecContext(ctx, `UPDATE notification_events SET fanned_out=true WHERE id=ANY($1::bigint[])`, eventIDs); err != nil {
+		return 0, 0, err
+	}
+	return len(events), len(deliveryEvents), tx.Commit()
+}
+
+func pendingNotificationEvents(ctx context.Context, tx *sql.Tx, limit int) ([]NotificationEvent, []notify.Snapshot, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, kind, finding_id, snapshot FROM notification_events
+WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var (
 		events      []NotificationEvent
 		parsedSnaps []notify.Snapshot
@@ -323,67 +373,21 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	for rows.Next() {
 		var ev NotificationEvent
 		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.FindingID, &ev.Snapshot); err != nil {
-			rows.Close()
-			return 0, 0, err
+			return nil, nil, err
 		}
 		var snap notify.Snapshot
 		// The snapshot was written by us, so it must parse in theory; a parse failure does not
 		// block the delivery flow, but this event will be skipped by every filtered channel
 		// because all its fields are empty — better to drop one delivery than to let one bad
 		// row jam the whole queue.
-		_ = json.Unmarshal(ev.Snapshot, &snap)
+		decodeOptionalJSON(ev.Snapshot, &snap, "notification snapshot")
 		// kind follows the row value: the copy inside the snapshot is for rendering and may
 		// have been written by an old version.
 		snap.Kind = ev.Kind
 		events = append(events, ev)
 		parsedSnaps = append(parsedSnaps, snap)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, 0, err
-	}
-	if len(events) == 0 {
-		return 0, 0, tx.Commit()
-	}
-
-	type pending struct {
-		eventID   int64
-		channelID int64
-	}
-	var toInsert []pending
-	for i, snap := range parsedSnaps {
-		for _, ch := range channels {
-			if !notify.Match(notify.ParseFilter(ch.Filter), snap) {
-				continue
-			}
-			toInsert = append(toInsert, pending{eventID: events[i].ID, channelID: ch.ID})
-		}
-	}
-	if len(toInsert) > 0 {
-		var (
-			vals []string
-			args []any
-		)
-		for _, p := range toInsert {
-			vals = append(vals, fmt.Sprintf("($%d,$%d)", len(args)+1, len(args)+2))
-			args = append(args, p.eventID, p.channelID)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ","), args...); err != nil {
-			return 0, 0, err
-		}
-	}
-
-	// Mark this round's events as dispatched. Events that hit no channel are marked too (see the function comment).
-	ids := make([]string, 0, len(events))
-	markArgs := make([]any, 0, len(events))
-	for _, ev := range events {
-		markArgs = append(markArgs, ev.ID)
-		ids = append(ids, fmt.Sprintf("$%d", len(markArgs)))
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notification_events SET fanned_out=true WHERE id IN (`+strings.Join(ids, ",")+`)`, markArgs...); err != nil {
-		return 0, 0, err
-	}
-	return len(events), len(toInsert), tx.Commit()
+	return events, parsedSnaps, rows.Err()
 }
 
 // listEnabledNotificationChannelsTx fetches enabled channels inside a transaction.
@@ -395,7 +399,7 @@ FROM notification_channels WHERE enabled ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*NotificationChannel{}
 	for rows.Next() {
 		var c NotificationChannel
@@ -427,7 +431,7 @@ func (d *DB) NotificationAssetNames(ctx context.Context, ids []int64) ([]string,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	labels := map[int64]string{}
 	for rows.Next() {
 		var (
@@ -500,7 +504,7 @@ func assetDisplayName(typ, domain, ip, url, appName, bundleID string) string {
 //   - A failed event registration does not affect the status update (see the savepoint
 //     notes on RecordNotificationEventTx), so when notified=false the status change has
 //     already succeeded and the caller must not report an error for it.
-func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status string) (from string, found bool, notified bool, err error) {
+func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status string) (from string, found, notified bool, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var changed bool
 		var txErr error
@@ -574,12 +578,7 @@ var GoalInvalidatingFindingStatuses = []string{
 // goal met.
 func FindingStatusInvalidatesGoal(status string) bool {
 	s := strings.ToLower(strings.TrimSpace(status))
-	for _, inv := range GoalInvalidatingFindingStatuses {
-		if s == inv {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(GoalInvalidatingFindingStatuses, s)
 }
 
 // reopenGoalsProvedByNodeTx resets any goal node proved by nodeID back to open
@@ -637,7 +636,7 @@ func reopenGoalsProvedByNodeTx(ctx context.Context, tx *sql.Tx, nodeID int64) er
 // Returns from=status before the change, found=whether the finding exists,
 // changed=whether the status really changed, notified=whether the event was registered
 // (a registration failure does not affect the status update; see RecordNotificationEventTx).
-func SetFindingStatusTx(ctx context.Context, tx *sql.Tx, id int64, status string) (from string, found bool, changed bool, notified bool, err error) {
+func SetFindingStatusTx(ctx context.Context, tx *sql.Tx, id int64, status string) (from string, found, changed, notified bool, err error) {
 	var (
 		vulnclass, name, severity, summary string
 		taskID, nodeID                     sql.NullInt64
@@ -652,7 +651,6 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	if scanErr != nil {
 		return "", false, false, false, scanErr
 	}
-	found = true
 	if from == status {
 		// No event when the status did not really change: resubmitting the same value or
 		// idempotent replays must not produce push noise.
@@ -674,7 +672,7 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 		}
 	}
 	var assets []int64
-	_ = json.Unmarshal(assetIDs, &assets)
+	decodeOptionalJSON(assetIDs, &assets, "notification asset IDs")
 	notified = RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, id, notify.Snapshot{
 		Kind:       notify.EventFindingStatusChanged,
 		FindingID:  id,

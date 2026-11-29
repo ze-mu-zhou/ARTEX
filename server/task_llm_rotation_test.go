@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
 )
 
 func TestLLMProfilePinRoundTrip(t *testing.T) {
@@ -34,14 +35,13 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	started := make(chan int, 3)
 	release := []chan struct{}{make(chan struct{}), make(chan struct{})}
-	ids := []int64{}
-	for i := 0; i < 2; i++ {
-		i := i
+	ids := make([]int64, 0, 2)
+	createProfile := func(i int) int64 {
 		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			started <- i
 			select {
@@ -52,13 +52,16 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
 		}))
-		defer endpoint.Close()
+		t.Cleanup(endpoint.Close)
 		id, err := m.pg.SaveProfile(&db.LLMProfile{Name: fmt.Sprintf("rotation-http-%d-%d", time.Now().UnixNano(), i), Format: "openai", BaseURL: endpoint.URL + "/v1", Model: "test", APIKey: "test-key"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, id)
-		defer m.pg.DeleteProfile(id)
+		t.Cleanup(func() { _ = m.pg.DeleteProfile(id) })
+		return id
+	}
+	for i := range 2 {
+		ids = append(ids, createProfile(i))
 	}
 	// Release blocked handlers even when an assertion fails.
 	defer func() {
@@ -111,7 +114,7 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 	}
 	dispatch(0)
 	close(release[0])
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case err := <-done:
 			if err != nil {
@@ -163,17 +166,15 @@ func TestRotationConcurrentDispatchAndUpdates(t *testing.T) {
 	const workers = 100
 	counts := make(chan int64, workers)
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			id, ok := task.nextRotatedProfile()
 			if !ok {
 				t.Error("missing assignment")
 				return
 			}
 			counts <- id
-		}()
+		})
 	}
 	wg.Wait()
 	close(counts)
@@ -185,14 +186,12 @@ func TestRotationConcurrentDispatchAndUpdates(t *testing.T) {
 		t.Fatalf("unbalanced assignments: %v", got)
 	}
 	// Replace the chain while dispatching, exercising the shared list lock.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < workers; i++ {
+	wg.Go(func() {
+		for i := range workers {
 			task.setLLMState(nil, nil, []int64{3, 4}, int64(i+1), "ready", "", i%2 == 0)
 		}
-	}()
-	for i := 0; i < workers; i++ {
+	})
+	for range workers {
 		task.nextRotatedProfile()
 		task.llmStateSnapshot()
 	}
@@ -271,7 +270,7 @@ func TestIntentWorkContextRotatesWithCachedExecCtx(t *testing.T) {
 	}
 
 	// A paused task must roll back without advancing the rotation counter.
-	e.Pause(taskID, agent.AbortPausedByUser)
+	e.Pause(taskID, agent.ErrAbortPausedByUser)
 	if _, _, _, ok := e.intentWorkContext(context.Background(), tk); ok {
 		t.Fatal("paused task unexpectedly yielded a work context")
 	}
@@ -320,10 +319,10 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable: %v", err)
 	}
-	defer m.Close()
+	t.Cleanup(func() { m.Close() })
 
 	ids := make([]int64, 0, 2)
-	for i := 0; i < 2; i++ {
+	createProfile := func(i int) int64 {
 		id, err := m.pg.SaveProfile(&db.LLMProfile{
 			Name:    fmt.Sprintf("runintent-rotate-%d-%d", time.Now().UnixNano(), i),
 			Format:  "openai",
@@ -334,8 +333,11 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, id)
-		defer m.pg.DeleteProfile(id)
+		t.Cleanup(func() { _ = m.pg.DeleteProfile(id) })
+		return id
+	}
+	for i := range 2 {
+		ids = append(ids, createProfile(i))
 	}
 
 	on := true
@@ -363,7 +365,7 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 	if pausedIntent == nil {
 		t.Fatal("failed to claim intent for paused rollback check")
 	}
-	e.Pause(task.ID, agent.AbortPausedByUser)
+	e.Pause(task.ID, agent.ErrAbortPausedByUser)
 	probe := &pinCaptureProvider{}
 	worker := agent.NewWorker(probe, "test-model", m.dir, nil, 0, 2)
 	e.runIntent(context.Background(), task, "work#0", worker, pausedIntent, pausedToken, "", "")

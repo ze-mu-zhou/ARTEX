@@ -37,7 +37,7 @@ var secretEnv = []string{
 // open.
 func ScrubSecretEnv() {
 	for _, k := range secretEnv {
-		_ = os.Unsetenv(k)
+		logIgnoredErr("unset "+k, os.Unsetenv(k))
 	}
 }
 

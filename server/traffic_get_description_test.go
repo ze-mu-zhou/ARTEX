@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/Autumn-27/artex/traffic"
@@ -17,7 +16,7 @@ func TestTrafficGetDescriptionUpgrade(t *testing.T) {
 	if err != nil || old == nil {
 		t.Fatal("missing tool traffic_get", err)
 	}
-	bindings, _ := json.Marshal(old.Agents)
+	bindings := mustJSON(old.Agents)
 	t.Cleanup(func() { pg.UpdateTool("traffic_get", old.Description, old.Schema, bindings, old.Enabled) })
 	const flag = "traffic_get_rewrite_description_v1"
 	legacy := "Fetch the raw request/response of one captured traffic record by id (truncated when too large). Use together with traffic_search to avoid re-curling. A WebSocket (status 101) or SSE (text/event-stream) record shows only its handshake here; read its messages with traffic_messages."
@@ -32,7 +31,7 @@ func TestTrafficGetDescriptionUpgrade(t *testing.T) {
 		if err := pg.SetSetting(flag, "false"); err != nil {
 			t.Fatal(err)
 		}
-		s.seedFindingWorkflowTools()
+		s.seedFindingWorkflowTools(t.Context())
 		row, _ := pg.GetTool("traffic_get")
 		if row.Description != c.want {
 			t.Fatalf("stored %q: description %q, want %q", c.stored, row.Description, c.want)

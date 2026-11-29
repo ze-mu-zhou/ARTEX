@@ -62,7 +62,7 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context) ([]ActiveFindingRetes
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	items := []ActiveFindingRetest{}
 	for rows.Next() {
 		var item ActiveFindingRetest
@@ -74,14 +74,11 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context) ([]ActiveFindingRetes
 	return items, rows.Err()
 }
 
-func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
+func scanRetest(row rowScanner) (*FindingRetest, error) {
 	r := &FindingRetest{}
 	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
 		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return r, err
+	return optionalRow(r, err)
 }
 
 // CreateFindingRetest atomically snapshots the source, creates its conversation
@@ -92,7 +89,7 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	if err != nil {
 		return nil, nil, false, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	var title string
 	var snapshot []byte
 	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), 'Uncategorized'),
@@ -133,7 +130,7 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if err = tx.Commit(); err != nil {
+	if err := tx.Commit(); err != nil {
 		return nil, nil, false, err
 	}
 	return r, &c, true, nil
@@ -148,11 +145,11 @@ func (r *FindingRetest) InitialMessage() string {
 }
 
 func (d *DB) ListFindingRetests(findingID int64) ([]*FindingRetest, error) {
-	rows, err := d.Query(`SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC`, findingID)
+	rows, err := d.QueryContext(context.Background(), `SELECT `+retestCols+` FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC`, findingID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*FindingRetest{}
 	for rows.Next() {
 		r, err := scanRetest(rows)
@@ -180,7 +177,7 @@ func (d *DB) FindingRetestForConversation(ctx context.Context, conversationID in
 // and every later retest launch is deduped against a run that is not happening,
 // with only a process restart (RecoverFindingRetests) able to clear it.
 func (d *DB) FailPendingRetestForConversation(conversationID int64, reason string) error {
-	_, err := d.Exec(`UPDATE finding_retests SET status='failed', error=$2, finished_at=now()
+	_, err := d.ExecContext(context.Background(), `UPDATE finding_retests SET status='failed', error=$2, finished_at=now()
 		WHERE conversation_id=$1 AND status IN ('pending','running')`, conversationID, reason)
 	return err
 }
@@ -227,14 +224,15 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if status != "completed" && status != "failed" && status != "stopped" {
 		return errors.New("invalid terminal retest status")
 	}
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	// Lock the finding before the retest, matching creation and cascading deletion.
 	var findingID int64
-	err = tx.QueryRow(`SELECT f.id FROM findings f WHERE f.id=(SELECT finding_id FROM finding_retests WHERE id=$1) FOR UPDATE OF f`, id).Scan(&findingID)
+	err = tx.QueryRowContext(ctx, `SELECT f.id FROM findings f WHERE f.id=(SELECT finding_id FROM finding_retests WHERE id=$1) FOR UPDATE OF f`, id).Scan(&findingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil // Finding/retest already deleted.
 	}
@@ -242,7 +240,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		return err
 	}
 	var finalStatus, verdict, summary string
-	err = tx.QueryRow(`UPDATE finding_retests SET
+	err = tx.QueryRowContext(ctx, `UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
 	error=CASE WHEN $2='completed' AND verdict='' THEN 'Agent did not save the retest conclusion; please review the conversation and retest again' ELSE $3 END,
 	finished_at=now() WHERE id=$1 AND status IN ('pending','running') RETURNING status,verdict,summary`, id, status, reason).Scan(&finalStatus, &verdict, &summary)
@@ -259,7 +257,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	// The human disposition (status) is not touched here.
 	if finalStatus == "completed" && (verdict == "reproduced" || verdict == "fixed") {
 		note := fmt.Sprintf("retest #%d: %s — %s", id, verdict, truncateRunes(summary, retestNoteSummaryRunes))
-		if _, err := tx.Exec(`UPDATE findings SET verification_status='verified', verification_note=$2
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET verification_status='verified', verification_note=$2
 			WHERE id=$1 AND verification_status IN ('unverified','not_assessed','blocked')`, findingID, note); err != nil {
 			return err
 		}
@@ -274,16 +272,13 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		// found out by opening the platform. The status update and the push
 		// event must be persisted together; SetFindingStatusTx internally
 		// handles details like "do not register when the status is unchanged".
-		// context.Background() is used: this whole function is the old ctx-free
-		// style (d.Begin()/tx.QueryRow/tx.Exec) with no cancellation signal to
-		// pass; bolting on a ctx parameter would drag in server-side call sites
-		// and several tests, beyond the scope of this change.
-		if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingFixed); err != nil {
+
+		if _, _, _, _, err := SetFindingStatusTx(ctx, tx, findingID, FindingFixed); err != nil {
 			return err
 		}
 	}
 	if finalStatus == "completed" {
-		if err := syncLessonsForFindingTx(context.Background(), tx, findingID); err != nil {
+		if err := syncLessonsForFindingTx(ctx, tx, findingID); err != nil {
 			return err
 		}
 	}
@@ -294,6 +289,6 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 }
 
 func (d *DB) RecoverFindingRetests() error {
-	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='Server restarted; the retest was interrupted, please start it again', finished_at=now() WHERE status IN ('pending','running')`)
+	_, err := d.ExecContext(context.Background(), `UPDATE finding_retests SET status='stopped', error='Server restarted; the retest was interrupted, please start it again', finished_at=now() WHERE status IN ('pending','running')`)
 	return err
 }

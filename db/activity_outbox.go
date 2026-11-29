@@ -1,8 +1,9 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log/slog"
 )
 
@@ -16,6 +17,7 @@ const activityOutboxMaxAttempts = 5
 // so a replayed row is the same step that failed to store.
 type activityOutboxPayload struct {
 	Activity
+
 	Detail string `json:"detail,omitempty"`
 }
 
@@ -36,13 +38,13 @@ func unmarshalActivity(raw []byte) (Activity, error) {
 // EnqueueActivity keeps one activity that AppendActivity could not store.
 func (s *ExplorationStore) EnqueueActivity(a Activity, cause string) error {
 	if s == nil || s.db == nil {
-		return fmt.Errorf("activity outbox: no store")
+		return errors.New("activity outbox: no store")
 	}
 	raw, err := marshalActivity(a)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO activity_outbox (exploration_id, payload, last_error) VALUES ($1, $2::jsonb, $3)`, s.expID, string(raw), cause)
+	_, err = s.db.ExecContext(context.Background(), `INSERT INTO activity_outbox (exploration_id, payload, last_error) VALUES ($1, $2::jsonb, $3)`, s.expID, string(raw), cause)
 	return err
 }
 
@@ -54,13 +56,14 @@ func (s *ExplorationStore) EnqueueActivity(a Activity, cause string) error {
 // dropped and logged. A payload that cannot be decoded is discarded.
 func (s *ExplorationStore) FlushActivityOutbox() (int, error) {
 	if s == nil || s.db == nil {
-		return 0, fmt.Errorf("activity outbox: no store")
+		return 0, errors.New("activity outbox: no store")
 	}
-	rows, err := s.db.Query(`SELECT id, payload, attempts FROM activity_outbox WHERE exploration_id=$1 ORDER BY id`, s.expID)
+	ctx := context.Background()
+	rows, err := s.db.QueryContext(ctx, `SELECT id, payload, attempts FROM activity_outbox WHERE exploration_id=$1 ORDER BY id`, s.expID)
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	type item struct {
 		id       int64
 		payload  []byte
@@ -81,32 +84,24 @@ func (s *ExplorationStore) FlushActivityOutbox() (int, error) {
 	for _, it := range items {
 		a, err := unmarshalActivity(it.payload)
 		if err != nil {
-			if _, delErr := s.db.Exec(`DELETE FROM activity_outbox WHERE id=$1`, it.id); delErr != nil {
+			if _, delErr := s.db.ExecContext(ctx, `DELETE FROM activity_outbox WHERE id=$1`, it.id); delErr != nil {
 				return stored, delErr
 			}
 			continue
 		}
-		tx, err := s.db.Begin()
+		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return stored, err
 		}
 		if _, err := s.appendActivity(tx, a); err != nil {
-			_ = tx.Rollback()
-			next := it.attempts + 1
-			if next >= activityOutboxMaxAttempts {
-				slog.Error("[activity] outbox entry dropped", "outbox_id", it.id, "exploration_id", s.expID, "attempts", next, "err", err)
-				if _, delErr := s.db.Exec(`DELETE FROM activity_outbox WHERE id=$1`, it.id); delErr != nil {
-					return stored, delErr
-				}
-				continue
-			}
-			if _, updErr := s.db.Exec(`UPDATE activity_outbox SET attempts=$2, last_error=$3 WHERE id=$1`, it.id, next, err.Error()); updErr != nil {
-				return stored, updErr
+			rollbackTx(tx)
+			if retryErr := s.recordOutboxFailure(ctx, it.id, it.attempts+1, err); retryErr != nil {
+				return stored, retryErr
 			}
 			continue
 		}
-		if _, err := tx.Exec(`DELETE FROM activity_outbox WHERE id=$1`, it.id); err != nil {
-			_ = tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM activity_outbox WHERE id=$1`, it.id); err != nil {
+			rollbackTx(tx)
 			return stored, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -115,4 +110,14 @@ func (s *ExplorationStore) FlushActivityOutbox() (int, error) {
 		stored++
 	}
 	return stored, nil
+}
+
+func (s *ExplorationStore) recordOutboxFailure(ctx context.Context, id int64, next int, cause error) error {
+	if next >= activityOutboxMaxAttempts {
+		slog.Error("[activity] outbox entry dropped", "outbox_id", id, "exploration_id", s.expID, "attempts", next, "err", cause)
+		_, err := s.db.ExecContext(ctx, `DELETE FROM activity_outbox WHERE id=$1`, id)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE activity_outbox SET attempts=$2, last_error=$3 WHERE id=$1`, id, next, cause.Error())
+	return err
 }

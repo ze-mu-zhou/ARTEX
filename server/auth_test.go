@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -124,7 +126,7 @@ func TestLoadOrCreateJWTKeyGenerates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data) != 32 || string(data) != string(key) {
+	if len(data) != 32 || !bytes.Equal(data, key) {
 		t.Fatalf("file holds %d bytes, want the 32 returned", len(data))
 	}
 	assertKeyFileMode(t, path)
@@ -134,7 +136,7 @@ func TestLoadOrCreateJWTKeyGenerates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(again) != string(key) {
+	if !bytes.Equal(again, key) {
 		t.Fatal("second load returned a different key")
 	}
 }
@@ -206,7 +208,7 @@ func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
-	s.authStatus(w, httptest.NewRequest("GET", "/api/auth/status", nil))
+	s.authStatus(w, httptest.NewRequest(http.MethodGet, "/api/auth/status", http.NoBody))
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (treating a failed read as uninitialized sends the user to /setup to overwrite the password); body=%s", w.Code, w.Body.String())
@@ -232,7 +234,7 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	s := &Server{m: m}
 	w := httptest.NewRecorder()
 	body := strings.NewReader(`{"password":"correct horse battery"}`)
-	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", body))
+	s.authInit(w, httptest.NewRequest(http.MethodPost, "/api/auth/init", body))
 
 	if w.Code != 503 {
 		t.Fatalf("status=%d want 503 (allowing through on a failed read lets an unauthenticated request overwrite the existing password); body=%s", w.Code, w.Body.String())
@@ -266,7 +268,7 @@ func TestAuthInitRequiresSetupToken(t *testing.T) {
 	}
 	post := func(body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", strings.NewReader(body)))
+		s.authInit(w, httptest.NewRequest(http.MethodPost, "/api/auth/init", strings.NewReader(body)))
 		return w
 	}
 

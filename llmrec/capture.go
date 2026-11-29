@@ -59,7 +59,10 @@ func CaptureFrom(ctx context.Context) *Capture {
 	if ctx == nil {
 		return nil
 	}
-	c, _ := ctx.Value(captureContextKey{}).(*Capture)
+	c, ok := ctx.Value(captureContextKey{}).(*Capture)
+	if !ok {
+		return nil
+	}
 	return c
 }
 

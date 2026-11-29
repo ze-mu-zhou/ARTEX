@@ -31,7 +31,7 @@ func PromptOverride() func(agentKey string) (string, bool) {
 	return promptOverride
 }
 
-// Prompt-variable structs — fields mirror each agent's catalog (docs §5a) so a
+// PlannerVars and the related prompt structs mirror each agent's catalog (docs §5a) so a
 // user template referencing a catalog variable renders; referencing anything else
 // fails template execution and falls back to the built-in default.
 type PlannerVars struct{ Goal, Scope, AssetSummary, DataDir, Now string }

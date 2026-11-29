@@ -16,18 +16,18 @@ func TestFindingDTOReasoningFields(t *testing.T) {
 	if d.Counterevidence != "blocked by WAF" || d.ConfidenceRationale != "row of tenant B returned" {
 		t.Fatalf("DTO lost reasoning fields: %+v", d)
 	}
-	raw, _ := json.Marshal(d)
+	raw := mustJSON(d)
 	if !strings.Contains(string(raw), `"counterevidence":"blocked by WAF"`) || !strings.Contains(string(raw), `"confidence_rationale":"row of tenant B returned"`) {
 		t.Fatalf("JSON missing reasoning fields: %s", raw)
 	}
-	raw, _ = json.Marshal(findingFromDB(&db.DBFinding{ID: 2}, nil))
+	raw = mustJSON(findingFromDB(&db.DBFinding{ID: 2}, nil))
 	if strings.Contains(string(raw), "counterevidence") || strings.Contains(string(raw), "confidence_rationale") {
 		t.Fatalf("empty reasoning fields should be omitted: %s", raw)
 	}
 }
 
 func TestFindingDTOReportState(t *testing.T) {
-	raw, _ := json.Marshal(findingFromDB(&db.DBFinding{ID: 1}, nil))
+	raw := mustJSON(findingFromDB(&db.DBFinding{ID: 1}, nil))
 	if !strings.Contains(string(raw), `"report_state":"none"`) {
 		t.Fatalf("empty report_state should serialize as none: %s", raw)
 	}
@@ -73,7 +73,7 @@ func TestFindingReasoningDetailAndSchemaUpgrade(t *testing.T) {
 		t.Fatal("missing report_finding", err)
 	}
 	t.Cleanup(func() {
-		bindings, _ := json.Marshal(old.Agents)
+		bindings := mustJSON(old.Agents)
 		pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled)
 	})
 	custom := json.RawMessage(`{"type":"object","properties":{"evidence":{"type":"string","description":"user evidence instructions"}},"required":["evidence"]}`)
@@ -81,7 +81,7 @@ func TestFindingReasoningDetailAndSchemaUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 { // idempotent
-		s.seedFindingEvidenceSchema()
+		s.seedFindingEvidenceSchema(t.Context())
 	}
 	tool, err := pg.GetTool("report_finding")
 	if err != nil || tool == nil {

@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -154,6 +155,9 @@ WHERE COALESCE(task_id,'')=$1 AND COALESCE(conversation_id,0)=$2 AND status='pen
 		}
 		ids = append(ids, id)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	return ids
 }
 
@@ -239,7 +243,7 @@ func TestConcurrentCallsSameHostShareOneRequest(t *testing.T) {
 	if allRows(t, d, scope) != 1 || cards.Load() != 1 {
 		t.Fatalf("rows=%d cards=%d after the decision, want 1 and 1", allRows(t, d, scope), cards.Load())
 	}
-	if err := first.Decide(id, false, "ARTEX", ""); err != ErrAlreadyDecided {
+	if err := first.Decide(id, false, "ARTEX", ""); !errors.Is(err, ErrAlreadyDecided) {
 		t.Fatalf("second decision: %v, want ErrAlreadyDecided", err)
 	}
 }

@@ -186,7 +186,7 @@ func BenchmarkBuildCoverageGraphLarge(b *testing.B) {
 	f := seedLargeCoverageFixture(b, d)
 	store := d.Assets()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		g, err := store.BuildCoverageGraph(f.taskID, f.expID)
 		if err != nil {
 			b.Fatal(err)

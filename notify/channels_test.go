@@ -34,7 +34,7 @@ func singleMsg() Message {
 // batchMsg builds a batch digest message.
 func batchMsg(n int) Message {
 	m := Message{Batch: true, WindowMinutes: 30, HomeURL: "https://artex.local/function/findings"}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		m.Items = append(m.Items, Item{
 			FindingID: int64(i + 1),
 			Name:      "vuln" + itoa(i+1),
@@ -71,6 +71,7 @@ func capturePost(t *testing.T, respBody string, assert func(t *testing.T, body m
 
 func TestDingTalkSendsActionCardWhenLinkPresent(t *testing.T) {
 	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		if body["msgtype"] != "actionCard" {
 			t.Fatalf("with a backlink it should send actionCard, got %v", body["msgtype"])
 		}
@@ -86,6 +87,7 @@ func TestDingTalkSendsActionCardWhenLinkPresent(t *testing.T) {
 
 func TestDingTalkFallsBackToMarkdownForBatch(t *testing.T) {
 	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		if body["msgtype"] != "markdown" {
 			t.Fatalf("a batch message should send markdown, got %v", body["msgtype"])
 		}
@@ -119,6 +121,7 @@ func TestDingTalkBusinessErrorIsPermanent(t *testing.T) {
 func TestWeComTruncatesCJKWithinByteLimit(t *testing.T) {
 	var contentLen int
 	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		md, _ := body["markdown"].(map[string]any)
 		content, _ := md["content"].(string)
 		contentLen = len(content)
@@ -156,6 +159,7 @@ func TestWeComRateLimitIsRetryableButKeyErrorIsPermanent(t *testing.T) {
 func TestFeishuCardStructureAndSign(t *testing.T) {
 	const secret = "SECtest123"
 	srv := capturePost(t, `{"code":0,"msg":"success"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		if body["msg_type"] != "interactive" {
 			t.Fatalf("should send an interactive card, got %v", body["msg_type"])
 		}
@@ -198,6 +202,7 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 
 func TestFeishuWithoutSecretOmitsSign(t *testing.T) {
 	srv := capturePost(t, `{"code":0,"msg":"success"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		if body["sign"] != nil || body["timestamp"] != nil {
 			t.Fatalf("signing params must not be present when no secret is configured: %v", body)
 		}
@@ -210,6 +215,7 @@ func TestFeishuWithoutSecretOmitsSign(t *testing.T) {
 func TestTelegramEscapesHTMLInUntrustedContent(t *testing.T) {
 	var text string
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		text, _ = body["text"].(string)
 		if body["parse_mode"] != "HTML" {
 			t.Fatalf("should use HTML parse mode, got %v", body["parse_mode"])
@@ -258,6 +264,7 @@ func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
 	// contains quotes and newlines, any naive `"title": "{{.Title}}"` produces
 	// invalid JSON. {{json .}} does not.
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, _ *http.Request) {
+		t.Helper()
 		if body["title"] != `[🟠 High] login page "SQL injection" risk` {
 			t.Errorf("title not restored correctly: %v", body["title"])
 		}
@@ -282,6 +289,7 @@ func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
 
 func TestWebhookCustomTemplateAndHeaders(t *testing.T) {
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, r *http.Request) {
+		t.Helper()
 		if r.Header.Get("X-Token") != "s3cret" {
 			t.Errorf("custom header lost: %v", r.Header)
 		}
@@ -405,9 +413,9 @@ func TestEmailEscapesStructuralInjection(t *testing.T) {
 
 func mustExtractHeader(t *testing.T, msg, name string) string {
 	t.Helper()
-	for _, line := range strings.Split(msg, "\r\n") {
-		if strings.HasPrefix(line, name+": ") {
-			return strings.TrimPrefix(line, name+": ")
+	for line := range strings.SplitSeq(msg, "\r\n") {
+		if after, ok := strings.CutPrefix(line, name+": "); ok {
+			return after
 		}
 	}
 	t.Fatalf("header %s not found", name)
@@ -502,7 +510,7 @@ func TestRegistryCoversAllKinds(t *testing.T) {
 }
 
 func TestPermanentErrorUnwrap(t *testing.T) {
-	base := &permanentSentinel{}
+	base := &permanentSentinelError{}
 	err := Permanent(base)
 	if !IsPermanent(err) {
 		t.Fatal("should be recognized as permanent")
@@ -518,6 +526,6 @@ func TestPermanentErrorUnwrap(t *testing.T) {
 	}
 }
 
-type permanentSentinel struct{}
+type permanentSentinelError struct{}
 
-func (*permanentSentinel) Error() string { return "sentinel" }
+func (*permanentSentinelError) Error() string { return "sentinel" }

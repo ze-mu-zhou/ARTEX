@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 )
 
@@ -92,7 +93,7 @@ func TestInterceptExecutionNavigation(t *testing.T) {
 			if _, err := es.AppendActivity(a); err != nil {
 				t.Fatal(err)
 			}
-			got, err := d.GetInterceptExecution(approval(0, fmt.Sprint(task.ID), callID, true))
+			got, err := d.GetInterceptExecution(approval(0, strconv.FormatInt(task.ID, 10), callID, true))
 			if err != nil || got.Seq != seq || got.Session != tc.key || len(got.Items) != 2 {
 				t.Fatalf("wrong task session: %+v %v", got, err)
 			}
@@ -102,7 +103,7 @@ func TestInterceptExecutionNavigation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		deletedApproval := approval(0, fmt.Sprint(task.ID), deletedCall, true)
+		deletedApproval := approval(0, strconv.FormatInt(task.ID, 10), deletedCall, true)
 		if _, err = d.Exec(`DELETE FROM activity WHERE id=$1`, deletedSeq); err != nil {
 			t.Fatal(err)
 		}
@@ -122,7 +123,7 @@ func TestInterceptExecutionNavigation(t *testing.T) {
 		if _, err := es.AppendActivity(a); err != nil {
 			t.Fatal(err)
 		}
-		id := approval(0, fmt.Sprint(task.ID), "unpaired", true)
+		id := approval(0, strconv.FormatInt(task.ID, 10), "unpaired", true)
 		got, err := d.GetInterceptExecution(id)
 		if err != nil || len(got.Items) != 1 {
 			t.Fatal("pending call is not navigable")

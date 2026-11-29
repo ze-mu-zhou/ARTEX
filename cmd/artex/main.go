@@ -11,6 +11,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -75,10 +76,10 @@ const banner = `
 
 // printBanner writes the startup banner + version/runtime info to stdout.
 func printBanner(addr string) {
-	fmt.Print(banner)
-	fmt.Println("  AI autonomous penetration testing system")
-	fmt.Printf("  version %s  ·  %s/%s  ·  %s  ·  listening on %s\n\n",
-		version, runtime.GOOS, runtime.GOARCH, runtime.Version(), addr)
+	if _, err := fmt.Fprintf(os.Stdout, "%s  AI autonomous penetration testing system\n  version %s  ·  %s/%s  ·  %s  ·  listening on %s\n\n",
+		banner, version, runtime.GOOS, runtime.GOARCH, runtime.Version(), addr); err != nil {
+		log.Printf("[artex] write startup banner: %v", err)
+	}
 }
 
 // main maps run's result onto the process exit code. The body lives in a
@@ -132,6 +133,55 @@ func run() int {
 	// page can show a live log stream. Do this first, to catch startup logs too.
 	server.StartLogCapture()
 
+	settings, err := loadStartupSettings(*dataDir, *addr, *proxy)
+	if err != nil {
+		return 1
+	}
+	priv, isolation, err := settings.prepareIsolation(*dataDir, *execUID, *execGID, *devNoIsolation)
+	if err != nil {
+		return 1
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, shutdown := shutdownContext(sigCtx)
+	defer shutdown(agent.ErrAbortShutdown)
+
+	mgr, err := server.NewManager(*dataDir, *proxy)
+	if err != nil {
+		log.Printf("open stores: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := mgr.Close(); err != nil {
+			slog.Error("close stores", "err", err)
+		}
+	}()
+
+	srv := server.New(ctx, mgr, settings.skillDir, *dataDir, settings.keyDir, server.WithSecretScrub(), server.WithTrustedProxies(settings.trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
+	httpSrv := newHTTPServer(*addr, srv.Handler())
+
+	go func() {
+		slog.Info("ARTEX backend listening", "version", version, "addr", *addr, "data", *dataDir, "workers", mgr.Workers())
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("serve: %v", err)
+		}
+	}()
+
+	// Wait for a stop signal.
+	<-ctx.Done()
+	return drainServer(httpSrv, srv)
+}
+
+type startupSettings struct {
+	cfgPath  string
+	skillDir string
+	keyDir   string
+	dsn      string
+	trusted  []netip.Prefix
+}
+
+func loadStartupSettings(dataDir, addr, proxy string) (startupSettings, error) {
 	// Resolve every effective setting before starting the stores, then emit a
 	// single structured snapshot line. The old code logged the same facts in
 	// five scattered lines, which made a run hard to reproduce from logs.
@@ -145,7 +195,7 @@ func run() int {
 	skillDir, err := config.SkillDir()
 	if err != nil {
 		slog.Error("[config] skill directory unavailable", "err", err)
-		return 1
+		return startupSettings{}, err
 	}
 	if abs, e := filepath.Abs(skillDir); e == nil {
 		skillDir = abs
@@ -156,7 +206,7 @@ func run() int {
 	trusted, err := server.ParseTrustedProxies(os.Getenv("ARTEX_TRUSTED_PROXIES"))
 	if err != nil {
 		slog.Error("[config] invalid ARTEX_TRUSTED_PROXIES", "err", err)
-		return 1
+		return startupSettings{}, err
 	}
 	trustedAddrs := make([]string, 0, len(trusted))
 	for _, p := range trusted {
@@ -176,76 +226,62 @@ func run() int {
 		ConfigFileFound:   cfgFound,
 		PGDSN:             config.Redact(dsn),
 		PGDSNSource:       dsnSource,
-		DataDir:           *dataDir,
+		DataDir:           dataDir,
 		SkillDir:          skillDir,
 		KeyDir:            keyDir,
-		Addr:              *addr,
-		Proxy:             *proxy,
+		Addr:              addr,
+		Proxy:             proxy,
 		NoiseProfile:      egress.ProfileFromEnv().Name,
 		UntrustedBoundary: agent.UntrustedBoundaryEnabled(),
 		TrustedProxies:    trustedAddrs,
 	})
+	return startupSettings{cfgPath: cfgPath, skillDir: skillDir, keyDir: keyDir, dsn: dsn, trusted: trusted}, nil
+}
 
+func (s startupSettings) prepareIsolation(dataDir string, execUID, execGID int, devNoIsolation bool) (server.ExecPrivilege, server.IsolationStatus, error) {
 	// Agent processes run as the executor identity, never as the server's root (see
 	// server/execpriv.go). An explicit option that cannot be applied stops the start.
-	priv, err := server.ResolveExecPrivilege(*execUID, *execGID, flagWasSet("exec-uid") || flagWasSet("exec-gid"))
+	priv, err := server.ResolveExecPrivilege(execUID, execGID, flagWasSet("exec-uid") || flagWasSet("exec-gid"))
 	if err != nil {
 		slog.Error("[config] resolve exec privilege failed", "err", err)
-		return 1
+		return priv, server.IsolationStatus{}, err
 	}
-	if err := server.PrepareExecPrivilege(&priv, *dataDir, config.KeyDir(), config.Path()); err != nil {
+	if err := server.PrepareExecPrivilege(&priv, dataDir, config.KeyDir(), config.Path()); err != nil {
 		slog.Error("[config] prepare exec privilege failed", "err", err)
-		return 1
+		return priv, server.IsolationStatus{}, err
 	}
 	if err := server.InstallBashShim(priv); err != nil {
 		slog.Error("[config] install bash shim failed", "err", err)
-		return 1
+		return priv, server.IsolationStatus{}, err
 	}
 	// Before the stores open and any agent runs: check that the isolation above holds
 	// (server/isolation.go). On Linux as root a failure stops the start unless the
 	// escape is set; elsewhere the server starts degraded and says so.
 	selfTest := server.IsolationSelfTest(priv, server.IsolationTargets{
-		DataDir: *dataDir, KeyDir: keyDir, ConfigPath: cfgPath, SkillDir: skillDir, DSN: dsn,
+		DataDir: dataDir, KeyDir: s.keyDir, ConfigPath: s.cfgPath, SkillDir: s.skillDir, DSN: s.dsn,
 	})
-	isolation, err := server.EnforceIsolation(runtime.GOOS, priv, selfTest, *devNoIsolation)
+	isolation, err := server.EnforceIsolation(runtime.GOOS, priv, selfTest, devNoIsolation)
 	if err != nil {
 		slog.Error("[config] enforce isolation failed", "err", err)
-		return 1
+		return priv, server.IsolationStatus{}, err
 	}
+	return priv, isolation, nil
+}
 
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	ctx, shutdown := shutdownContext(sigCtx)
-	defer shutdown(agent.AbortShutdown)
-
-	mgr, err := server.NewManager(*dataDir, *proxy)
-	if err != nil {
-		log.Fatalf("open stores: %v", err)
-	}
-	defer mgr.Close()
-
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.
 	// WriteTimeout is left unset: a write deadline would cut that stream.
-	httpSrv := &http.Server{
-		Addr:              *addr,
-		Handler:           srv.Handler(),
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
+}
 
-	go func() {
-		slog.Info("ARTEX backend listening", "version", version, "addr", *addr, "data", *dataDir, "workers", mgr.Workers())
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("serve: %v", err)
-		}
-	}()
-
-	// Wait for a stop signal.
-	<-ctx.Done()
-
+func drainServer(httpSrv *http.Server, srv *server.Server) int {
 	slog.Info("shutting down")
 	// Close the listener before draining. Otherwise a request accepted during
 	// the drain can start a detached run, and mgr.Close runs while that run
@@ -279,7 +315,7 @@ func shutdownContext(signalCtx context.Context) (context.Context, context.Cancel
 	go func() {
 		select {
 		case <-signalCtx.Done():
-			shutdown(agent.AbortShutdown)
+			shutdown(agent.ErrAbortShutdown)
 		case <-ctx.Done():
 		}
 	}()

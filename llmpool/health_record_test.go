@@ -2,7 +2,7 @@ package llmpool
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
@@ -13,8 +13,8 @@ import (
 // non-failover failure neither trips nor, on a stream, clears.
 func TestRecordCallPolicy(t *testing.T) {
 	ctx := context.Background()
-	soft := fmt.Errorf("openai: status 500: down")
-	bad := fmt.Errorf("openai: status 400: bad request")
+	soft := errors.New("openai: status 500: down")
+	bad := errors.New("openai: status 400: bad request")
 	seed := func(t *testing.T) *Registry {
 		t.Helper()
 		reg := NewRegistry(nil, nil)
@@ -69,7 +69,7 @@ func TestRecordCallPolicy(t *testing.T) {
 	})
 	t.Run("hard failure trips at once", func(t *testing.T) {
 		reg := NewRegistry(nil, nil)
-		reg.RecordCall(ctx, 7, false, false, fmt.Errorf("openai: status 401: bad key"))
+		reg.RecordCall(ctx, 7, false, false, errors.New("openai: status 401: bad key"))
 		if st := reg.Get(7); st.Trips != 1 || !st.Open() {
 			t.Fatalf("state=%+v, want an open breaker after one hard failure", st)
 		}
@@ -88,7 +88,7 @@ func TestRecordCallPolicy(t *testing.T) {
 // because the Pool neither fails over nor blames the profile in that case.
 func TestPoolFeedsRecordCallPolicy(t *testing.T) {
 	t.Run("pre-commit failure counts", func(t *testing.T) {
-		a := &fakeProv{name: "a", errs: []error{fmt.Errorf("status 500: down")}}
+		a := &fakeProv{name: "a", errs: []error{errors.New("status 500: down")}}
 		reg := NewRegistry(nil, nil)
 		p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, okProv("b", "full"))}, reg)
 		if _, err := drain(p.Stream(context.Background(), llm.CompletionRequest{})); err != nil {
@@ -105,7 +105,7 @@ func TestPoolFeedsRecordCallPolicy(t *testing.T) {
 		a := &fakeProv{
 			name:   "a",
 			events: [][]llm.StreamEvent{{{Type: llm.SETextDelta, Text: "partial"}}},
-			errs:   []error{fmt.Errorf("status 500: mid-stream drop")},
+			errs:   []error{errors.New("status 500: mid-stream drop")},
 		}
 		reg := NewRegistry(nil, nil)
 		p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, okProv("b", "full"))}, reg)

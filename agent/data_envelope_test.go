@@ -2,7 +2,6 @@ package agent
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -225,7 +224,7 @@ func TestLessonsBlockUsesDataEnvelope(t *testing.T) {
 
 	other := frameLessonsBlock(raw)
 	n2 := envelopeNonceRE.FindStringSubmatch(other)
-	if n2 == nil || n2[1] == nonce {
+	if len(n2) < 2 || n2[1] == nonce {
 		t.Fatalf("two assemblies share the nonce %s", nonce)
 	}
 
@@ -250,13 +249,13 @@ func TestLessonsBlockUsesDataEnvelope(t *testing.T) {
 // Fact summaries in recent_facts (compactFact) are capped at factSummaryMax runes.
 func TestFactSummaryCapped(t *testing.T) {
 	long := strings.Repeat("é", factSummaryMax*3)
-	payload, _ := json.Marshal(map[string]any{"summary": long})
+	payload := marshalTestJSON(t, map[string]any{"summary": long})
 	m := compactFact(&db.Node{ID: 1, State: "confirmed", Payload: payload})
 	s, _ := m["summary"].(string)
 	if n := len([]rune(s)); n != factSummaryMax+1 || m["summary_truncated"] != true {
 		t.Fatalf("summary has %d runes (truncated=%v), want %d plus the ellipsis", n, m["summary_truncated"], factSummaryMax)
 	}
-	short, _ := json.Marshal(map[string]any{"summary": "short"})
+	short := marshalTestJSON(t, map[string]any{"summary": "short"})
 	if m := compactFact(&db.Node{ID: 2, Payload: short}); m["summary"] != "short" || m["summary_truncated"] != nil {
 		t.Fatalf("short summary changed: %#v", m)
 	}

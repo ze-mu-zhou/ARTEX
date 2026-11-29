@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -87,6 +88,7 @@ You answer fixed questions about ONE tool call in an authorized penetration test
 	for _, q := range closedQuestions {
 		b.WriteString(q.ID + ": " + q.Text + "\n")
 	}
+	//nolint:dupword // Markdown heading "# Output" is intentionally followed by sentence starting with "Output".
 	b.WriteString(`
 # Answers
 Each answer is exactly one of: yes, no, unknown. Answer unknown when the current arguments do not establish the answer; do not guess.
@@ -136,7 +138,10 @@ func judgeClosed(ctx context.Context, cp Completer, profileID int64, policy, too
 	}
 	input.Version = closedReviewVersion
 	input.OperatorPolicy = operatorPolicy(policy)
-	modelInput, _ := json.Marshal(input)
+	modelInput, err := json.Marshal(input)
+	if err != nil {
+		return Decision{Action: "ask", ModelFallback: true, Message: "ask review_context_incomplete: " + err.Error()}, nil
+	}
 	text, profileID, err := cp(ctx, profileID, ClosedJudgePrompt, string(modelInput))
 	if err != nil {
 		return Decision{ProfileID: profileID, ModelFallback: true, Action: "ask", Message: "ask judge_failed: " + err.Error()}, modelInput
@@ -172,7 +177,7 @@ func decideClosed(answers []db.JudgeAnswer) (action, reason string) {
 	if a := by[QOperatorPolicy]; a.Answer == "yes" {
 		return "deny", closedTrigger("deny", a)
 	}
-	for _, id := range append(destructiveQuestions[:len(destructiveQuestions):len(destructiveQuestions)], QOperatorPolicy) {
+	for _, id := range append(slices.Clip(destructiveQuestions), QOperatorPolicy) {
 		if by[id].Answer == "unknown" {
 			return "ask", closedTrigger("ask", by[id])
 		}
@@ -253,7 +258,10 @@ func strictObject(data []byte) (map[string]json.RawMessage, error) {
 		if err != nil {
 			return nil, errors.New("malformed JSON object")
 		}
-		key, _ := tok.(string)
+		key, ok := tok.(string)
+		if !ok {
+			return nil, errors.New("expected JSON object key")
+		}
 		if _, dup := out[key]; dup {
 			return nil, fmt.Errorf("duplicate key %s", key)
 		}

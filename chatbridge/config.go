@@ -57,14 +57,14 @@ func PrepareConfigUpdate(kind string, stored, incoming map[string]any) (map[stri
 		if !present {
 			continue
 		}
-		if fmt.Sprint(in) != fmt.Sprint(stored[k]) && !(in == "" && stored[k] == nil) {
+		if fmt.Sprint(in) != fmt.Sprint(stored[k]) && (in != "" || stored[k] != nil) {
 			changed = true
 		}
 	}
 	if changed {
 		for _, k := range t.SecretKeys() {
-			s, _ := incoming[k].(string)
-			if s == "" || notify.IsMasked(s) {
+			s, ok := incoming[k].(string)
+			if !ok || s == "" || notify.IsMasked(s) {
 				return nil, errors.New("the API address changed: enter the bot token again")
 			}
 		}

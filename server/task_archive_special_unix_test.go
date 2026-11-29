@@ -16,7 +16,7 @@ import (
 // make the archive unrestorable, nor stop the task from being archived.
 func TestTaskArchiveSkipsSpecialFiles(t *testing.T) {
 	// A short root: a socket path is limited to about 100 bytes.
-	dataDir, err := os.MkdirTemp("/tmp", "arch")
+	dataDir, err := os.MkdirTemp("/tmp", "arch") //nolint:usetesting // The Unix socket needs a short absolute path.
 	if err != nil {
 		t.Fatal(err)
 	}

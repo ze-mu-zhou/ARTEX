@@ -9,51 +9,51 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 const changePasswordOK = "correct-horse-1"
 
-func changePasswordRequest(remote, token string) *http.Request {
-	r := httptest.NewRequest("POST", "/api/auth/change-password", nil)
+func changePasswordRequest(remote string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", http.NoBody)
 	r.RemoteAddr = remote
-	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("Authorization", "Bearer stolen-session")
 	return r
 }
 
 func TestPasswordChangeWaitBlocksByIPAndToken(t *testing.T) {
 	clk := newFakeClock()
 	s := &Server{pwdLimit: newLoginLimiter(clk.now)}
-	const tok = "stolen-session"
-	for i := 0; i < loginMaxAttempts; i++ {
-		if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.50:40000", tok)); wait != 0 {
+	for i := range loginMaxAttempts {
+		if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.50:40000")); wait != 0 {
 			t.Fatalf("attempt %d blocked after %v", i+1, wait)
 		}
 	}
-	if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.50:40000", tok)); wait <= 0 {
+	if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.50:40000")); wait <= 0 {
 		t.Fatal("same IP and token not blocked")
 	}
 
 	s = &Server{pwdLimit: newLoginLimiter(clk.now)}
-	for i := 0; i < loginMaxAttempts; i++ {
+	for i := range loginMaxAttempts {
 		remote := fmt.Sprintf("198.51.100.%d:40000", i+1)
-		if wait := s.passwordChangeWait(changePasswordRequest(remote, tok)); wait != 0 {
+		if wait := s.passwordChangeWait(changePasswordRequest(remote)); wait != 0 {
 			t.Fatalf("rotated IP attempt %d blocked after %v", i+1, wait)
 		}
 	}
-	if wait := s.passwordChangeWait(changePasswordRequest("203.0.113.9:40000", tok)); wait <= 0 {
+	if wait := s.passwordChangeWait(changePasswordRequest("203.0.113.9:40000")); wait <= 0 {
 		t.Fatal("stolen token still allowed after rotating the client IP")
 	}
 
 	s = &Server{pwdLimit: newLoginLimiter(clk.now)}
-	for i := 0; i < loginMaxAttempts; i++ {
-		if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.51:40000", tok)); wait != 0 {
+	for i := range loginMaxAttempts {
+		if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.51:40000")); wait != 0 {
 			t.Fatalf("fill attempt %d blocked after %v", i+1, wait)
 		}
 	}
-	s.passwordChangeReset(changePasswordRequest("192.0.2.51:40000", tok))
-	if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.51:40000", tok)); wait != 0 {
+	s.passwordChangeReset(changePasswordRequest("192.0.2.51:40000"))
+	if wait := s.passwordChangeWait(changePasswordRequest("192.0.2.51:40000")); wait != 0 {
 		t.Fatalf("after reset blocked after %v", wait)
 	}
 }
@@ -93,7 +93,7 @@ func changePasswordServer(t *testing.T, clk *fakeClock) (*Server, string, func(r
 
 	post := func(remote, old, neu string) *httptest.ResponseRecorder {
 		body := fmt.Sprintf(`{"old_password":%q,"new_password":%q}`, old, neu)
-		r := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(body))
 		r.RemoteAddr = remote
 		r.Header.Set("Authorization", "Bearer "+tok)
 		w := httptest.NewRecorder()
@@ -107,7 +107,7 @@ func TestChangePasswordRateLimitReturns429WithRetryAfter(t *testing.T) {
 	clk := newFakeClock()
 	_, _, post := changePasswordServer(t, clk)
 	const ip = "192.0.2.40:40000"
-	for i := 0; i < loginMaxAttempts; i++ {
+	for i := range loginMaxAttempts {
 		if w := post(ip, "wrong-password-xx", "correct-horse-9"); w.Code != 401 {
 			t.Fatalf("attempt %d: status=%d want 401; body=%s", i+1, w.Code, w.Body.String())
 		}
@@ -130,7 +130,7 @@ func TestChangePasswordRateLimitReturns429WithRetryAfter(t *testing.T) {
 func TestChangePasswordRateLimitFollowsStolenTokenAcrossIPs(t *testing.T) {
 	clk := newFakeClock()
 	_, _, post := changePasswordServer(t, clk)
-	for i := 0; i < loginMaxAttempts; i++ {
+	for i := range loginMaxAttempts {
 		remote := fmt.Sprintf("198.51.100.%d:40000", i+1)
 		if w := post(remote, "wrong-password-xx", "correct-horse-9"); w.Code != 401 {
 			t.Fatalf("attempt %d from %s: status=%d want 401; body=%s", i+1, remote, w.Code, w.Body.String())
@@ -145,7 +145,7 @@ func TestChangePasswordSuccessResetsCounter(t *testing.T) {
 	clk := newFakeClock()
 	s, tok, post := changePasswordServer(t, clk)
 	const ip = "192.0.2.41:40000"
-	for i := 0; i < loginMaxAttempts-1; i++ {
+	for i := range loginMaxAttempts - 1 {
 		if w := post(ip, "wrong-password-xx", "correct-horse-9"); w.Code != 401 {
 			t.Fatalf("attempt %d: status=%d want 401; body=%s", i+1, w.Code, w.Body.String())
 		}
@@ -158,7 +158,7 @@ func TestChangePasswordSuccessResetsCounter(t *testing.T) {
 	}
 
 	w := httptest.NewRecorder()
-	login := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`))
+	login := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`))
 	login.RemoteAddr = ip
 	s.authLogin(w, login)
 	if w.Code != 200 {
@@ -173,14 +173,14 @@ func TestChangePasswordSuccessResetsCounter(t *testing.T) {
 
 	post2 := func(old, neu string) *httptest.ResponseRecorder {
 		body := fmt.Sprintf(`{"old_password":%q,"new_password":%q}`, old, neu)
-		r := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(body))
 		r.RemoteAddr = ip
 		r.Header.Set("Authorization", "Bearer "+issued.Token)
 		rec := httptest.NewRecorder()
 		s.authChangePassword(rec, r)
 		return rec
 	}
-	for i := 0; i < loginMaxAttempts; i++ {
+	for i := range loginMaxAttempts {
 		if w := post2("wrong-password-xx", "correct-horse-9"); w.Code != 401 {
 			t.Fatalf("after reset attempt %d: status=%d want 401; body=%s", i+1, w.Code, w.Body.String())
 		}
@@ -195,8 +195,8 @@ func TestChangePasswordUnauthenticatedDoesNotCount(t *testing.T) {
 	s, _, post := changePasswordServer(t, clk)
 	const ip = "192.0.2.42:40000"
 	body := `{"old_password":"wrong-password-xx","new_password":"correct-horse-9"}`
-	for i := 0; i < loginMaxAttempts+1; i++ {
-		r := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(body))
+	for i := range loginMaxAttempts + 1 {
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(body))
 		r.RemoteAddr = ip
 		r.Header.Set("Authorization", "Bearer not-a-token")
 		w := httptest.NewRecorder()

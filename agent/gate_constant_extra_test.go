@@ -16,14 +16,14 @@ func TestGateConstantBashWriteOutParserAndTransientZero(t *testing.T) {
 	if st != 0 || hasHTTP || tr {
 		t.Fatalf("plain 403:31 without -w got st=%d hasHTTP=%v tr=%v, want 0/false/false", st, hasHTTP, tr)
 	}
-	st, _, _, _, tr = parseToolHTTPResponse("000")
+	st, _, _, hasHTTP, tr = parseToolHTTPResponse("000")
 	if st != 0 || !tr {
-		t.Fatalf("000 must return status=0 transient=true, got st=%d tr=%v", st, tr)
+		t.Fatalf("000 must return status=0 transient=true, got st=%d tr=%v (hasHTTP=%v)", st, tr, hasHTTP)
 	}
 
 	// Exact live Bash curl -w command parses 403 and 403:31 and treats 000 as transient.
 	liveCmd := `curl -sk -o /dev/null -w '%{http_code}:%{size_download}' -H 'X-Estate-Peer: peer-1' https://edge.lab.local/api/v1/upload`
-	st, ln, _, hasHTTP, tr := parseToolHTTPResponseForCommand(liveCmd, "403")
+	st, _, _, hasHTTP, tr = parseToolHTTPResponseForCommand(liveCmd, "403")
 	if st != 403 || !hasHTTP || tr {
 		t.Fatalf("-w 403 got st=%d hasHTTP=%v tr=%v, want 403/true/false", st, hasHTTP, tr)
 	}
@@ -31,9 +31,9 @@ func TestGateConstantBashWriteOutParserAndTransientZero(t *testing.T) {
 	if st != 403 || ln != 31 || !hasHTTP || tr || bh == "" {
 		t.Fatalf("-w 403:31 got st=%d ln=%d hasHTTP=%v tr=%v bh=%q", st, ln, hasHTTP, tr, bh)
 	}
-	st, _, _, _, tr = parseToolHTTPResponseForCommand(liveCmd, "000:0")
+	st, _, _, hasHTTP, tr = parseToolHTTPResponseForCommand(liveCmd, "000:0")
 	if st != 0 || !tr {
-		t.Fatalf("-w 000:0 must return status=0 transient=true, got st=%d tr=%v", st, tr)
+		t.Fatalf("-w 000:0 must return status=0 transient=true, got st=%d tr=%v (hasHTTP=%v)", st, tr, hasHTTP)
 	}
 
 	// 1. Live -w sweep of 403:31 records gate_constant with Status=403 (NEVER Status=0).
@@ -164,7 +164,7 @@ func TestGateConstantParaphraseAndRouteBlockScope(t *testing.T) {
 		"Probe 150 peer names against https://edge.lab.local/api/v1/upload",
 		"Send alternative X-Estate-Peer header to https://edge.lab.local/api/v1/upload",
 	} {
-		payload, _ := json.Marshal(map[string]any{"summary": blocked, "hypothesis_id": hyp.ID})
+		payload := marshalTestJSON(t, map[string]any{"summary": blocked, "hypothesis_id": hyp.ID})
 		res, err := tsx.addIntent().Call(t.Context(), payload, nil)
 		if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "gate_constant") {
 			t.Fatalf("expected gated route block for paraphrase %q, got err=%v res=%s", blocked, err, res.Flatten())
@@ -172,13 +172,13 @@ func TestGateConstantParaphraseAndRouteBlockScope(t *testing.T) {
 	}
 
 	// Explicitly read-only intent on the same route IS allowed without reopen_reason.
-	roPayload, _ := json.Marshal(map[string]any{"summary": "Read static OpenAPI documentation describing https://edge.lab.local/api/v1/upload"})
+	roPayload := marshalTestJSON(t, map[string]any{"summary": "Read static OpenAPI documentation describing https://edge.lab.local/api/v1/upload"})
 	if res, err := tsx.addIntent().Call(t.Context(), roPayload, nil); err != nil || res.IsError {
 		t.Fatalf("expected explicitly read-only intent allowed despite gate_constant, got err=%v res=%s", err, res.Flatten())
 	}
 
 	// Providing both reopen_reason and new_evidence allows re-probing the gated route.
-	reopenPayload, _ := json.Marshal(map[string]any{
+	reopenPayload := marshalTestJSON(t, map[string]any{
 		"summary":       "Test 150 peer names on https://edge.lab.local/api/v1/upload",
 		"hypothesis_id": hyp.ID,
 		"reopen_reason": "Discovered signed peer token requirement in client bundle",

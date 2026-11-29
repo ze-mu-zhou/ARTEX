@@ -64,7 +64,7 @@ func newConfinedFixture(t *testing.T) *confinedFixture {
 
 func (f *confinedFixture) call(t *testing.T, tool string, in map[string]any) actool.Result {
 	t.Helper()
-	raw, _ := json.Marshal(in)
+	raw := marshalTestJSON(t, in)
 	res, err := f.tools[tool].Call(context.Background(), raw, f.tc)
 	if err != nil {
 		t.Fatalf("%s(%s): %v", tool, raw, err)

@@ -15,12 +15,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/sidequestion"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 type sideRun struct {
@@ -41,7 +42,8 @@ type sideQuestionState struct {
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
-	b, _ := json.Marshal([]any{cfg.Format, cfg.BaseURL, cfg.Model, cfg.ThinkingType, cfg.ReasoningEffort, cfg.Stream, cfg.MaxTokensField, cfg.SessionHeaderKey, cfg.UserAgent})
+	b, err := json.Marshal([]any{cfg.Format, cfg.BaseURL, cfg.Model, cfg.ThinkingType, cfg.ReasoningEffort, cfg.Stream, cfg.MaxTokensField, cfg.SessionHeaderKey, cfg.UserAgent})
+	logIgnoredErr("encode side question model identity", err)
 	h := sha256.Sum256(b)
 	return sidequestion.Model{ProfileID: id, Name: name, Format: string(cfg.Format), Model: cfg.Model, Identity: hex.EncodeToString(h[:]), Streaming: cfg.Stream, WindowTokens: cfg.ContextWindowTokens()}
 }
@@ -151,7 +153,10 @@ func (s *Server) drainTaskSideQuestions(ctx context.Context, taskID string) erro
 	if s.side == nil {
 		return nil
 	}
-	id, _ := strconv.ParseInt(taskID, 10, 64)
+	id, err := parseTaskID(taskID)
+	if err != nil {
+		return err
+	}
 	s.side.commands.Lock()
 	done := s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.TaskID == id })
 	s.side.commands.Unlock()
@@ -178,7 +183,11 @@ func (s *Server) cancelWorkerSide(taskID string, expID, iid int64) {
 	if s.side == nil {
 		return
 	}
-	id, _ := strconv.ParseInt(taskID, 10, 64)
+	id, err := parseTaskID(taskID)
+	if err != nil {
+		logIgnoredErr("cancel side question", err)
+		return
+	}
 	p := sidequestion.Parent{TaskID: id, ExplorationID: expID, IntentID: iid}
 	s.side.commands.Lock()
 	defer s.side.commands.Unlock()
@@ -287,7 +296,7 @@ func (s *Server) registerSideRoutes(mux *http.ServeMux) {
 
 func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p sidequestion.Parent) {
 	key := p.Key()
-	if r.Method == "DELETE" {
+	if r.Method == http.MethodDelete {
 		s.side.commands.Lock()
 		defer s.side.commands.Unlock()
 		s.side.mu.Lock()
@@ -309,8 +318,8 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if r.Method == "GET" {
-		before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	if r.Method == http.MethodGet {
+		before := optionalInt64(r.URL.Query().Get("before"))
 		items, err := s.m.pg.SideHistory(r.Context(), key, before, 21)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -478,7 +487,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			e.Answer, e.Usage, e.Context = a.Text, a.Usage, info
 			if phaseChanged || time.Since(lastSave) >= 250*time.Millisecond {
 				lastSave = time.Now()
-				if ok, _ := persist(); !ok {
+				if ok, err := persist(); err == nil && !ok {
 					cancel()
 				}
 			}
@@ -497,7 +506,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 		e.Status = "failed"
 		e.Error = runErr.Error()
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if _, err := persist(); err == nil {
 			break
 		}
@@ -567,14 +576,16 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e == nil {
-			fmt.Fprint(w, "event: cleared\ndata: {}\n\n")
+			if _, err := fmt.Fprint(w, "event: cleared\ndata: {}\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 			return
 		}
 		if e.Sequence > seq {
-			b, _ := json.Marshal(e)
-			fmt.Fprintf(w, "id: %d\nevent: snapshot\ndata: %s\n\n", e.Sequence, b)
-			flusher.Flush()
+			if !writeSSE(w, flusher, fmt.Sprintf("id: %d\nevent: snapshot\n", e.Sequence), e) {
+				return
+			}
 			seq = e.Sequence
 		}
 		if !e.Running() {
@@ -587,7 +598,9 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-tick.C:
 		case <-heartbeat.C:
-			fmt.Fprint(w, ": keepalive\n\n")
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

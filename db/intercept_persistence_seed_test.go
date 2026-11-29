@@ -15,7 +15,7 @@ func TestSeedPersistenceApprovalRulesIsIdempotent(t *testing.T) {
 		if _, err := d.Exec(`DELETE FROM settings WHERE key = 'intercept_persistence_rules_v1'`); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.seedPersistenceApprovalRules(); err != nil {
+		if err := d.seedPersistenceApprovalRules(t.Context()); err != nil {
 			t.Fatalf("seed re-run failed: %v", err)
 		}
 	}

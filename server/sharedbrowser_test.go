@@ -20,9 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/gorilla/websocket"
 )
 
 func TestClassifyHumanCheck(t *testing.T) {
@@ -79,7 +80,7 @@ func TestBrowserMCPProxy(t *testing.T) {
 
 func TestIsSharedBrowserMCP(t *testing.T) {
 	row := func(name, transport, cmd string, args ...string) *db.MCPServer {
-		raw, _ := json.Marshal(args)
+		raw := mustJSON(args)
 		return &db.MCPServer{Name: name, Transport: transport, Command: cmd, Args: raw}
 	}
 	if !isSharedBrowserMCP(row("browser", "stdio", "playwright-mcp", "--headless")) {
@@ -150,7 +151,7 @@ func TestSharedBrowserOptInDefaultOff(t *testing.T) {
 		t.Fatalf("shared browser must default to off")
 	}
 	w := httptest.NewRecorder()
-	s.browserStatus(w, httptest.NewRequest(http.MethodGet, "/api/browser/status", nil))
+	s.browserStatus(w, httptest.NewRequest(http.MethodGet, "/api/browser/status", http.NoBody))
 	if w.Code != 200 {
 		t.Fatalf("status HTTP %d", w.Code)
 	}
@@ -159,7 +160,7 @@ func TestSharedBrowserOptInDefaultOff(t *testing.T) {
 		t.Fatalf("unexpected default status: %+v err=%v", st, err)
 	}
 	w2 := httptest.NewRecorder()
-	s.browserStart(w2, httptest.NewRequest(http.MethodPost, "/api/browser/start", nil))
+	s.browserStart(w2, httptest.NewRequest(http.MethodPost, "/api/browser/start", http.NoBody))
 	if w2.Code != 409 || !strings.Contains(w2.Body.String(), "opt-in") {
 		t.Fatalf("disabled start: code=%d body=%s", w2.Code, w2.Body.String())
 	}
@@ -294,7 +295,7 @@ func TestSharedBrowserCDPIsolationAndAuth(t *testing.T) {
 			if json.Unmarshal(raw, &req) != nil {
 				continue
 			}
-			resp, _ := json.Marshal(map[string]any{
+			resp := mustJSON(map[string]any{
 				"id":     req.ID,
 				"result": map[string]any{"echo": req.Method},
 			})
@@ -328,13 +329,33 @@ func TestSharedBrowserCDPIsolationAndAuth(t *testing.T) {
 		}
 	}
 
-	// 2. Unauthenticated WebSocket dial -> 401.
-	if _, resp, err := websocket.DefaultDialer.Dial("ws://"+b.cdpProxy.addr+"/cdp/badtoken/devtools/browser", nil); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated WS dial: err=%v resp=%v, want 401", err, resp)
+	dial := func(endpoint string) (*websocket.Conn, int, error) {
+		conn, resp, err := websocket.DefaultDialer.Dial(endpoint, nil)
+		if resp == nil {
+			return conn, 0, err
+		}
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+		return conn, resp.StatusCode, err
 	}
+	assertRejected := func(endpoint string, want int) {
+		t.Helper()
+		conn, status, err := dial(endpoint)
+		if conn != nil {
+			if closeErr := conn.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
+		if err == nil || status != want {
+			t.Fatalf("WebSocket handshake: err=%v status=%d, want %d", err, status, want)
+		}
+	}
+	// 2. Unauthenticated WebSocket dial -> 401.
+	assertRejected("ws://"+b.cdpProxy.addr+"/cdp/badtoken/devtools/browser", http.StatusUnauthorized)
 
 	// 3. Valid per-run token WebSocket RPC works and restores the client's original JSON-RPC ID.
-	ws, _, err := websocket.DefaultDialer.Dial(ep, nil)
+	ws, _, err := dial(ep)
 	if err != nil {
 		t.Fatalf("authenticated WS dial %s: %v", ep, err)
 	}
@@ -357,16 +378,12 @@ func TestSharedBrowserCDPIsolationAndAuth(t *testing.T) {
 
 	// 4. Operator take-over blocks even a valid token with 403 Forbidden.
 	b.SetOperator(true)
-	if _, resp, err := websocket.DefaultDialer.Dial(ep, nil); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("operator-locked WS dial: err=%v resp=%v, want 403", err, resp)
-	}
+	assertRejected(ep, http.StatusForbidden)
 	b.SetOperator(false)
 
 	// 5. Revoking the token immediately rejects subsequent connects with 401.
 	revoke()
-	if _, resp, err := websocket.DefaultDialer.Dial(ep, nil); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("revoked-token WS dial: err=%v resp=%v, want 401", err, resp)
-	}
+	assertRejected(ep, http.StatusUnauthorized)
 }
 
 // TestSharedBrowserConfigurableOperatorLockTimeout verifies that custom

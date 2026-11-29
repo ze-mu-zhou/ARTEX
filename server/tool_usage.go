@@ -12,7 +12,7 @@ import (
 )
 
 type toolUsageRecorder interface {
-	InsertToolUsage(*db.ToolUsage) error
+	InsertToolUsage(usage *db.ToolUsage) error
 }
 
 // meteredTool records one row immediately before a catalog tool is invoked. It
@@ -20,6 +20,7 @@ type toolUsageRecorder interface {
 // remain unchanged.
 type meteredTool struct {
 	actool.CoreTool
+
 	recorder toolUsageRecorder
 	toolKey  string
 	agentKey string

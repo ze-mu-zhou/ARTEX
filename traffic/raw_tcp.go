@@ -1,13 +1,13 @@
 package traffic
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -62,66 +62,20 @@ func (t *Traffic) spillRawDir(data []byte, previewCap int) (preview []byte, blob
 	}
 	sum := sha256.Sum256(data)
 	h := hex.EncodeToString(sum[:])
-	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
-	if err := os.MkdirAll(blobDir, 0o700); err != nil {
-		slog.Error("[traffic/socks5] failed to create blob directory", "err", err)
+	if err := t.storeSpilledBlob(h, data); err != nil {
+		slog.Error("[traffic/socks5] failed to store blob", "hash", h, "err", err)
 		return append([]byte(nil), data[:previewCap]...), ""
 	}
-	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := writeBlobAtomic(blobDir, blobPath, h, data); err != nil {
-			slog.Error("[traffic/socks5] failed to write blob", "hash", h, "err", err)
-			return append([]byte(nil), data[:previewCap]...), ""
-		}
-	}
 	return append([]byte(nil), data[:previewCap]...), h
-}
-
-// writeBlobAtomic writes data to a temporary file inside blobDir and renames it
-// into place at blobPath so a crash mid-write cannot leave a partial file under
-// a content-addressed SHA-256 hash.
-func writeBlobAtomic(blobDir, blobPath, hash string, data []byte) error {
-	tmp, err := os.CreateTemp(blobDir, hash+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, blobPath); err != nil {
-		// Another goroutine may have won the race writing the same
-		// content-addressed hash (notably on Windows where Rename can fail
-		// if the destination already exists).
-		if _, statErr := os.Stat(blobPath); statErr == nil {
-			return nil
-		}
-		return err
-	}
-	cleanup = false
-	return nil
 }
 
 // RecordRawTCPStream persists one raw TCP connection into raw_tcp_streams and
 // registers any spilled directional blobs in blob_refs. It never writes to the
 // HTTP exchanges table.
 func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (string, error) {
+	ctx := context.Background()
 	if t == nil || t.db == nil {
-		return "", fmt.Errorf("traffic store unavailable")
+		return "", errors.New("traffic store unavailable")
 	}
 	started := rec.StartedAt.UTC()
 	if started.IsZero() {
@@ -131,10 +85,7 @@ func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (strin
 	if ended.IsZero() || ended.Before(started) {
 		ended = started
 	}
-	durMs := ended.Sub(started).Milliseconds()
-	if durMs < 0 {
-		durMs = 0
-	}
+	durMs := max(ended.Sub(started).Milliseconds(), 0)
 
 	c2sPrev, c2sBlob := t.spillRawDir(rec.C2SData, previewBytes)
 	s2cPrev, s2cBlob := t.spillRawDir(rec.S2CData, previewBytes)
@@ -148,13 +99,13 @@ func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (strin
 		trunc = 1
 	}
 
-	tx, err := t.db.Begin()
+	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin raw tcp tx: %w", err)
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer rollbackUnlessCommitted(tx)
 
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO raw_tcp_streams(
   id, protocol, host, port, started_at, ended_at, duration_ms,
   c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
@@ -171,7 +122,7 @@ INSERT INTO raw_tcp_streams(
 		if h == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash, exchange_id) VALUES(?, ?)`, h, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blob_refs(hash, exchange_id) VALUES(?, ?)`, h, id); err != nil {
 			return "", fmt.Errorf("register raw tcp blob ref: %w", err)
 		}
 	}
@@ -185,22 +136,27 @@ INSERT INTO raw_tcp_streams(
 // GetRawTCPStream fetches a single recorded raw TCP stream by ID. Returns nil, nil
 // when not found.
 func (t *Traffic) GetRawTCPStream(id string) (*RawTCPStream, error) {
+	record, err := t.lookupRawTCPStream(context.Background(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return record, err
+}
+
+func (t *Traffic) lookupRawTCPStream(ctx context.Context, id string) (*RawTCPStream, error) {
 	if t == nil || t.db == nil {
-		return nil, fmt.Errorf("traffic store unavailable")
+		return nil, errors.New("traffic store unavailable")
 	}
 	var s RawTCPStream
 	var trunc int
 	var c2sBlob, s2cBlob sql.NullString
-	err := t.db.QueryRow(`
+	err := t.db.QueryRowContext(ctx, `
 SELECT id, protocol, host, port, started_at, ended_at, duration_ms,
        c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
 FROM raw_tcp_streams WHERE id = ?`, id).Scan(
 		&s.ID, &s.Protocol, &s.Host, &s.Port, &s.StartedAt, &s.EndedAt, &s.DurationMs,
 		&s.C2SBytes, &s.S2CBytes, &trunc, &s.C2SPreview, &c2sBlob, &s.S2CPreview, &s2cBlob,
 	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -213,8 +169,9 @@ FROM raw_tcp_streams WHERE id = ?`, id).Scan(
 // ListRawTCPStreams returns raw TCP streams newest-first along with the total
 // count matching the filter.
 func (t *Traffic) ListRawTCPStreams(f RawTCPFilter) ([]RawTCPStream, int, error) {
+	ctx := context.Background()
 	if t == nil || t.db == nil {
-		return nil, 0, fmt.Errorf("traffic store unavailable")
+		return nil, 0, errors.New("traffic store unavailable")
 	}
 	var conds []string
 	var args []any
@@ -232,24 +189,12 @@ func (t *Traffic) ListRawTCPStreams(f RawTCPFilter) ([]RawTCPStream, int, error)
 	}
 
 	var total int
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams`+where, args...).Scan(&total); err != nil {
+	if err := t.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_tcp_streams`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 500 {
-		limit = 500
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
-
-	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := t.db.Query(`
+	qArgs := rawTrafficPageArgs(args, f.Limit, f.Offset)
+	rows, err := t.db.QueryContext(ctx, `
 SELECT id, protocol, host, port, started_at, ended_at, duration_ms,
        c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
 FROM raw_tcp_streams`+where+`
@@ -258,7 +203,7 @@ LIMIT ? OFFSET ?`, qArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr(rows.Close()) }()
 
 	out := []RawTCPStream{}
 	for rows.Next() {
@@ -279,18 +224,26 @@ LIMIT ? OFFSET ?`, qArgs...)
 	return out, total, rows.Err()
 }
 
+func rawTrafficPageArgs(args []any, limit, offset int) []any {
+	if limit <= 0 {
+		limit = 50
+	}
+	return append(append([]any{}, args...), min(limit, 500), max(offset, 0))
+}
+
 // CountRawTCPStreams returns the number of recorded raw TCP streams (all hosts
 // when host is empty, or filtered to one exact host).
 func (t *Traffic) CountRawTCPStreams(host string) (int, error) {
+	ctx := context.Background()
 	if t == nil || t.db == nil {
-		return 0, fmt.Errorf("traffic store unavailable")
+		return 0, errors.New("traffic store unavailable")
 	}
 	var n int
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "" {
-		err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams`).Scan(&n)
+		err := t.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_tcp_streams`).Scan(&n)
 		return n, err
 	}
-	err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams WHERE host = ?`, h).Scan(&n)
+	err := t.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_tcp_streams WHERE host = ?`, h).Scan(&n)
 	return n, err
 }

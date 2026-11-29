@@ -89,6 +89,7 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 
 		// Async writer: picks from channel and inserts into server_logs.
 		// Uses os.Stderr directly to report errors and avoids recursive log calls.
+		fallback := log.New(os.Stderr, "[logsink] ", 0)
 		go func() {
 			for {
 				select {
@@ -98,7 +99,7 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 					}
 					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
 					if err != nil {
-						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
+						fallback.Printf("db write: %v", err)
 						continue
 					}
 					// Stamp DBID back into the ring entry so history pagination works.
@@ -135,12 +136,12 @@ func maskURLCredentials(text string) string {
 // Write implements io.Writer for the log package: one call per log.Printf line.
 func (s *logSinkT) Write(p []byte) (int, error) {
 	text := maskURLCredentials(string(p))
-	_, _ = io.WriteString(s.out, text) // keep the terminal output
+	_, err := io.WriteString(s.out, text) // keep the terminal output
 	line := strings.TrimRight(text, "\n")
 	if strings.TrimSpace(line) != "" {
 		s.add(parseLog(line))
 	}
-	return len(p), nil
+	return len(p), err
 }
 
 func (s *logSinkT) add(l LogLine) {

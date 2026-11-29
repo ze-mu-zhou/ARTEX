@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,11 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Step 1.9: the WebFetch tool of every agent kind checks each redirect hop
@@ -89,11 +89,15 @@ func openRedirectRequests(t *testing.T, d *db.DB, taskID string) []string {
 		}
 		keys = append(keys, k)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	return keys
 }
 
-func fetchInputJSON(u string) string {
-	b, _ := json.Marshal(map[string]string{"url": u})
+func fetchInputJSON(t *testing.T, u string) string {
+	t.Helper()
+	b := marshalTestJSON(t, map[string]string{"url": u})
 	return string(b)
 }
 
@@ -114,7 +118,7 @@ func TestWebFetchRedirectCheckWiredOnEveryAgentKind(t *testing.T) {
 			scope := gatedScope(t, d, f.taskID)
 			pinTarget(t, d, scope, pair.start)
 			ctx := intercept.WithTargetScope(t.Context(), scope)
-			prov := toolCallThenStop("WebFetch", fetchInputJSON(pair.start))
+			prov := toolCallThenStop("WebFetch", fetchInputJSON(t, pair.start))
 
 			switch kind {
 			case "worker":
@@ -171,7 +175,7 @@ func TestWebFetchGatedScopeHasNoDirectRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
-	taskID := fmt.Sprint(expID)
+	taskID := strconv.FormatInt(expID, 10)
 	pair := newRedirectPair(t)
 	scope := gatedScope(t, d, taskID)
 	scope.Interceptor.SetDerivedExemptions(func() []string { return []string{"http://127.0.0.1:1"} })
@@ -215,7 +219,7 @@ func TestWebFetchRedirectGateOffUnchanged(t *testing.T) {
 		}
 		got, _ := callWebFetch(t, ctx, "", loop.URL+"/l")
 		want := actool.NewWebFetch(actool.WebFetchConfig{}).Call
-		res, err := want(ctx, json.RawMessage(fetchInputJSON(loop.URL+"/l")), &actool.ToolContext{})
+		res, err := want(ctx, json.RawMessage(fetchInputJSON(t, loop.URL+"/l")), &actool.ToolContext{})
 		if err != nil || got != res.Flatten() || !strings.Contains(got, "stopped after 10 redirects") {
 			t.Fatalf("%s: redirect loop: %q, want agentcore's %q", name, got, res.Flatten())
 		}
@@ -226,7 +230,7 @@ func TestWebFetchRedirectGateOffUnchanged(t *testing.T) {
 // it, as a click on the approval card does.
 func pinTarget(t *testing.T, d *db.DB, scope intercept.TargetScope, rawURL string) {
 	t.Helper()
-	ic, input := scope.Interceptor, []byte(fetchInputJSON(rawURL))
+	ic, input := scope.Interceptor, []byte(fetchInputJSON(t, rawURL))
 	reqs, res := ic.CheckTargets(t.Context(), scope, "WebFetch", input)
 	if res.Code != "" || len(reqs) != 1 {
 		t.Fatalf("%s: requests=%+v result=%+v, want one request", rawURL, reqs, res)
@@ -252,7 +256,7 @@ func callWebFetch(t *testing.T, ctx context.Context, proxy, u string) (string, b
 	if len(tools) != 1 || tools[0].Name() != "WebFetch" {
 		t.Fatalf("withWebFetch built %d tools", len(tools))
 	}
-	res, err := tools[0].Call(ctx, json.RawMessage(fetchInputJSON(u)), &actool.ToolContext{})
+	res, err := tools[0].Call(ctx, json.RawMessage(fetchInputJSON(t, u)), &actool.ToolContext{})
 	if err != nil {
 		t.Fatal(err)
 	}

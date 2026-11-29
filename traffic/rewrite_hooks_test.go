@@ -87,7 +87,7 @@ func OnResponse(req *Request, resp *Response) error {
 	if seenHeader != "v1" || !strings.Contains(seenBody, `"tampered":true`) {
 		t.Fatalf("target saw header=%q body=%q", seenHeader, seenBody)
 	}
-	if resp.StatusCode != 201 || resp.Header.Get("X-Resp-Hook") != "done" {
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Resp-Hook") != "done" {
 		t.Fatalf("client saw status=%d header=%q", resp.StatusCode, resp.Header.Get("X-Resp-Hook"))
 	}
 

@@ -28,7 +28,7 @@ func rawString(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// ---- Task (frontend "Task") ---- created_at as RFC3339, plus a derived status.
+// TaskDTO represents a task with an RFC3339 creation time and a derived status.
 type TaskDTO struct {
 	ID                 string             `json:"id"`
 	ExplorationID      int64              `json:"exploration_id"`
@@ -158,7 +158,7 @@ func completedRFC(unix int64) string {
 	return rfc3339(time.Unix(unix, 0))
 }
 
-// ---- TrafficExchange (frontend "TrafficExchange") ---- ts as RFC3339.
+// TrafficExchangeDTO represents a captured exchange with an RFC3339 timestamp.
 type TrafficExchangeDTO struct {
 	ID          string `json:"id"`
 	TS          string `json:"ts"`
@@ -238,7 +238,7 @@ func goalDTO(n *db.Node) GoalDTO {
 		Text      string `json:"text"`
 		VulnClass string `json:"vulnclass"`
 	}
-	_ = json.Unmarshal(n.Payload, &p)
+	logIgnoredErr("decode stored node payload", json.Unmarshal(n.Payload, &p))
 	return GoalDTO{
 		ID:        i64s(n.ID),
 		Text:      p.Text,
@@ -400,7 +400,7 @@ type findingPayload struct {
 
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
-	_ = json.Unmarshal(n.Payload, &p)
+	logIgnoredErr("decode stored node payload", json.Unmarshal(n.Payload, &p))
 	d := FindingDTO{
 		ID:        i64s(n.ID),
 		VulnClass: p.VulnClass,

@@ -1,6 +1,9 @@
 package traffic
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 // TestMetaReturnsExchangeIdentity checks Meta reports the same id and capture
 // time the exchange was stored under, so callers that only have the bodies can
@@ -20,7 +23,7 @@ func TestMetaReturnsExchangeIdentity(t *testing.T) {
 	if m.TS <= 0 {
 		t.Fatalf("ts = %d, want a positive capture time", m.TS)
 	}
-	if m.Host != "api.example.com" || m.Method != "GET" || m.Status != 200 {
+	if m.Host != "api.example.com" || m.Method != http.MethodGet || m.Status != 200 {
 		t.Fatalf("meta = %+v, want host/method/status of the recorded flow", m)
 	}
 }

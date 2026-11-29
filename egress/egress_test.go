@@ -25,10 +25,12 @@ func task(id string) context.Context {
 // server counts its hits and the peak of requests in flight; h, if set, answers.
 type server struct {
 	*httptest.Server
+
 	hits, inflight, peak atomic.Int64
 }
 
 func newServer(t *testing.T, delay time.Duration, h func(n int64, w http.ResponseWriter, r *http.Request)) *server {
+	t.Helper()
 	s := &server{}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n, cur := s.hits.Add(1), s.inflight.Add(1)
@@ -47,7 +49,8 @@ func newServer(t *testing.T, delay time.Duration, h func(n int64, w http.Respons
 }
 
 func do(t *testing.T, g *Governor, ctx context.Context, method, u string) (int, string) {
-	req, _ := http.NewRequestWithContext(ctx, method, u, nil)
+	t.Helper()
+	req, _ := http.NewRequestWithContext(ctx, method, u, http.NoBody)
 	resp, err := (&http.Client{Transport: g.Transport("test", nil)}).Do(req)
 	if err != nil {
 		t.Errorf("%s %s: %v", method, u, err)
@@ -61,8 +64,7 @@ func do(t *testing.T, g *Governor, ctx context.Context, method, u string) (int, 
 func parallel(n int, f func(i int)) {
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(1)
-		go func() { defer wg.Done(); f(i) }()
+		wg.Go(func() { ; f(i) })
 	}
 	wg.Wait()
 }
@@ -183,7 +185,7 @@ func TestDedupeAndCache(t *testing.T) {
 	// WebFetch path: Do paces, and neither coalesces nor caches.
 	var calls atomic.Int64
 	u, _ := url.Parse(s.URL)
-	fn := func() (string, error) { calls.Add(1); time.Sleep(50 * time.Millisecond); return "r", nil }
+	fn := func() (string, error) { calls.Add(1); time.Sleep(50 * time.Millisecond); return "r", t.Context().Err() }
 	parallel(3, func(int) {
 		if v, _ := Do(g, task("t1"), u, fn); v != "r" {
 			t.Errorf("value = %q", v)
@@ -196,7 +198,7 @@ func TestDedupeAndCache(t *testing.T) {
 	// Two clients (namespaces) with the same task, URL and headers never share
 	// a response; the same namespace again is a cache hit.
 	for _, ns := range []string{"tool-a", "tool-b", "tool-a"} {
-		req, _ := http.NewRequestWithContext(task("t9"), "GET", s.URL+"/ns", nil)
+		req, _ := http.NewRequestWithContext(task("t9"), http.MethodGet, s.URL+"/ns", http.NoBody)
 		if resp, err := (&http.Client{Transport: g.Transport(ns, nil)}).Do(req); err == nil {
 			resp.Body.Close()
 		}

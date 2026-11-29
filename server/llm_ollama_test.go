@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // ConfigFrom("ollama", ...) must normalize to the keyless sentinel with our own
@@ -157,7 +158,7 @@ func TestOllamaKeylessProfileLifecycle(t *testing.T) {
 	}
 
 	// Connection test: no api_key in the form either.
-	body, _ := json.Marshal(map[string]any{
+	body := mustJSON(map[string]any{
 		"profile_id": pid, "provider": "ollama", "model": "llama3.2",
 		"base_url": fake.URL, "api_key": "", "streaming": false,
 	})
@@ -205,7 +206,7 @@ func TestOllamaListModels(t *testing.T) {
 	s.allowLoopbackModels = true
 
 	call := func(baseURL string) (bool, []string) {
-		body, _ := json.Marshal(map[string]any{"provider": "ollama", "base_url": baseURL, "api_key": ""})
+		body := mustJSON(map[string]any{"provider": "ollama", "base_url": baseURL, "api_key": ""})
 		req := httptest.NewRequest(http.MethodPost, "/api/llm/models", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()

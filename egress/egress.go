@@ -28,8 +28,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/Autumn-27/artex/intercept"
 	"golang.org/x/net/idna"
+
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // Profile is one noise level. The zero Profile is off. Later levers (scanner
@@ -205,7 +206,9 @@ func (g *Governor) jitterBound() time.Duration {
 	return min(time.Duration(g.p.Jitter/g.p.RPS*float64(time.Second)), MaxJitter)
 }
 
-func (g *Governor) jitter() time.Duration { return rand.N(g.jitterBound() + 1) }
+func (g *Governor) jitter() time.Duration {
+	return rand.N(g.jitterBound() + 1) //nolint:gosec // Rate-limit jitter is a scheduling delay with no secrecy requirement.
+}
 
 func (g *Governor) host(key string) *hostState {
 	g.mu.Lock()
@@ -266,10 +269,7 @@ func (g *Governor) reserve(h *hostState) time.Duration {
 func (g *Governor) backoff(h http.Header, attempt int) (d time.Duration, ok bool) {
 	v := strings.TrimSpace(h.Get("Retry-After"))
 	if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
-		maxSec := int64(g.p.MaxDelay / time.Second)
-		if maxSec < 0 {
-			maxSec = 0
-		}
+		maxSec := max(int64(g.p.MaxDelay/time.Second), 0)
 		if n > maxSec {
 			return 0, false
 		}
@@ -481,7 +481,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	// The key holds the headers: a request with other credentials is its own.
 	var hdr bytes.Buffer
-	_ = req.Header.Write(&hdr)
+	if err := req.Header.Write(&hdr); err != nil {
+		return nil, fmt.Errorf("serialize request headers: %w", err)
+	}
 	var own *http.Response // the leader's response when too large to share
 	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + hdr.String()
 	v, err := t.g.share(req.Context(), HostKey(req.URL), key, func() (any, time.Duration, error) {
@@ -498,7 +500,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			own = resp
 			return nil, 0, errNotShared
 		}
-		resp.Body.Close()
+		if err := resp.Body.Close(); err != nil {
+			slog.Debug("close shared response body", "err", err)
+		}
 		ttl := t.g.p.CacheTTL
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			ttl = 0 // coalesced, never cached
@@ -511,7 +515,10 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := v.(*stored)
+	s, ok := v.(*stored)
+	if !ok || s == nil {
+		return nil, errors.New("invalid cached HTTP response")
+	}
 	r := *s.resp
 	r.Header, r.Body, r.ContentLength, r.Request = s.resp.Header.Clone(), io.NopCloser(bytes.NewReader(s.body)), int64(len(s.body)), req
 	return &r, nil
@@ -554,13 +561,16 @@ func (t *transport) send(req *http.Request) (*http.Response, error) {
 		if !ok || !idempotent || (req.Body != nil && req.Body != http.NoBody) || attempt >= t.g.p.MaxRetries {
 			return resp, nil
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
+		_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		if err := errors.Join(drainErr, resp.Body.Close()); err != nil {
+			slog.Debug("discard throttled response body", "err", err)
+		}
 	}
 }
 
 type releaseBody struct {
 	io.ReadCloser
+
 	release func()
 }
 

@@ -31,7 +31,7 @@ func TestRecordFactSourceSchemaUpgrade(t *testing.T) {
 	if err != nil || old == nil {
 		t.Fatal("missing record_fact", err)
 	}
-	bindings, _ := json.Marshal(old.Agents)
+	bindings := mustJSON(old.Agents)
 	t.Cleanup(func() { pg.UpdateTool(old.Key, old.Description, old.Schema, bindings, old.Enabled) })
 
 	// Simulate a pre-provenance row customised by the operator: no source
@@ -44,7 +44,7 @@ func TestRecordFactSourceSchemaUpgrade(t *testing.T) {
 	props := schema["properties"].(map[string]any)["facts"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 	delete(props, "source")
 	props["confidence"].(map[string]any)["description"] = "operator confidence text"
-	custom, _ := json.Marshal(schema)
+	custom := mustJSON(schema)
 	if err := pg.UpdateTool("record_fact", "operator description", custom, bindings, true); err != nil {
 		t.Fatal(err)
 	}
@@ -60,9 +60,9 @@ func TestRecordFactSourceSchemaUpgrade(t *testing.T) {
 		}
 		return desc, sch, upd
 	}
-	s.seedOrchestrationTools()
+	s.seedOrchestrationTools(t.Context())
 	desc1, sch1, upd1 := snapshot()
-	s.seedOrchestrationTools()
+	s.seedOrchestrationTools(t.Context())
 	desc2, sch2, upd2 := snapshot()
 	if desc1 != desc2 || sch1 != sch2 || !upd1.Equal(upd2) {
 		t.Fatalf("second run changed the row: %q %s %v -> %q %s %v", desc1, sch1, upd1, desc2, sch2, upd2)
@@ -106,13 +106,14 @@ func resolvedRecordFactProps(t *testing.T) map[string]any {
 	t.Helper()
 	tools := agent.ToolResolve()(context.Background(), "worker", agent.NewToolSet(nil, "").WorkerTools())
 	for _, tl := range tools {
-		if tl.Name() == "record_fact" {
-			props, _ := tl.InputSchema()["properties"].(map[string]any)
-			facts, _ := props["facts"].(map[string]any)
-			items, _ := facts["items"].(map[string]any)
-			itemProps, _ := items["properties"].(map[string]any)
-			return itemProps
+		if tl.Name() != "record_fact" {
+			continue
 		}
+		props, _ := tl.InputSchema()["properties"].(map[string]any)
+		facts, _ := props["facts"].(map[string]any)
+		items, _ := facts["items"].(map[string]any)
+		itemProps, _ := items["properties"].(map[string]any)
+		return itemProps
 	}
 	t.Fatal("worker lost record_fact")
 	return nil

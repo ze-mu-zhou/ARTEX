@@ -50,8 +50,8 @@ func assertNoAbsPathLeak(t *testing.T, body string, paths ...string) {
 		if strings.Contains(body, p) {
 			t.Errorf("response body leaked absolute path %q: %s", p, body)
 		}
-		if real, err := filepath.EvalSymlinks(p); err == nil && real != "" && strings.Contains(body, real) {
-			t.Errorf("response body leaked resolved path %q: %s", real, body)
+		if resolvedPath, err := filepath.EvalSymlinks(p); err == nil && resolvedPath != "" && strings.Contains(body, resolvedPath) {
+			t.Errorf("response body leaked resolved path %q: %s", resolvedPath, body)
 		}
 	}
 }
@@ -130,7 +130,7 @@ func newTestWorkspaceServer(root string) *Server {
 	return &Server{m: &Manager{dir: root}}
 }
 
-func doJSONReq(t *testing.T, method, target string, payload any, h http.HandlerFunc) *httptest.ResponseRecorder {
+func postJSONReq(t *testing.T, target string, payload any, h http.HandlerFunc) *httptest.ResponseRecorder {
 	t.Helper()
 	var body bytes.Buffer
 	if payload != nil {
@@ -138,7 +138,7 @@ func doJSONReq(t *testing.T, method, target string, payload any, h http.HandlerF
 			t.Fatal(err)
 		}
 	}
-	req := httptest.NewRequest(method, target, &body)
+	req := httptest.NewRequest(http.MethodPost, target, &body)
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	h(rr, req)
@@ -187,7 +187,7 @@ func TestWorkspaceListSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/workspace/list?path="+url.QueryEscape(tc.path), nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/workspace/list?path="+url.QueryEscape(tc.path), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsList(rr, req)
 			if rr.Code != http.StatusBadRequest {
@@ -199,7 +199,7 @@ func TestWorkspaceListSymlinkConfinement(t *testing.T) {
 
 	for _, okPath := range []string{"in-dir-rel", "in-dir-abs"} {
 		t.Run("allow_"+okPath, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/workspace/list?path="+url.QueryEscape(okPath), nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/workspace/list?path="+url.QueryEscape(okPath), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsList(rr, req)
 			if rr.Code != http.StatusOK {
@@ -233,7 +233,7 @@ func TestWorkspaceReadSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/workspace/read?path="+url.QueryEscape(tc.path), nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/workspace/read?path="+url.QueryEscape(tc.path), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsRead(rr, req)
 			if rr.Code != http.StatusBadRequest {
@@ -258,7 +258,7 @@ func TestWorkspaceReadSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range allowCases {
 		t.Run("allow_"+tc.path, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/workspace/read?path="+url.QueryEscape(tc.path), nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/workspace/read?path="+url.QueryEscape(tc.path), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsRead(rr, req)
 			if rr.Code != http.StatusOK {
@@ -295,7 +295,7 @@ func TestWorkspaceWriteSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			rr := doJSONReq(t, http.MethodPost, "/api/workspace/write",
+			rr := postJSONReq(t, "/api/workspace/write",
 				map[string]string{"path": tc.path, "content": "OVERWRITTEN"}, s.wsWrite)
 			if rr.Code != http.StatusBadRequest {
 				t.Fatalf("wsWrite(%q) = %d (%s), want 400", tc.path, rr.Code, rr.Body.String())
@@ -324,7 +324,7 @@ func TestWorkspaceWriteSymlinkConfinement(t *testing.T) {
 
 	// Symlink inside root staying inside must still work (existing file + nonexistent target under symlinked parent).
 	t.Run("allow_inside_file_symlink", func(t *testing.T) {
-		rr := doJSONReq(t, http.MethodPost, "/api/workspace/write",
+		rr := postJSONReq(t, "/api/workspace/write",
 			map[string]string{"path": "in-file-rel", "content": "UPDATED"}, s.wsWrite)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("wsWrite(in-file-rel) = %d (%s), want 200", rr.Code, rr.Body.String())
@@ -334,7 +334,7 @@ func TestWorkspaceWriteSymlinkConfinement(t *testing.T) {
 		}
 	})
 	t.Run("allow_nonexistent_under_inside_symlink_parent", func(t *testing.T) {
-		rr := doJSONReq(t, http.MethodPost, "/api/workspace/write",
+		rr := postJSONReq(t, "/api/workspace/write",
 			map[string]string{"path": "in-dir-rel/fresh/created.txt", "content": "FRESH"}, s.wsWrite)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("wsWrite(in-dir-rel/fresh/created.txt) = %d (%s), want 200", rr.Code, rr.Body.String())
@@ -366,7 +366,7 @@ func TestWorkspaceMkdirSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			rr := doJSONReq(t, http.MethodPost, "/api/workspace/mkdir",
+			rr := postJSONReq(t, "/api/workspace/mkdir",
 				map[string]string{"path": tc.path}, s.wsMkdir)
 			if rr.Code != http.StatusBadRequest {
 				t.Fatalf("wsMkdir(%q) = %d (%s), want 400", tc.path, rr.Code, rr.Body.String())
@@ -386,7 +386,7 @@ func TestWorkspaceMkdirSymlinkConfinement(t *testing.T) {
 	}
 
 	t.Run("allow_inside_dir_symlink_and_nonexistent_child", func(t *testing.T) {
-		rr := doJSONReq(t, http.MethodPost, "/api/workspace/mkdir",
+		rr := postJSONReq(t, "/api/workspace/mkdir",
 			map[string]string{"path": "in-dir-rel/newchild/deep"}, s.wsMkdir)
 		if rr.Code != http.StatusOK {
 			t.Fatalf("wsMkdir(in-dir-rel/newchild/deep) = %d (%s), want 200", rr.Code, rr.Body.String())
@@ -420,7 +420,7 @@ func TestWorkspaceDeleteSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodDelete, "/api/workspace/delete?path="+url.QueryEscape(tc.path), nil)
+			req := httptest.NewRequest(http.MethodDelete, "/api/workspace/delete?path="+url.QueryEscape(tc.path), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsDelete(rr, req)
 			if rr.Code != http.StatusBadRequest {
@@ -439,7 +439,7 @@ func TestWorkspaceDeleteSymlinkConfinement(t *testing.T) {
 
 	// Deleting an in-root symlink removes the symlink itself and preserves its target.
 	t.Run("allow_delete_inside_symlink", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodDelete, "/api/workspace/delete?path=in-file-rel", nil)
+		req := httptest.NewRequest(http.MethodDelete, "/api/workspace/delete?path=in-file-rel", http.NoBody)
 		rr := httptest.NewRecorder()
 		s.wsDelete(rr, req)
 		if rr.Code != http.StatusOK {
@@ -455,7 +455,7 @@ func TestWorkspaceDeleteSymlinkConfinement(t *testing.T) {
 
 	// Deleting a file through an inside directory symlink works.
 	t.Run("allow_delete_through_inside_dir_symlink", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodDelete, "/api/workspace/delete?path=in-dir-rel/nested.txt", nil)
+		req := httptest.NewRequest(http.MethodDelete, "/api/workspace/delete?path=in-dir-rel/nested.txt", http.NoBody)
 		rr := httptest.NewRecorder()
 		s.wsDelete(rr, req)
 		if rr.Code != http.StatusOK {
@@ -488,7 +488,7 @@ func TestWorkspaceDownloadSymlinkConfinement(t *testing.T) {
 	}
 	for _, tc := range rejectCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/workspace/download?path="+url.QueryEscape(tc.path), nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/workspace/download?path="+url.QueryEscape(tc.path), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsDownload(rr, req)
 			if rr.Code != http.StatusBadRequest {
@@ -507,7 +507,7 @@ func TestWorkspaceDownloadSymlinkConfinement(t *testing.T) {
 		{"in-dir-rel/nested.txt", "NESTED_OK"},
 	} {
 		t.Run("allow_"+tc.path, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/workspace/download?path="+url.QueryEscape(tc.path), nil)
+			req := httptest.NewRequest(http.MethodGet, "/api/workspace/download?path="+url.QueryEscape(tc.path), http.NoBody)
 			rr := httptest.NewRecorder()
 			s.wsDownload(rr, req)
 			if rr.Code != http.StatusOK {
@@ -660,7 +660,9 @@ func newSkillFixture(t *testing.T) skillFixture {
 func skillReq(method, name, file string, body any) *http.Request {
 	var buf bytes.Buffer
 	if body != nil {
-		_ = json.NewEncoder(&buf).Encode(body)
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			panic(err)
+		}
 	}
 	req := httptest.NewRequest(method, "/api/skills/"+name+"/files/"+file, &buf)
 	req.SetPathValue("name", name)
@@ -940,7 +942,7 @@ func TestSkillDeleteAndMetaAndListSymlinkConfinement(t *testing.T) {
 	t.Run("tool_update_skill_file_confinement", func(t *testing.T) {
 		tl := s.toolUpdateSkillFile()
 		for _, badFile := range []string{"out-file.md", "out-dir/new.md", "broken-out.md", "loop-a", "references/rel-escape-file.md"} {
-			in, _ := json.Marshal(map[string]string{"name": "demo", "file": badFile, "content": "EVIL"})
+			in := mustJSON(map[string]string{"name": "demo", "file": badFile, "content": "EVIL"})
 			res, err := tl.Call(context.Background(), in, nil)
 			if err != nil {
 				t.Fatalf("toolUpdateSkillFile(%q) returned err: %v", badFile, err)
@@ -950,7 +952,7 @@ func TestSkillDeleteAndMetaAndListSymlinkConfinement(t *testing.T) {
 			}
 			assertNoAbsPathLeak(t, res.Flatten(), f.skillDir, f.outside)
 		}
-		in, _ := json.Marshal(map[string]string{"name": "demo", "file": "in-dir-rel/tool-ok.md", "content": "TOOL_OK"})
+		in := mustJSON(map[string]string{"name": "demo", "file": "in-dir-rel/tool-ok.md", "content": "TOOL_OK"})
 		res, err := tl.Call(context.Background(), in, nil)
 		if err != nil || res.IsError {
 			t.Fatalf("toolUpdateSkillFile(in-dir-rel/tool-ok.md) failed: err=%v res=%+v", err, res)
@@ -1057,7 +1059,7 @@ func TestSkillLoaderSymlinkConfinement(t *testing.T) {
 
 	// fsListSkills must not expose metadata from escaping SKILL.md symlinks.
 	s := &Server{skillDir: skillDir, m: &Manager{}}
-	req := httptest.NewRequest(http.MethodGet, "/api/skills", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/skills", http.NoBody)
 	rr := httptest.NewRecorder()
 	s.fsListSkills(rr, req)
 	if rr.Code != http.StatusOK {

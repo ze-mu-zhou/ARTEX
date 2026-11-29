@@ -3,6 +3,7 @@ package notify
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 )
@@ -45,8 +46,10 @@ func ParseFilter(raw []byte) Filter {
 	if len(raw) == 0 {
 		return f
 	}
-	// On parse failure f stays at its zero value, i.e. no filtering.
-	_ = json.Unmarshal(raw, &f)
+	if err := json.Unmarshal(raw, &f); err != nil {
+		// A field with the wrong type can coexist with valid restrictions.
+		slog.Warn("decode notification filter; using decoded fields", "err", err)
+	}
 	return f
 }
 

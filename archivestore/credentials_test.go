@@ -53,7 +53,7 @@ aws_access_key_id=fixture-key
 aws_secret_access_key=fixture-secret
 aws_session_token=fixture-session
 `
-				if err := os.WriteFile(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), []byte(data), 0600); err != nil {
+				if err := os.WriteFile(os.Getenv("AWS_SHARED_CREDENTIALS_FILE"), []byte(data), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			case "ecs", "imds":
@@ -61,25 +61,25 @@ aws_session_token=fixture-session
 					if mode == "imds" {
 						switch r.URL.Path {
 						case "/latest/api/token":
-							if r.Method != "PUT" {
+							if r.Method != http.MethodPut {
 								t.Error("IMDS did not use token request")
 							}
-							w.Header().Set("X-aws-ec2-metadata-token-ttl-seconds", "21600")
+							w.Header().Set("X-Aws-Ec2-Metadata-Token-Ttl-Seconds", "21600")
 							fmt.Fprint(w, "fixture-imds-token")
 							return
 						case "/latest/meta-data/iam/security-credentials/":
-							if r.Header.Get("X-aws-ec2-metadata-token") != "fixture-imds-token" {
+							if r.Header.Get("X-Aws-Ec2-Metadata-Token") != "fixture-imds-token" {
 								t.Error("missing IMDSv2 token")
 							}
 							fmt.Fprint(w, "archive-role")
 							return
 						case "/latest/meta-data/iam/security-credentials/archive-role":
-							if r.Header.Get("X-aws-ec2-metadata-token") != "fixture-imds-token" {
+							if r.Header.Get("X-Aws-Ec2-Metadata-Token") != "fixture-imds-token" {
 								t.Error("missing IMDSv2 token")
 							}
 						default:
 							t.Errorf("unexpected IMDS request %s", r.URL.Path)
-							w.WriteHeader(404)
+							w.WriteHeader(http.StatusNotFound)
 							return
 						}
 					} else if r.Header.Get("Authorization") != "fixture-container-token" {
@@ -192,7 +192,7 @@ func TestReview318CredentialsSurviveEnvScrub(t *testing.T) {
 				t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "fixture-container-token")
 			case "web-identity":
 				tokenFile := filepath.Join(t.TempDir(), "token")
-				if err := os.WriteFile(tokenFile, []byte("fixture-web-identity-token"), 0600); err != nil {
+				if err := os.WriteFile(tokenFile, []byte("fixture-web-identity-token"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenFile)

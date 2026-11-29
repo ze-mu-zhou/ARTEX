@@ -50,7 +50,7 @@ type ExecPrivilege struct {
 // is an error (fail closed), while the default degrades to a single log line.
 func ResolveExecPrivilege(uid, gid int, explicit bool) (ExecPrivilege, error) {
 	if uid < 0 {
-		logExecOnce("[exec] agent processes keep the server's identity (-exec-uid=%d): no privilege drop", uid)
+		logExecOncef("[exec] agent processes keep the server's identity (-exec-uid=%d): no privilege drop", uid)
 		return ExecPrivilege{}, nil
 	}
 	if uid == 0 || gid <= 0 || uid > 1<<31-1 || gid > 1<<31-1 {
@@ -72,14 +72,14 @@ func (p ExecPrivilege) unavailable(explicit bool, why string) (ExecPrivilege, er
 	if explicit {
 		return ExecPrivilege{}, fmt.Errorf("agent process isolation cannot be applied: %s", why)
 	}
-	logExecOnce("[exec] same-uid isolation unavailable: %s; agent processes run with the server's identity", why)
+	logExecOncef("[exec] same-uid isolation unavailable: %s; agent processes run with the server's identity", why)
 	return ExecPrivilege{}, nil
 }
 
 var execLogOnce sync.Map
 
-// logExecOnce logs a message once per distinct text for the life of the process.
-func logExecOnce(format string, args ...any) {
+// logExecOncef logs a message once per distinct text for the life of the process.
+func logExecOncef(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	if _, loaded := execLogOnce.LoadOrStore(msg, true); !loaded {
 		log.Print(msg)
@@ -89,13 +89,12 @@ func logExecOnce(format string, args ...any) {
 // execIDString renders an executor id for the environment and the shim arguments.
 func execIDString(id uint32) string { return strconv.FormatUint(uint64(id), 10) }
 
-// WithSharedBrowser turns the shared browser on or off (sharedbrowser.go). Off
-// keeps the previous behavior: each agent run's browser MCP launches its own
-// private headless browser.
 // DefaultSharedBrowserLockTimeout is the default expiry for an idle operator
 // take-over lock or an ask_operator browser hold.
 const DefaultSharedBrowserLockTimeout = 15 * time.Minute
 
+// WithSharedBrowser enables or disables the shared browser. When disabled, each
+// agent run uses its own private headless browser.
 func WithSharedBrowser(on bool) Option {
 	return func(s *Server) { s.sharedBrowserOn = on }
 }
@@ -127,6 +126,7 @@ func execDropCommand(p ExecPrivilege, command string, args []string) (string, []
 	if err != nil {
 		return "", nil, fmt.Errorf("locate the server binary for the privilege drop: %w", err)
 	}
-	out := []string{execDropArg, execIDString(p.UID), execIDString(p.GID), "--", command}
+	out := make([]string, 0, 5+len(args))
+	out = append(out, execDropArg, execIDString(p.UID), execIDString(p.GID), "--", command)
 	return self, append(out, args...), nil
 }

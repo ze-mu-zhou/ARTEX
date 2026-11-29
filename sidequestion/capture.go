@@ -83,8 +83,8 @@ type Capture struct {
 // Attach uses QueryDeps rather than a global provider hook so compaction and
 // other auxiliary completions cannot replace the main conversation checkpoint.
 func Attach(ctx context.Context, parent Parent, deps harness.QueryDeps, provider llm.Provider) (context.Context, harness.QueryDeps) {
-	publish, _ := ctx.Value(publisherKey{}).(Publisher)
-	if publish == nil {
+	publish, ok := ctx.Value(publisherKey{}).(Publisher)
+	if !ok || publish == nil {
 		return ctx, deps
 	}
 	c := &Capture{parent: parent, runID: time.Now().UnixNano(), publish: publish}
@@ -105,13 +105,13 @@ func Attach(ctx context.Context, parent Parent, deps harness.QueryDeps, provider
 }
 
 func (c *Capture) save(req llm.CompletionRequest, model Model) {
-	copy, err := CloneRequest(req)
+	cloned, err := CloneRequest(req)
 	if err != nil {
 		return
 	} // Observability must not break the main run.
 	c.mu.Lock()
 	c.version++
-	s := Snapshot{Parent: c.parent, RunID: c.runID, Version: c.version, CapturedAt: time.Now().UTC(), Model: model, Request: copy}
+	s := Snapshot{Parent: c.parent, RunID: c.runID, Version: c.version, CapturedAt: time.Now().UTC(), Model: model, Request: cloned}
 	c.last = &s
 	c.mu.Unlock()
 	c.publish(s)
@@ -120,8 +120,8 @@ func (c *Capture) save(req llm.CompletionRequest, model Model) {
 // Finish adds tool results that landed after the final model request. Norma's
 // first API message is its host reminder, absent from Terminal.Messages.
 func Finish(ctx context.Context, messages []llm.Message) {
-	c, _ := ctx.Value(captureKey{}).(*Capture)
-	if c == nil {
+	c, ok := ctx.Value(captureKey{}).(*Capture)
+	if !ok || c == nil {
 		return
 	}
 	c.mu.Lock()
@@ -135,7 +135,8 @@ func Finish(ctx context.Context, messages []llm.Message) {
 	if len(req.Messages) > 0 && strings.HasPrefix(req.Messages[0].Text(), "<system-reminder>") {
 		prefix = append(prefix, req.Messages[0])
 	}
-	req.Messages = append(prefix, llm.MessagesForAPI(messages)...)
+	req.Messages = prefix
+	req.Messages = append(req.Messages, llm.MessagesForAPI(messages)...)
 	c.save(req, s.Model)
 }
 
@@ -149,8 +150,8 @@ func Bind(inner llm.Provider, model Model) llm.Provider { return &boundProvider{
 
 func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		c, _ := ctx.Value(attemptKey{}).(*Capture)
-		if c == nil {
+		c, ok := ctx.Value(attemptKey{}).(*Capture)
+		if !ok || c == nil {
 			for ev, err := range p.inner.Stream(ctx, req) {
 				if !yield(ev, err) {
 					return
@@ -184,8 +185,8 @@ func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 }
 
 func (p *boundProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	c, _ := ctx.Value(attemptKey{}).(*Capture)
-	if c != nil {
+	c, ok := ctx.Value(attemptKey{}).(*Capture)
+	if ok && c != nil {
 		c.save(req, p.model)
 	}
 	msg, stop, usage, err := p.inner.Complete(ctx, req)

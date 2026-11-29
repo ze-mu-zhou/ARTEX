@@ -42,7 +42,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 	planner.SetAssetStore(d.Assets(), d.Companies())
 
 	// 1. Planner reports a finding without traffic: saved & visible, but cannot close goalHTTP.
-	repIn, _ := json.Marshal(map[string]any{
+	repIn := marshalTestJSON(t, map[string]any{
 		"vulnclass": "auth_bypass",
 		"name":      "Planted finding without traffic",
 		"severity":  "high",
@@ -66,7 +66,7 @@ func TestProveGoalFindingProofGatePG(t *testing.T) {
 	}
 
 	prove := func(goalID, evID int64) (bool, string) {
-		in, _ := json.Marshal(map[string]any{"goal_id": goalID, "evidence_id": evID, "reason": "test"})
+		in := marshalTestJSON(t, map[string]any{"goal_id": goalID, "evidence_id": evID, "reason": "test"})
 		res := callGuardTool(t, planner.proveGoal(), string(in))
 		return res.IsError, res.Flatten()
 	}
@@ -158,7 +158,7 @@ func TestScopeExpansionClassificationPG(t *testing.T) {
 
 	callScope := func(kind, value, reason string) map[string]any {
 		t.Helper()
-		in, _ := json.Marshal(map[string]any{"kind": kind, "value": value, "reason": reason})
+		in := marshalTestJSON(t, map[string]any{"kind": kind, "value": value, "reason": reason})
 		res := callGuardTool(t, tsx.addTaskScope(), string(in))
 		if res.IsError {
 			t.Fatalf("add_task_scope(%s, %s) failed: %s", kind, value, res.Flatten())

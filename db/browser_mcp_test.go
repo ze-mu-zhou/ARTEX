@@ -190,7 +190,7 @@ func TestSeedAndMigrateBrowserMCP(t *testing.T) {
 	t.Run("stock npx rewritten once", func(t *testing.T) {
 		putBrowserMCP(t, d, "npx", []string{"@playwright/mcp", "--headless"})
 		cleanupExec(t, d, `DELETE FROM settings WHERE key=$1`, browserMCPDirectBinSetting)
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		cmd, args, _ := readBrowserMCP(t, d)
@@ -198,7 +198,7 @@ func TestSeedAndMigrateBrowserMCP(t *testing.T) {
 			t.Fatalf("got %q %q", cmd, args)
 		}
 		putBrowserMCP(t, d, "npx", []string{"@playwright/mcp", "--headless"})
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		cmd, args, _ = readBrowserMCP(t, d)
@@ -210,7 +210,7 @@ func TestSeedAndMigrateBrowserMCP(t *testing.T) {
 	t.Run("npx -y rewritten", func(t *testing.T) {
 		putBrowserMCP(t, d, "npx", []string{"-y", "@playwright/mcp", "--headless"})
 		cleanupExec(t, d, `DELETE FROM settings WHERE key=$1`, browserMCPDirectBinSetting)
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		cmd, args, _ := readBrowserMCP(t, d)
@@ -222,7 +222,7 @@ func TestSeedAndMigrateBrowserMCP(t *testing.T) {
 	t.Run("playwright-mcp missing --browser", func(t *testing.T) {
 		putBrowserMCP(t, d, "playwright-mcp", []string{"--headless"})
 		cleanupExec(t, d, `DELETE FROM settings WHERE key=$1`, browserMCPDirectBinSetting)
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		cmd, args, _ := readBrowserMCP(t, d)
@@ -235,7 +235,7 @@ func TestSeedAndMigrateBrowserMCP(t *testing.T) {
 		custom := []string{"@modelcontextprotocol/server-github"}
 		putBrowserMCP(t, d, "npx", custom)
 		cleanupExec(t, d, `DELETE FROM settings WHERE key=$1`, browserMCPDirectBinSetting)
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		cmd, args, _ := readBrowserMCP(t, d)
@@ -247,7 +247,7 @@ func TestSeedAndMigrateBrowserMCP(t *testing.T) {
 	t.Run("proxy args preserved", func(t *testing.T) {
 		putBrowserMCP(t, d, "npx", []string{"@playwright/mcp", "--headless", "--proxy-server", "http://127.0.0.1:8788"})
 		cleanupExec(t, d, `DELETE FROM settings WHERE key=$1`, browserMCPDirectBinSetting)
-		if err := d.seedBuiltins(); err != nil {
+		if err := d.seedBuiltins(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		cmd, args, _ := readBrowserMCP(t, d)

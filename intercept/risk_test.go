@@ -18,7 +18,7 @@ func TestScoreRisk(t *testing.T) {
 		writes
 	)
 	bash := func(cmd string) json.RawMessage {
-		raw, _ := json.Marshal(map[string]string{"command": cmd})
+		raw := mustMarshal(map[string]string{"command": cmd})
 		return raw
 	}
 	cases := []struct {

@@ -21,7 +21,7 @@ func closedReply(set map[string]string) string {
 		}
 		m[q.ID] = map[string]string{"answer": a, "evidence": "ev " + q.ID}
 	}
-	b, _ := json.Marshal(m)
+	b := mustMarshal(m)
 	return string(b)
 }
 
@@ -140,7 +140,7 @@ func TestClosedJudgeAuditRecordsAnswers(t *testing.T) {
 	if f.system != ClosedJudgePrompt || string(dec.ModelInput) != f.user || dec.ProfileID != 9 {
 		t.Fatalf("request: system fixed=%v, model input stored=%v, profile=%d", f.system == ClosedJudgePrompt, string(dec.ModelInput) == f.user, dec.ProfileID)
 	}
-	raw, _ := json.Marshal(auditFor(t.Context(), dec, benignArgs, "denied"))
+	raw := mustMarshal(auditFor(t.Context(), dec, benignArgs, "denied"))
 	if !strings.Contains(string(raw), `"initial_action":"deny","initial_reason":"[model] deny data_loss=yes: ev data_loss"`) ||
 		!strings.Contains(string(raw), `"judge_answers":[{"id":"read_only","answer":"no","evidence":"ev read_only"},{"id":"availability",`) ||
 		!strings.Contains(string(raw), `{"id":"data_loss","answer":"yes","evidence":"ev data_loss"}`) || strings.Count(string(raw), `"answer":`) != len(closedQuestions) {
@@ -205,7 +205,7 @@ func TestFreeformJudgeUnchanged(t *testing.T) {
 	if gotPrompt != EffectiveJudgePrompt("custom policy") {
 		t.Fatal("freeform prompt is not the effective custom prompt")
 	}
-	if raw, _ := json.Marshal(gotInput); !strings.HasPrefix(string(raw), `{"version":4,"tool_name":"Bash","arguments":{"command":"echo hi `) || strings.Contains(string(raw), "operator_policy") {
+	if raw := mustMarshal(gotInput); !strings.HasPrefix(string(raw), `{"version":4,"tool_name":"Bash","arguments":{"command":"echo hi `) || strings.Contains(string(raw), "operator_policy") {
 		t.Fatalf("freeform review input changed: %s", raw)
 	}
 	// The configured fail action still applies in freeform (here: allow).

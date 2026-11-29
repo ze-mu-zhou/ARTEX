@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -308,7 +309,7 @@ func TestLogsHistoryMasksCredentialsInOldRows(t *testing.T) {
 
 	s := &Server{m: m}
 	rec := httptest.NewRecorder()
-	s.getLogsHistory(rec, httptest.NewRequest("GET", "/api/logs/history?limit=500", nil))
+	s.getLogsHistory(rec, httptest.NewRequest(http.MethodGet, "/api/logs/history?limit=500", http.NoBody))
 	if body := rec.Body.String(); rec.Code != 200 || strings.Contains(body, password) || !strings.Contains(body, "http://olduser:xxxxx@old.test:3128") {
 		t.Errorf("GET /api/logs/history: status=%d, want the old row with its password masked; password present=%v", rec.Code, strings.Contains(body, password))
 	}

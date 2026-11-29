@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -62,6 +64,7 @@ func ipToHostCIDR(ip string) string {
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
 // silently ignored. taskID<=0 or empty kind → no-op.
 func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
+	ctx := context.Background()
 	if ts.TaskID <= 0 || ts.Kind == "" {
 		return false, nil
 	}
@@ -91,9 +94,9 @@ ON CONFLICT DO NOTHING`
 		err    error
 	)
 	if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded)
+		result, err = s.tx.ExecContext(ctx, query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded)
+		result, err = s.db.ExecContext(ctx, query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded)
 	}
 	if err != nil {
 		return false, err
@@ -157,70 +160,14 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	}
 	ts := TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason}
 	if taskID <= 0 {
-		return ts, fmt.Errorf("task_id is required")
+		return ts, errors.New("task_id is required")
 	}
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return ts, fmt.Errorf("value must not be empty")
+		return ts, errors.New("value must not be empty")
 	}
-	switch kind {
-	case "company":
-		if s.company == nil {
-			return ts, fmt.Errorf("company store is not enabled")
-		}
-		var comp *Company
-		var err error
-		if id, e := strconv.ParseInt(value, 10, 64); e == nil {
-			comp, err = s.company.GetCompany(id)
-		} else {
-			comp, err = s.company.GetCompanyByName(value)
-		}
-		if err != nil {
-			return ts, err
-		}
-		if comp == nil {
-			return ts, fmt.Errorf("company does not exist: %s (confirm with list_companies first, or create the company)", value)
-		}
-		ts.CompanyID = &comp.ID
-	case "root_domain":
-		d := DomainKey(stripHostPort(value))
-		root, _ := RootDomain(d)
-		if root == "" {
-			root = d
-		}
-		if root == "" {
-			return ts, fmt.Errorf("invalid root domain: %s", value)
-		}
-		ts.Domain = root
-	case "subdomain":
-		d := DomainKey(stripHostPort(value))
-		if d == "" {
-			return ts, fmt.Errorf("invalid subdomain: %s", value)
-		}
-		ts.Domain = d
-	case "ip", "cidr":
-		v := value
-		if !strings.Contains(v, "/") {
-			v = ipToHostCIDR(stripHostPort(v))
-			ts.Kind = "ip"
-		} else {
-			ts.Kind = "cidr"
-		}
-		if v == "" {
-			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
-		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
-			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
-		}
-		ts.Net = v
-	case "icp", "keyword":
-		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
-		if err != nil {
-			return ts, err
-		}
-		ts.Value = parsed.Value
-	default:
-		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", kind)
+	if err := s.parseTaskScopeValue(&ts, value); err != nil {
+		return ts, err
 	}
 	if source == "agent" {
 		expanded, err := s.isScopeExpansion(taskID, ts)
@@ -235,6 +182,77 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		return ts, err
 	}
 	return ts, nil
+}
+
+func (s *AssetStore) parseTaskScopeValue(ts *TaskScope, value string) error {
+	switch ts.Kind {
+	case "company":
+		companyID, err := s.scopeCompanyID(value)
+		if err != nil {
+			return err
+		}
+		ts.CompanyID = companyID
+	case "root_domain":
+		d := DomainKey(stripHostPort(value))
+		root, _ := RootDomain(d)
+		if root == "" {
+			root = d
+		}
+		if root == "" {
+			return fmt.Errorf("invalid root domain: %s", value)
+		}
+		ts.Domain = root
+	case "subdomain":
+		d := DomainKey(stripHostPort(value))
+		if d == "" {
+			return fmt.Errorf("invalid subdomain: %s", value)
+		}
+		ts.Domain = d
+	case "ip", "cidr":
+		v := value
+		if !strings.Contains(v, "/") {
+			v = ipToHostCIDR(stripHostPort(v))
+			ts.Kind = "ip"
+		} else {
+			ts.Kind = "cidr"
+		}
+		if v == "" {
+			return fmt.Errorf("invalid ip/cidr: %s", value)
+		}
+		if _, _, err := net.ParseCIDR(v); err != nil {
+			return fmt.Errorf("invalid ip/cidr: %s", value)
+		}
+		ts.Net = v
+	case "icp", "keyword":
+		parsed, err := ParseScopeInput(ScopeInput{Kind: ts.Kind, Value: value})
+		if err != nil {
+			return err
+		}
+		ts.Value = parsed.Value
+	default:
+		return fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", ts.Kind)
+	}
+	return nil
+}
+
+func (s *AssetStore) scopeCompanyID(value string) (*int64, error) {
+	if s.company == nil {
+		return nil, errors.New("company store is not enabled")
+	}
+	var comp *Company
+	var err error
+	if id, e := strconv.ParseInt(value, 10, 64); e == nil {
+		comp, err = s.company.GetCompany(id)
+	} else {
+		comp, err = s.company.GetCompanyByName(value)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if comp == nil {
+		return nil, fmt.Errorf("company does not exist: %s (confirm with list_companies first, or create the company)", value)
+	}
+	return &comp.ID, nil
 }
 
 // isScopeExpansion reports whether adding candidate widens an already-declared
@@ -265,7 +283,7 @@ func (s *AssetStore) isScopeExpansion(taskID int64, candidate TaskScope) (bool, 
 		for _, r := range declared {
 			if r.Kind == "company" && r.CompanyID != nil && *r.CompanyID > 0 {
 				var matched int
-				err := s.db.QueryRow(
+				err := s.db.QueryRowContext(context.Background(),
 					`SELECT 1 FROM company_scope WHERE company_id=$1 AND kind='domain' AND ($2 = domain OR right($2, length(domain)+1) = '.' || domain) LIMIT 1`,
 					*r.CompanyID, candidate.Domain,
 				).Scan(&matched)
@@ -313,17 +331,17 @@ func scopeRowCovers(existing, cand TaskScope) bool {
 // DeleteTaskScope removes a single scope row by id, scoped to the given task.
 // Returns whether a row was actually deleted.
 func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
-	res, err := s.db.Exec(`DELETE FROM task_scope WHERE id=$1 AND task_id=$2`, scopeID, taskID)
+	res, err := s.db.ExecContext(context.Background(), `DELETE FROM task_scope WHERE id=$1 AND task_id=$2`, scopeID, taskID)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // ListTaskScope returns all scope rows for a task.
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.db.QueryContext(context.Background(), `
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
        COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false)
 FROM task_scope ts
@@ -332,7 +350,7 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TaskScope{}
 	for rows.Next() {
 		var t TaskScope
@@ -376,7 +394,7 @@ type Coverage struct {
 	ByType      []CoverageByType `json:"by_type"`     // total/tested per asset type
 	// Coverage ledger (entries, gaps, unexamined, findings_by_class, completeness),
 	// flattened into the same document; nil when the feature is off.
-	*CoverageLedger
+	*CoverageLedger //nolint:embeddedstructfieldcheck // Preserve the public field order.
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
@@ -388,7 +406,7 @@ func (s *AssetStore) CoverageEnabled(taskID int64) (bool, error) {
 		return true, nil
 	}
 	var enabled bool
-	err := s.db.QueryRow(`SELECT COALESCE(coverage_enabled,true) FROM tasks WHERE id=$1`, taskID).Scan(&enabled)
+	err := s.db.QueryRowContext(context.Background(), `SELECT COALESCE(coverage_enabled,true) FROM tasks WHERE id=$1`, taskID).Scan(&enabled)
 	if err == sql.ErrNoRows {
 		return true, nil
 	}
@@ -442,15 +460,18 @@ tested AS (
 // task_scope + assets; expID indexes the fact anchors. Reference figure only.
 func (s *AssetStore) TaskCoverage(taskID, expID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows)
-	rows, err := s.db.Query(`WITH `+covTargetCTE+`
+	ctx := context.Background()
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `WITH `+covTargetCTE+`
 SELECT t.type, count(*) AS total,
        count(*) FILTER (WHERE t.id IN (SELECT asset_id FROM tested)) AS tested
 FROM target t GROUP BY t.type ORDER BY t.type`, taskID, expID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	for rows.Next() {
 		var bt CoverageByType
 		if err := rows.Scan(&bt.Type, &bt.Total, &bt.Tested); err != nil {
@@ -540,7 +561,8 @@ func (s *AssetStore) BuildCoverageGraph(taskID, _ int64) (*CoverageGraphData, er
 	if taskID <= 0 {
 		return g, nil
 	}
-	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
+	ctx := context.Background()
+	rows, err := s.db.QueryContext(ctx, `WITH `+contextCoverageCTE+`
 SELECT a.id, a.type, COALESCE(a.company_id,0),
        COALESCE(a.domain,''), COALESCE(a.root_domain,''), COALESCE(a.ip,''),
        COALESCE(a.url,''), COALESCE(a.port,0), COALESCE(a.service_type,''),
@@ -551,74 +573,97 @@ ORDER BY a.id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 
-	byKey := map[string]*CoverageGraphNode{}
-	rootByDomain := map[string]string{} // root domain → node key
-	subByDomain := map[string]string{}  // subdomain    → node key
-	ipByAddr := map[string]string{}     // ip literal   → node key
-	svcByHostPort := map[string]string{}
-	svcByHost := map[string]string{}
-	companyIDs := map[int64]bool{} // referenced company ids (need a node)
-
-	add := func(n CoverageGraphNode) *CoverageGraphNode {
-		if _, ok := byKey[n.Key]; ok {
-			return byKey[n.Key]
-		}
-		g.Nodes = append(g.Nodes, n)
-		p := &g.Nodes[len(g.Nodes)-1]
-		byKey[n.Key] = p
-		return p
+	b := coverageGraphBuilder{
+		graph:         g,
+		byKey:         map[string]*CoverageGraphNode{},
+		companyIDs:    map[int64]bool{},
+		rootByDomain:  map[string]string{},
+		subByDomain:   map[string]string{},
+		ipByAddr:      map[string]string{},
+		svcByHostPort: map[string]string{},
+		svcByHost:     map[string]string{},
 	}
+	if err := b.readAssets(rows); err != nil {
+		return nil, err
+	}
+	if err := b.addRootDomains(ctx, s); err != nil {
+		return nil, err
+	}
+	if err := b.addCompanies(ctx, s); err != nil {
+		return nil, err
+	}
+	b.linkParents()
+	return g, nil
+}
 
+type coverageGraphBuilder struct {
+	graph                                                         *CoverageGraphData
+	byKey                                                         map[string]*CoverageGraphNode
+	companyIDs                                                    map[int64]bool
+	rootByDomain, subByDomain, ipByAddr, svcByHostPort, svcByHost map[string]string
+}
+
+func (b *coverageGraphBuilder) add(n CoverageGraphNode) *CoverageGraphNode {
+	if _, ok := b.byKey[n.Key]; ok {
+		return b.byKey[n.Key]
+	}
+	b.graph.Nodes = append(b.graph.Nodes, n)
+	p := &b.graph.Nodes[len(b.graph.Nodes)-1]
+	b.byKey[n.Key] = p
+	return p
+}
+
+func (b *coverageGraphBuilder) readAssets(rows *sql.Rows) error {
 	for rows.Next() {
 		var n CoverageGraphNode
 		var companyID int64
 		if err := rows.Scan(&n.AssetID, &n.Kind, &companyID,
 			&n.Domain, &n.RootDomain, &n.IP, &n.URL, &n.Port, &n.ServiceType,
 			&n.AppName, &n.PageTitle, &n.StatusCode, &n.Tested); err != nil {
-			return nil, err
+			return err
 		}
 		n.Key = assetKey(n.AssetID)
 		n.CompanyID = companyID
 		n.InScope = true
 		n.Label = coverageNodeLabel(&n)
-		p := add(n)
+		p := b.add(n)
 		switch n.Kind {
 		case "root_domain":
 			if n.Domain != "" {
-				rootByDomain[n.Domain] = p.Key
+				b.rootByDomain[n.Domain] = p.Key
 			}
 		case "subdomain":
 			if n.Domain != "" {
-				subByDomain[n.Domain] = p.Key
+				b.subByDomain[n.Domain] = p.Key
 			}
 		case "ip":
 			if n.IP != "" {
-				ipByAddr[n.IP] = p.Key
+				b.ipByAddr[n.IP] = p.Key
 			}
 		case "service":
 			host, port := hostPortOf(p)
 			if host != "" {
-				svcByHost[host] = p.Key
-				svcByHostPort[host+"|"+strconv.Itoa(port)] = p.Key
+				b.svcByHost[host] = p.Key
+				b.svcByHostPort[host+"|"+strconv.Itoa(port)] = p.Key
 			}
 		}
 		if companyID > 0 {
-			companyIDs[companyID] = true
+			b.companyIDs[companyID] = true
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
+func (b *coverageGraphBuilder) addRootDomains(ctx context.Context, s *AssetStore) error {
 	// Connector root domains: any subdomain whose root domain is not itself an
 	// in-scope node. Pull the real asset row if one exists (so the drawer shows
 	// real detail), else synthesize a bare "r:<domain>" placeholder. Both gray.
 	missingRoots := map[string]bool{}
-	for _, n := range g.Nodes {
+	for _, n := range b.graph.Nodes {
 		if n.Kind == "subdomain" && n.RootDomain != "" {
-			if _, ok := rootByDomain[n.RootDomain]; !ok {
+			if _, ok := b.rootByDomain[n.RootDomain]; !ok {
 				missingRoots[n.RootDomain] = true
 			}
 		}
@@ -632,26 +677,26 @@ ORDER BY a.id`, taskID)
 	type rootRow struct{ id, companyID int64 }
 	rootRows := map[string]rootRow{}
 	if len(roots) > 0 {
-		rrows, err := s.db.Query(`SELECT domain, id, COALESCE(company_id,0) FROM assets
+		rrows, err := s.db.QueryContext(ctx, `SELECT domain, id, COALESCE(company_id,0) FROM assets
 WHERE type='root_domain' AND domain=ANY($1::text[]) ORDER BY id`, roots)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for rrows.Next() {
 			var domain string
 			var r rootRow
 			if err := rrows.Scan(&domain, &r.id, &r.companyID); err != nil {
-				rrows.Close()
-				return nil, err
+				closeRows(rrows)
+				return err
 			}
 			if _, ok := rootRows[domain]; !ok {
 				rootRows[domain] = r
 			}
 		}
 		err = rrows.Err()
-		rrows.Close()
+		closeRows(rrows)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, root := range roots {
@@ -660,86 +705,87 @@ WHERE type='root_domain' AND domain=ANY($1::text[]) ORDER BY id`, roots)
 			node = CoverageGraphNode{Key: assetKey(r.id), Kind: "root_domain", AssetID: r.id,
 				CompanyID: r.companyID, Domain: root, Label: root}
 			if r.companyID > 0 {
-				companyIDs[r.companyID] = true
+				b.companyIDs[r.companyID] = true
 			}
 		} else {
 			node = CoverageGraphNode{Key: "r:" + root, Kind: "root_domain", Domain: root, Label: root}
 		}
-		add(node)
-		rootByDomain[root] = node.Key
+		b.add(node)
+		b.rootByDomain[root] = node.Key
 	}
+	return nil
+}
 
+func (b *coverageGraphBuilder) addCompanies(ctx context.Context, s *AssetStore) error {
 	// Company nodes for every referenced company id — always gray context. One
 	// query for all of them; an id with no company row gets no node.
-	ids := make([]int64, 0, len(companyIDs))
-	for id := range companyIDs {
-		if _, ok := byKey[companyKey(id)]; !ok {
+	ids := make([]int64, 0, len(b.companyIDs))
+	for id := range b.companyIDs {
+		if _, ok := b.byKey[companyKey(id)]; !ok {
 			ids = append(ids, id)
 		}
 	}
-	if len(ids) > 0 {
-		crows, err := s.db.Query(`SELECT id, name FROM companies WHERE id=ANY($1::bigint[]) ORDER BY id`, ids)
-		if err != nil {
-			return nil, err
-		}
-		for crows.Next() {
-			var id int64
-			var name string
-			if err := crows.Scan(&id, &name); err != nil {
-				crows.Close()
-				return nil, err
-			}
-			add(CoverageGraphNode{Key: companyKey(id), Kind: "company", CompanyID: id,
-				Label: name, AssetID: 0})
-		}
-		err = crows.Err()
-		crows.Close()
-		if err != nil {
-			return nil, err
-		}
+	if len(ids) == 0 {
+		return nil
 	}
+	crows, err := s.db.QueryContext(ctx, `SELECT id, name FROM companies WHERE id=ANY($1::bigint[]) ORDER BY id`, ids)
+	if err != nil {
+		return err
+	}
+	defer closeRows(crows)
+	for crows.Next() {
+		var id int64
+		var name string
+		if err := crows.Scan(&id, &name); err != nil {
+			return err
+		}
+		b.add(CoverageGraphNode{Key: companyKey(id), Kind: "company", CompanyID: id,
+			Label: name, AssetID: 0})
+	}
+	return crows.Err()
+}
 
+func (b *coverageGraphBuilder) linkParents() {
 	// Derived containment edges (only when the parent node exists).
 	link := func(childKey, parentKey string) {
 		if parentKey == "" || parentKey == childKey {
 			return
 		}
-		if _, ok := byKey[parentKey]; !ok {
+		if _, ok := b.byKey[parentKey]; !ok {
 			return
 		}
-		g.Edges = append(g.Edges, CoverageGraphEdge{Src: childKey, Dst: parentKey})
+		b.graph.Edges = append(b.graph.Edges, CoverageGraphEdge{Src: childKey, Dst: parentKey})
 	}
 	firstOf := func(keys ...string) string {
 		for _, k := range keys {
 			if k != "" {
-				if _, ok := byKey[k]; ok {
+				if _, ok := b.byKey[k]; ok {
 					return k
 				}
 			}
 		}
 		return ""
 	}
-	for i := range g.Nodes {
-		n := &g.Nodes[i]
+	for i := range b.graph.Nodes {
+		n := &b.graph.Nodes[i]
 		switch n.Kind {
 		case "subdomain":
-			link(n.Key, rootByDomain[n.RootDomain])
+			link(n.Key, b.rootByDomain[n.RootDomain])
 		case "root_domain", "app", "ip":
 			if n.CompanyID > 0 {
 				link(n.Key, companyKey(n.CompanyID))
 			}
 		case "service":
-			link(n.Key, firstOf(subByDomain[n.Domain], ipByAddr[n.IP], rootByDomain[n.RootDomain]))
+			link(n.Key, firstOf(b.subByDomain[n.Domain], b.ipByAddr[n.IP], b.rootByDomain[n.RootDomain]))
 		case "endpoint":
 			host, port := hostPortOf(n)
 			parent := firstOf(
-				svcByHostPort[host+"|"+strconv.Itoa(port)], svcByHost[host],
-				subByDomain[host], subByDomain[n.Domain], ipByAddr[host], ipByAddr[n.IP],
-				rootByDomain[n.RootDomain])
+				b.svcByHostPort[host+"|"+strconv.Itoa(port)], b.svcByHost[host],
+				b.subByDomain[host], b.subByDomain[n.Domain], b.ipByAddr[host], b.ipByAddr[n.IP],
+				b.rootByDomain[n.RootDomain])
 			link(n.Key, parent)
 		}
 	}
-	return g, nil
 }
 
 // coverageNodeLabel picks the human label for a coverage-graph node.
@@ -778,19 +824,22 @@ func (s *AssetStore) ListUntestedAssets(taskID, expID int64, typ string, limit, 
 		args = append(args, typ)
 	}
 	var total int
-	_ = s.db.QueryRow(`WITH `+covTargetCTE+`
-SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total)
+	ctx := context.Background()
+	if err := s.db.QueryRowContext(ctx, `WITH `+covTargetCTE+`
+	SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	pageArgs := append(append([]any{}, args...), limit, offset)
 	limPos := strconv.Itoa(len(args) + 1)
 	offPos := strconv.Itoa(len(args) + 2)
-	rows, err := s.db.Query(`WITH `+covTargetCTE+`
+	rows, err := s.db.QueryContext(ctx, `WITH `+covTargetCTE+`
 SELECT t.id, t.type, t.label FROM target t
 WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter+`
 ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 	if err != nil {
 		return nil, total, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []CoverageAsset{}
 	for rows.Next() {
 		var a CoverageAsset

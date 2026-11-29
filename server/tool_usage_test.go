@@ -18,8 +18,8 @@ type recordingToolUsage struct {
 }
 
 func (r *recordingToolUsage) InsertToolUsage(row *db.ToolUsage) error {
-	copy := *row
-	r.rows = append(r.rows, &copy)
+	cloned := *row
+	r.rows = append(r.rows, &cloned)
 	return r.err
 }
 

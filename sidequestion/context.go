@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -34,6 +35,7 @@ type ContextInfo struct {
 	OverflowRetried      bool   `json:"overflow_retried,omitempty"`
 }
 
+// Replay holds the saved memory and its persistence callbacks.
 // Load returns ascending completed exchanges after the cursor, in bounded
 // pages, restricted to ordinals before this request. Save must reject writes
 // after a clear/delete/cancel using the admitted request's generation.
@@ -214,13 +216,13 @@ func (b *contextBuilder) compactSnapshot(ctx context.Context, base []llm.Message
 	b.progress("compressing_snapshot")
 	groups := messageGroups(base)
 	start, used := len(base), 0
-	for i := len(groups) - 1; i >= 0; i-- {
-		cost := EstimateInputTokens(llm.CompletionRequest{Messages: groups[i]})
+	for _, group := range slices.Backward(groups) {
+		cost := EstimateInputTokens(llm.CompletionRequest{Messages: group})
 		if used+cost > keepTokens {
 			break
 		}
 		used += cost
-		start -= len(groups[i])
+		start -= len(group)
 	}
 	// A provider-reported overflow must change the actual request even when
 	// our estimate considers all messages small enough to retain.
@@ -263,18 +265,7 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 		limit /= 2
 	}
 	b.info.InputBudget, b.info.OutputTokens = limit, req.MaxTokens
-	// Reserve a bounded history allowance, so long side conversations cannot
-	// crowd all primary evidence out. Both count and token limits are enforced.
-	historyLimit := min(16000, max(0, limit/4))
-	count, cost := 0, 0
-	for i := len(b.recent) - 1; i >= 0; i-- {
-		cost += EstimateInputTokens(llm.CompletionRequest{Messages: exchangeMessages(b.recent[i])})
-		if cost > historyLimit {
-			count = i + 1
-			break
-		}
-	}
-	if err := b.foldHistory(ctx, count); err != nil {
+	if err := b.foldHistoryToBudget(ctx, limit); err != nil {
 		return req, err
 	}
 	for {
@@ -292,12 +283,34 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 			return req, err
 		}
 	}
+	return b.prepareCompactRequest(ctx, req, snapshot, base, question, limit, force)
+}
+
+func (b *contextBuilder) foldHistoryToBudget(ctx context.Context, limit int) error {
+	// Reserve a bounded history allowance, so long side conversations cannot
+	// crowd all primary evidence out. Both count and token limits are enforced.
+	historyLimit := min(16000, max(0, limit/4))
+	count, cost := 0, 0
+	for i, v := range slices.Backward(b.recent) {
+		cost += EstimateInputTokens(llm.CompletionRequest{Messages: exchangeMessages(v)})
+		if cost > historyLimit {
+			count = i + 1
+			break
+		}
+	}
+	return b.foldHistory(ctx, count)
+}
+
+func (b *contextBuilder) prepareCompactRequest(ctx context.Context, req llm.CompletionRequest, snapshot Snapshot, base []llm.Message, question string, limit int, force bool) (llm.CompletionRequest, error) {
 	static := assemble(req, nil, b.memory.History, b.recent, question)
 	available := limit - EstimateInputTokens(static) - 2400
 	if available < 0 {
 		return req, ErrContextBudget
 	}
-	data, _ := json.Marshal(snapshot)
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return req, fmt.Errorf("encode side question snapshot: %w", err)
+	}
 	hash := sha256.Sum256(data)
 	keepTokens := min(8000, available/2)
 	if force {
@@ -340,19 +353,19 @@ func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, que
 	b := &contextBuilder{service: s, replay: replay, memory: replay.Memory, window: window, onUpdate: update}
 	defer func() { info = b.info; out.Usage.Add(b.usage) }()
 	b.progress("preparing")
-	if err = b.loadHistory(ctx); err != nil {
-		return
+	if err := b.loadHistory(ctx); err != nil {
+		return out, info, err
 	}
 	previousSize := 0
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		var req llm.CompletionRequest
 		req, err = b.prepare(ctx, snapshot, question, options, attempt > 0)
 		if err != nil {
-			return
+			return out, info, err
 		}
 		if attempt > 0 && EstimateInputTokens(req) >= previousSize {
 			err = errors.New("side question compression could not further reduce the context; retries stopped")
-			return
+			return out, info, err
 		}
 		previousSize = EstimateInputTokens(req)
 		b.progress("answering")
@@ -363,12 +376,12 @@ func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, que
 			}
 		})
 		if attempt > 0 || out.Text != "" || out.ToolUse || !isContextOverflow(err) || ctx.Err() != nil {
-			return
+			return out, info, err
 		}
 		b.usage.Add(out.Usage)
 		out = Answer{}
 		b.info.OverflowRetried = true
 		b.progress("retrying")
 	}
-	return
+	return out, info, err
 }

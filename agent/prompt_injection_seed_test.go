@@ -1,7 +1,9 @@
 package agent
 
-import "strings"
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The #49 block is a code-owned tail now, not part of any editable seed body.
 func TestPromptSeedsDoNotCarryInjectionBlock(t *testing.T) {
@@ -23,7 +25,7 @@ func TestInjectionTailSurvivesPromptOverride(t *testing.T) {
 	SetPromptOverride(func(string) (string, bool) { return "BARE BODY", true })
 
 	content := map[string]string{
-		"worker":    workerSystem("", "", "/data", "/run"),
+		"worker":    workerSystem("", "", "/run"),
 		"mainagent": mainAgentSystem("goal", "/data", "/work"),
 		"auto":      chatSystem("auto", "/data", "/work"),
 		"pentest":   chatSystem("pentest", "/data", "/work"),
@@ -69,7 +71,7 @@ func TestInjectionTailNotDuplicated(t *testing.T) {
 
 	render := func() map[string]string {
 		return map[string]string{
-			"worker":    workerSystem("", "", "/data", "/run"),
+			"worker":    workerSystem("", "", "/run"),
 			"mainagent": mainAgentSystem("goal", "/data", "/work"),
 			"auto":      chatSystem("auto", "/data", "/work"),
 			"pentest":   chatSystem("pentest", "/data", "/work"),

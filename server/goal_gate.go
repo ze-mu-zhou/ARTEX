@@ -17,9 +17,9 @@ var (
 
 	goalTargetlessRE = regexp.MustCompile(`\[targetless\]`)
 	goalURLRE        = regexp.MustCompile(`(?i)\bhttps?://\S+`)
-	goalDomainRE     = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]{1,61}\.[a-z]{2,}(:[0-9]+)?(/\S*)?\b`)
+	goalDomainRE     = regexp.MustCompile(`(?i)\b[a-z0-9][a-z0-9-]{1,61}\.[a-z]{2,}(:\d+)?(/\S*)?\b`)
 	goalIPv4RE       = regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?\b`)
-	goalLocalhostRE  = regexp.MustCompile(`(?i)\blocalhost:[0-9]+\b`)
+	goalLocalhostRE  = regexp.MustCompile(`(?i)\blocalhost:\d+\b`)
 	goalPathRE       = regexp.MustCompile(`(?i)(^|\s)/[a-z0-9_-]+(/[a-z0-9_.-]+)+`)
 )
 

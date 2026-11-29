@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -80,12 +81,7 @@ func isGoRunDir(dir string) bool {
 			return true
 		}
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(dir), "/") {
-		if seg == "go-build" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(strings.Split(filepath.ToSlash(dir), "/"), "go-build")
 }
 
 // Path returns the config file path. Resolution order:
@@ -118,7 +114,7 @@ func Path() string {
 // is an error: ignoring it would run with defaults the operator did not choose.
 func Load() (Config, error) {
 	path := Path()
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // The operator can select any config file through ARTEX_CONFIG.
 	if errors.Is(err, fs.ErrNotExist) {
 		return Config{}, nil
 	}
@@ -127,6 +123,7 @@ func Load() (Config, error) {
 	}
 	var disk struct {
 		Config
+
 		LegacyTaskUserAgents json.RawMessage `json:"assessment_identification"`
 	}
 	if err := json.Unmarshal(b, &disk); err != nil {
@@ -158,7 +155,9 @@ func SkillDir() (string, error) {
 			d = filepath.Join(BaseDir(), "skills")
 		}
 	}
-	_ = os.MkdirAll(d, 0o755)
+	if err := os.MkdirAll(d, 0o750); err != nil { //nolint:gosec // The operator selects the skill root through ARTEX_SKILL_DIR or config.
+		return "", fmt.Errorf("create skill directory: %w", err)
+	}
 	return d, nil
 }
 

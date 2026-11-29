@@ -168,7 +168,11 @@ func compileRule(r Rule) (*compiledRule, error) {
 		c.reqBody = c.bodyRe != nil
 		c.respBody = c.respBodyRe != nil || bodyAction
 	}
-	c.snapshot = ruleSnapshot(r)
+	snapshot, err := ruleSnapshot(r)
+	if err != nil {
+		return nil, fmt.Errorf("encode rule audit snapshot: %w", err)
+	}
+	c.snapshot = snapshot
 	return c, nil
 }
 
@@ -195,31 +199,31 @@ func actionClass(typ string) int {
 	return classStatus
 }
 
-func (c *compiledRule) compileMatchers(m Matchers) (err error) {
-	if c.phase == PhaseRequest && (len(m.Status) > 0 || len(m.RespHeaders) > 0 || m.RespBodyRegex != "") {
+func (r *compiledRule) compileMatchers(m Matchers) (err error) {
+	if r.phase == PhaseRequest && (len(m.Status) > 0 || len(m.RespHeaders) > 0 || m.RespBodyRegex != "") {
 		return errors.New("status, resp_headers and resp_body_regex are response-phase matchers")
 	}
 	if len(m.Methods) > 0 {
-		c.methods = map[string]bool{}
+		r.methods = map[string]bool{}
 		for _, method := range m.Methods {
 			if !validToken(method) {
 				return errors.New("methods: invalid method")
 			}
-			c.methods[strings.ToUpper(method)] = true
+			r.methods[strings.ToUpper(method)] = true
 		}
 	}
 	if m.Host != "" {
-		if c.host, c.hostGlob, err = compileHost(m.Host); err != nil {
+		if r.host, r.hostGlob, err = compileHost(m.Host); err != nil {
 			return err
 		}
 	}
-	if c.urlRe, err = compilePattern("url_regex", m.URLRegex); err != nil {
+	if r.urlRe, _, err = compilePattern("url_regex", m.URLRegex); err != nil {
 		return err
 	}
-	if c.headers, err = compileHeaderMatchers("headers", m.Headers); err != nil {
+	if r.headers, err = compileHeaderMatchers("headers", m.Headers); err != nil {
 		return err
 	}
-	if c.bodyRe, err = compilePattern("body_regex", m.BodyRegex); err != nil {
+	if r.bodyRe, _, err = compilePattern("body_regex", m.BodyRegex); err != nil {
 		return err
 	}
 	for _, s := range m.Status {
@@ -227,12 +231,12 @@ func (c *compiledRule) compileMatchers(m Matchers) (err error) {
 		if !ok {
 			return fmt.Errorf("status: %q is neither a code (404) nor a class (4xx)", s)
 		}
-		c.status = append(c.status, sr)
+		r.status = append(r.status, sr)
 	}
-	if c.respHeaders, err = compileHeaderMatchers("resp_headers", m.RespHeaders); err != nil {
+	if r.respHeaders, err = compileHeaderMatchers("resp_headers", m.RespHeaders); err != nil {
 		return err
 	}
-	c.respBodyRe, err = compilePattern("resp_body_regex", m.RespBodyRegex)
+	r.respBodyRe, _, err = compilePattern("resp_body_regex", m.RespBodyRegex)
 	return err
 }
 
@@ -253,18 +257,18 @@ func compileHost(h string) (host string, glob bool, err error) {
 	return h, glob, nil
 }
 
-func compilePattern(field, expr string) (*regexp.Regexp, error) {
+func compilePattern(field, expr string) (pattern *regexp.Regexp, present bool, err error) {
 	if expr == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	if len(expr) > MaxPatternSize {
-		return nil, fmt.Errorf("%s: pattern longer than %d bytes", field, MaxPatternSize)
+		return nil, false, fmt.Errorf("%s: pattern longer than %d bytes", field, MaxPatternSize)
 	}
 	re, err := regexp.Compile(expr)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", field, err)
+		return nil, false, fmt.Errorf("%s: %w", field, err)
 	}
-	return re, nil
+	return re, true, nil
 }
 
 func compileHeaderMatchers(field string, in []HeaderMatcher) ([]headerMatcher, error) {
@@ -273,7 +277,7 @@ func compileHeaderMatchers(field string, in []HeaderMatcher) ([]headerMatcher, e
 		if !validToken(h.Name) {
 			return nil, fmt.Errorf("%s: invalid header name", field)
 		}
-		re, err := compilePattern(field, h.ValueRegex)
+		re, _, err := compilePattern(field, h.ValueRegex)
 		if err != nil {
 			return nil, err
 		}
@@ -354,10 +358,14 @@ func compileAction(phase Phase, a Action) (compiledAction, error) {
 }
 
 func requiredPattern(expr string) (*regexp.Regexp, error) {
-	if expr == "" {
+	re, present, err := compilePattern("regex", expr)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
 		return nil, errors.New("regex cannot be empty")
 	}
-	return compilePattern("regex", expr)
+	return re, nil
 }
 
 // headerTarget refuses the headers a rule must not write: the framing and
@@ -389,7 +397,7 @@ func validToken(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
@@ -414,5 +422,5 @@ func parsePathQuery(s string) (*url.URL, bool) {
 // bodyAllowedForStatus is net/http's unexported rule: 1xx, 204 and 304
 // responses carry no body.
 func bodyAllowedForStatus(status int) bool {
-	return !(status >= 100 && status <= 199) && status != 204 && status != 304
+	return (status < 100 || status > 199) && status != 204 && status != 304
 }

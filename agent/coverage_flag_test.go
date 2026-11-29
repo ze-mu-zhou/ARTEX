@@ -67,7 +67,7 @@ func TestCoverageReadFailureKeepsToolsAndWritesAutoScope(t *testing.T) {
 	}
 	offWorker := NewToolSet(nil, "worker-off")
 	offWorker.SetCoverageEnabled(false)
-	if hasTool(offWorker, "record_coverage") {
+	if hasCoverageTool(offWorker) {
 		t.Fatal("record_coverage stayed available to a worker with coverage off")
 	}
 	offPlanner := NewToolSet(nil, "planner-off")
@@ -78,7 +78,7 @@ func TestCoverageReadFailureKeepsToolsAndWritesAutoScope(t *testing.T) {
 	outage := coverageOn(broken.Assets(), task.ID)
 	outWorker := NewToolSet(nil, "worker-outage")
 	outWorker.SetCoverageEnabled(outage)
-	if !hasTool(outWorker, "record_coverage") {
+	if !hasCoverageTool(outWorker) {
 		t.Fatal("record_coverage dropped from the worker when the coverage read failed")
 	}
 	outPlanner := NewToolSet(nil, "planner-outage")

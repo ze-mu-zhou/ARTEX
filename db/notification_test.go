@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -25,14 +26,14 @@ func notifyTestDB(t *testing.T) *DB {
 }
 
 // newTestChannel creates a channel, automatically deleted when the test ends.
-func newTestChannel(t *testing.T, d *DB, kind, mode string, filter string) *NotificationChannel {
+func newTestChannel(t *testing.T, d *DB, mode, filter string) *NotificationChannel {
 	t.Helper()
 	if filter == "" {
 		filter = `{}`
 	}
 	ch := &NotificationChannel{
 		Name:       "test-channel-" + t.Name(),
-		Kind:       kind,
+		Kind:       notify.KindDingTalk,
 		Mode:       mode,
 		Config:     json.RawMessage(`{"webhook":"https://example.com/hook"}`),
 		Filter:     json.RawMessage(filter),
@@ -48,11 +49,11 @@ func newTestChannel(t *testing.T, d *DB, kind, mode string, filter string) *Noti
 }
 
 // addTestEvent writes one event directly (no finding), for testing fan-out and delivery.
-func addTestEvent(t *testing.T, d *DB, kind string, findingID int64, snap notify.Snapshot) int64 {
+func addTestEvent(t *testing.T, d *DB, findingID int64, snap notify.Snapshot) int64 {
 	t.Helper()
-	snap.Kind = kind
+	snap.Kind = notify.EventFindingCreated
 	snap.FindingID = findingID
-	id, err := d.AddNotificationEvent(context.Background(), kind, findingID, snap)
+	id, err := d.AddNotificationEvent(context.Background(), snap.Kind, findingID, snap)
 	if err != nil {
 		t.Fatalf("failed to write event: %v", err)
 	}
@@ -122,7 +123,7 @@ func TestRecordNotificationEventTxUnwindsOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback() //nolint:errcheck // undoes the temporary constraint; see the function comment
+	defer tx.Rollback()
 
 	// NOT VALID: constrains only rows written afterwards, without validating historical
 	// events already in the database (otherwise violating existing rows would block the constraint).
@@ -154,13 +155,13 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 
-	all := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	onlyCritical := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"min_severity":"critical"}`)
-	sqlOnly := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["SQL"]}`)
+	all := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	onlyCritical := newTestChannel(t, d, NotifyModeRealtime, `{"min_severity":"critical"}`)
+	sqlOnly := newTestChannel(t, d, NotifyModeRealtime, `{"vulnclass_include":["SQL"]}`)
 
-	highSQL := addTestEvent(t, d, notify.EventFindingCreated, 1001, notify.Snapshot{Severity: "high", VulnClass: "SQL injection"})
-	lowXSS := addTestEvent(t, d, notify.EventFindingCreated, 1002, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
-	criticalXSS := addTestEvent(t, d, notify.EventFindingCreated, 1003, notify.Snapshot{Severity: "critical", VulnClass: "XSS"})
+	highSQL := addTestEvent(t, d, 1001, notify.Snapshot{Severity: "high", VulnClass: "SQL injection"})
+	lowXSS := addTestEvent(t, d, 1002, notify.Snapshot{Severity: "low", VulnClass: "XSS"})
+	criticalXSS := addTestEvent(t, d, 1003, notify.Snapshot{Severity: "critical", VulnClass: "XSS"})
 
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatalf("fan-out failed: %v", err)
@@ -208,10 +209,10 @@ func TestFanOutRoutesEventsByFilter(t *testing.T) {
 func TestFanOutMarksEventsWithNoMatchingChannel(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	pick := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{"vulnclass_include":["never-matching-class"]}`)
+	pick := newTestChannel(t, d, NotifyModeRealtime, `{"vulnclass_include":["never-matching-class"]}`)
 	_ = pick
 
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 2001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
+	ev := addTestEvent(t, d, 2001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	_, deliveries, err := d.FanOutPendingEvents(ctx, 100)
 	if err != nil {
 		t.Fatal(err)
@@ -232,10 +233,10 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 
-	realtime := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	realtime := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	digest := newTestChannel(t, d, NotifyModeDigest, `{}`)
 
-	addTestEvent(t, d, notify.EventFindingCreated, 3001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
+	addTestEvent(t, d, 3001, notify.Snapshot{Severity: "high", VulnClass: "XSS"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -285,8 +286,8 @@ func TestClaimRealtimeDeliveriesHonorsLeaseAndMode(t *testing.T) {
 func TestClaimExpiredLeaseRecovers(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 4001, notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	addTestEvent(t, d, 4001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -313,8 +314,8 @@ func TestClaimExpiredLeaseRecovers(t *testing.T) {
 func TestClaimSkipsDisabledChannel(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 5001, notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	addTestEvent(t, d, 5001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -341,9 +342,9 @@ func TestClaimSkipsDisabledChannel(t *testing.T) {
 func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
-	for i := 0; i < 3; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(6000+i), notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeDigest, `{}`)
+	for i := range 3 {
+		addTestEvent(t, d, int64(6000+i), notify.Snapshot{Severity: "high"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -421,8 +422,8 @@ func TestDigestBatchDueAndStableBatchID(t *testing.T) {
 func TestDeliveryStateTransitions(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 7001, notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	addTestEvent(t, d, 7001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -482,9 +483,9 @@ func TestDeliveryStateTransitions(t *testing.T) {
 func TestListNotificationDeliveriesPagingAndFilter(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	for i := 0; i < 5; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(8000+i), notify.Snapshot{Severity: "high", Name: "paging test"})
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	for i := range 5 {
+		addTestEvent(t, d, int64(8000+i), notify.Snapshot{Severity: "high", Name: "paging test"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
@@ -614,7 +615,6 @@ func TestSetFindingStatusWithNotifyOnlyEmitsOnRealChange(t *testing.T) {
 // reported, not fatal, and a second call is a no-op that emits no event.
 func TestSetFindingStatusesWithNotify(t *testing.T) {
 	d := notifyTestDB(t)
-	ctx := context.Background()
 
 	tk, err := d.CreateTask("bulk status test", "goal", nil, 0, 0)
 	if err != nil {
@@ -623,7 +623,7 @@ func TestSetFindingStatusesWithNotify(t *testing.T) {
 	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
 	es := d.Exploration(tk.ExplorationID)
 	record := func(name string) int64 {
-		fi, err := es.RecordFinding(ctx, RecordFindingInput{
+		fi, err := es.RecordFinding(t.Context(), RecordFindingInput{
 			TaskID: tk.ID, Worker: "test", VulnClass: "XSS", Name: name,
 			Severity: "medium", Summary: "summary",
 		})
@@ -639,7 +639,7 @@ func TestSetFindingStatusesWithNotify(t *testing.T) {
 	first, second := record("bulk one"), record("bulk two")
 	const missingID = int64(999999999)
 
-	results, err := d.SetFindingStatusesWithNotify(ctx, []int64{first, second, missingID}, FindingConfirmed)
+	results, err := d.SetFindingStatusesWithNotify(t.Context(), []int64{first, second, missingID}, FindingConfirmed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestSetFindingStatusesWithNotify(t *testing.T) {
 	}
 
 	// Same status again: no change, so no push.
-	again, err := d.SetFindingStatusesWithNotify(ctx, []int64{first}, FindingConfirmed)
+	again, err := d.SetFindingStatusesWithNotify(t.Context(), []int64{first}, FindingConfirmed)
 	if err != nil || len(again) != 1 {
 		t.Fatalf("second batch: %v %v", again, err)
 	}
@@ -679,8 +679,8 @@ func TestSetFindingStatusesWithNotify(t *testing.T) {
 func TestNotificationStatsSnapshot(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	addTestEvent(t, d, notify.EventFindingCreated, 9001, notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	addTestEvent(t, d, 9001, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -763,10 +763,10 @@ func TestNotificationChannelCRUDRoundTrip(t *testing.T) {
 	if err := d.DeleteNotificationChannel(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.NotificationChannelByID(ctx, id); err != ErrNotificationChannelNotFound {
+	if _, err := d.NotificationChannelByID(ctx, id); !errors.Is(err, ErrNotificationChannelNotFound) {
 		t.Fatalf("want ErrNotificationChannelNotFound, got %v", err)
 	}
-	if err := d.DeleteNotificationChannel(ctx, id); err != ErrNotificationChannelNotFound {
+	if err := d.DeleteNotificationChannel(ctx, id); !errors.Is(err, ErrNotificationChannelNotFound) {
 		t.Fatalf("repeated delete should report not found, got %v", err)
 	}
 }
@@ -824,8 +824,8 @@ func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
 func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeRealtime, `{}`)
+	ev := addTestEvent(t, d, 9101, notify.Snapshot{Severity: "high"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -861,9 +861,9 @@ func TestDeleteChannelCascadesDeliveries(t *testing.T) {
 func TestClaimDigestBatchHonorsCallerLimit(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
-	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
-	for i := 0; i < 10; i++ {
-		addTestEvent(t, d, notify.EventFindingCreated, int64(7000+i), notify.Snapshot{Severity: "high"})
+	ch := newTestChannel(t, d, NotifyModeDigest, `{}`)
+	for i := range 10 {
+		addTestEvent(t, d, int64(7000+i), notify.Snapshot{Severity: "high"})
 	}
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"time"
 )
@@ -20,7 +21,7 @@ type ConvTokenSummary struct {
 // ConversationTokenSummaries returns one row per conversation with its summed
 // result-row token usage (0 for conversations with no completed run yet).
 func (d *DB) ConversationTokenSummaries() ([]ConvTokenSummary, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT c.llm_profile_id, c.created_at::text,
        COALESCE(sum(ca.input_tokens),0), COALESCE(sum(ca.output_tokens),0),
        COALESCE(sum(ca.cache_read_tokens),0), COALESCE(sum(ca.cache_write_tokens),0)
@@ -30,7 +31,7 @@ GROUP BY c.id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []ConvTokenSummary{}
 	for rows.Next() {
 		var s ConvTokenSummary
@@ -72,7 +73,7 @@ type ConversationPatch struct {
 
 const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, target_gate`
 
-func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
+func scanConv(row rowScanner) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
 	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.TargetGate)
@@ -92,16 +93,17 @@ func (d *DB) CreateConversation(agentKey, title string, llmProfileID *int64) (*C
 // CreateConversationGated is CreateConversation with the target-gate opt-in set
 // at creation.
 func (d *DB) CreateConversationGated(agentKey, title string, llmProfileID *int64, targetGate bool) (*Conversation, error) {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	// Insert the child without a profile first. The new row is exclusively owned
 	// by this transaction before it takes a profile lock, matching DeleteProfile's
 	// child-row -> profile-row protocol.
-	c, err := scanConv(tx.QueryRow(`
+	c, err := scanConv(tx.QueryRowContext(ctx, `
 INSERT INTO conversations(agent_key, title, llm_profile_id, target_gate) VALUES ($1, $2, NULL, $3)
 RETURNING `+convCols, agentKey, title, targetGate))
 	if err != nil {
@@ -111,7 +113,7 @@ RETURNING `+convCols, agentKey, title, targetGate))
 		return nil, err
 	}
 	if llmProfileID != nil {
-		c, err = scanConv(tx.QueryRow(`UPDATE conversations SET llm_profile_id=$2
+		c, err = scanConv(tx.QueryRowContext(ctx, `UPDATE conversations SET llm_profile_id=$2
 WHERE id=$1 RETURNING `+convCols, c.ID, llmProfileID))
 		if err != nil {
 			return nil, err
@@ -125,37 +127,19 @@ WHERE id=$1 RETURNING `+convCols, c.ID, llmProfileID))
 
 // UpdateConversationProfile sets (or clears) the LLM profile override for a conversation.
 func (d *DB) UpdateConversationProfile(id int64, llmProfileID *int64) error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var lockedID int64
-	if err := tx.QueryRow(`SELECT id FROM conversations WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
-		if err == sql.ErrNoRows {
-			// Preserve the previous UPDATE semantics: an unknown id is a no-op.
-			return tx.Commit()
-		}
-		return err
-	}
-	if err := lockLLMProfileForReference(tx, llmProfileID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE conversations SET llm_profile_id=$2 WHERE id=$1`, id, llmProfileID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return d.updateLLMProfileReference(id, llmProfileID,
+		`SELECT id FROM conversations WHERE id=$1 FOR UPDATE`,
+		`UPDATE conversations SET llm_profile_id=$2 WHERE id=$1`)
 }
 
 // ListConversations returns all threads, most-recently-updated first.
 func (d *DB) ListConversations() ([]*Conversation, error) {
-	rows, err := d.Query(`SELECT ` + convCols + ` FROM conversations
+	rows, err := d.QueryContext(context.Background(), `SELECT `+convCols+` FROM conversations
 ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*Conversation{}
 	for rows.Next() {
 		c, err := scanConv(rows)
@@ -169,12 +153,9 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DES
 
 // GetConversation returns one thread (nil, nil if absent).
 func (d *DB) GetConversation(id int64) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+	c, err := scanConv(d.QueryRowContext(context.Background(), `SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
 	if err != nil {
-		return nil, err
+		return optionalRow[Conversation](nil, err)
 	}
 	return &c, nil
 }
@@ -182,7 +163,7 @@ func (d *DB) GetConversation(id int64) (*Conversation, error) {
 // UpdateConversation applies a partial title/pin/target-gate mutation and returns the updated
 // row. Pinning an already-pinned conversation preserves its original pin order.
 func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversation, error) {
-	c, err := scanConv(d.QueryRow(`UPDATE conversations SET
+	c, err := scanConv(d.QueryRowContext(context.Background(), `UPDATE conversations SET
 	title = CASE WHEN $2::boolean THEN $3 ELSE title END,
 	pinned_at = CASE
 		WHEN $4::boolean IS NULL THEN pinned_at
@@ -192,11 +173,8 @@ func (d *DB) UpdateConversation(id int64, patch ConversationPatch) (*Conversatio
 	target_gate = CASE WHEN $5::boolean THEN $6 ELSE target_gate END
 WHERE id=$1
 RETURNING `+convCols, id, patch.Title != nil, patch.Title, patch.Pinned, patch.TargetGate != nil, patch.TargetGate))
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[Conversation](nil, err)
 	}
 	return &c, nil
 }
@@ -210,7 +188,7 @@ func (d *DB) RenameConversation(id int64, title string) error {
 
 // TouchConversation bumps updated_at so the thread floats to the top of the list.
 func (d *DB) TouchConversation(id int64) error {
-	_, err := d.Exec(`UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
+	_, err := d.ExecContext(context.Background(), `UPDATE conversations SET updated_at=now() WHERE id=$1`, id)
 	return err
 }
 
@@ -218,15 +196,16 @@ func (d *DB) TouchConversation(id int64) error {
 // target pins are not rows of the thread: they are revoked in the same
 // transaction and stay as history.
 func (d *DB) DeleteConversation(id int64) error {
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	if err := revokeConversationPins(tx, []int64{id}); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM conversations WHERE id=$1`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM conversations WHERE id=$1`, id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -239,16 +218,17 @@ func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
 	if len(ids) == 0 {
 		return []int64{}, nil
 	}
-	tx, err := d.Begin()
+	ctx := context.Background()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	rows, err := tx.Query(`DELETE FROM conversations WHERE id=ANY($1::bigint[]) RETURNING id`, ids)
+	defer rollbackTx(tx)
+	rows, err := tx.QueryContext(ctx, `DELETE FROM conversations WHERE id=ANY($1::bigint[]) RETURNING id`, ids)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	deleted := make([]int64, 0, len(ids))
 	for rows.Next() {
 		var id int64
@@ -260,7 +240,7 @@ func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows.Close()
+	closeRows(rows)
 	if err := revokeConversationPins(tx, deleted); err != nil {
 		return nil, err
 	}
@@ -272,7 +252,7 @@ func (d *DB) DeleteConversations(ids []int64) ([]int64, error) {
 // keyed by conversation_id. Reuses the Activity struct (NodeID is ignored here).
 func (d *DB) AppendConvActivity(convID int64, a Activity) (int64, error) {
 	var id int64
-	err := d.QueryRow(`
+	err := d.QueryRowContext(context.Background(), `
 INSERT INTO conversation_activities(conversation_id, worker, kind, tool, tool_use_id, is_error, summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
 VALUES ($1,NULLIF($2,''),NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11,$12)
 RETURNING id`, convID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError,
@@ -287,12 +267,12 @@ func (d *DB) ConvActivityList(convID, sinceID int64, limit int) ([]Activity, int
 		limit = 500
 	}
 	const cols = `id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
-	rows, err := d.Query(`SELECT `+cols+`
+	rows, err := d.QueryContext(context.Background(), `SELECT `+cols+`
 FROM conversation_activities WHERE conversation_id=$1 AND id>$2 ORDER BY id LIMIT $3`, convID, sinceID, limit)
 	if err != nil {
 		return nil, sinceID, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []Activity{}
 	cursor := sinceID
 	for rows.Next() {
@@ -320,14 +300,14 @@ func (d *DB) ConvActivityPage(convID, before int64, limit int) ([]Activity, bool
 	}
 	const cols = `id, COALESCE(worker,''), COALESCE(kind,''), COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens`
 	// fetch one extra row to detect whether older history remains before this window.
-	rows, err := d.Query(`SELECT `+cols+`
+	rows, err := d.QueryContext(context.Background(), `SELECT `+cols+`
 FROM conversation_activities
 WHERE conversation_id=$1 AND ($2 <= 0 OR id < $2)
 ORDER BY id DESC LIMIT $3`, convID, before, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	desc := []Activity{}
 	for rows.Next() {
 		var a Activity
@@ -355,7 +335,7 @@ ORDER BY id DESC LIMIT $3`, convID, before, limit+1)
 // ConvActivityDetail lazily returns the full detail blob for one step.
 func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
 	var s sql.NullString
-	err := d.QueryRow(`SELECT detail FROM conversation_activities WHERE id=$1 AND conversation_id=$2`, id, convID).Scan(&s)
+	err := d.QueryRowContext(context.Background(), `SELECT detail FROM conversation_activities WHERE id=$1 AND conversation_id=$2`, id, convID).Scan(&s)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}

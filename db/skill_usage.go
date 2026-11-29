@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ type SkillUsage struct {
 // InsertSkillUsage appends one ledger row. Best-effort: callers log and continue on
 // error (a lost metering row must never break a skill invocation).
 func (d *DB) InsertSkillUsage(u *SkillUsage) error {
-	_, err := d.Exec(`
+	_, err := d.ExecContext(context.Background(), `
 INSERT INTO skill_usage(skill, agent_key, task_id, exploration_id, intent_id, session_id, args_len, found)
 VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''), $7, $8)`,
 		u.Skill, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID),
@@ -59,7 +60,7 @@ func (d *DB) SkillStats() ([]SkillStat, error) {
 	// agent keys come back as one comma-joined string rather than text[]: the pgx
 	// stdlib driver has no database/sql Scan target for arrays, and agent keys are
 	// [a-z0-9_-] so a comma join is unambiguous.
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT skill, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
        COALESCE(STRING_AGG(DISTINCT agent_key, ','), '') AS agents,
@@ -71,7 +72,7 @@ ORDER BY COUNT(*) DESC, skill`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []SkillStat{}
 	for rows.Next() {
 		var s SkillStat
@@ -107,7 +108,7 @@ func (d *DB) MissingSkillStats(limit int) ([]SkillStat, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT skill, COUNT(*) AS calls,
        COALESCE(STRING_AGG(DISTINCT agent_key, ','), '') AS agents,
        MAX(ts) AS last_used
@@ -118,7 +119,7 @@ ORDER BY COUNT(*) DESC, skill`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []SkillStat{}
 	for rows.Next() {
 		var s SkillStat
@@ -165,7 +166,7 @@ func (d *DB) RecentSkillCalls(skill string, limit int) ([]SkillCall, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT ts, COALESCE(agent_key,''), COALESCE(task_id,0), COALESCE(session_id,''), args_len
 FROM skill_usage
 WHERE skill = $1 AND found
@@ -174,7 +175,7 @@ LIMIT $2`, skill, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []SkillCall{}
 	for rows.Next() {
 		var c SkillCall
@@ -189,7 +190,7 @@ LIMIT $2`, skill, limit)
 // SkillCallsByTask counts a task's skill loads, most-used first. Powers a per-task
 // view of which procedures its agents actually reached for.
 func (d *DB) SkillCallsByTask(taskID int64) ([]SkillStat, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT skill, COUNT(*) AS calls, MAX(ts) AS last_used
 FROM skill_usage
 WHERE task_id = $1 AND found
@@ -198,7 +199,7 @@ ORDER BY COUNT(*) DESC, skill`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []SkillStat{}
 	for rows.Next() {
 		var s SkillStat

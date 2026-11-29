@@ -122,21 +122,27 @@ AND (tablename IN ('target_pins','target_gate_exemption_log') OR indexname='uq_i
 WHERE conrelid IN ('target_pins'::regclass,'target_gate_exemption_log'::regclass,'intercept_pending'::regclass)
 AND contype IN ('c','f','p','u') ORDER BY 1`,
 		} {
-			rows, err := d.Query(q)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for rows.Next() {
-				var line string
-				if err := rows.Scan(&line); err != nil {
+			func() {
+				rows, err := d.Query(q)
+				if err != nil {
 					t.Fatal(err)
 				}
-				b.WriteString(line + "\n")
-			}
-			if err := rows.Err(); err != nil {
-				t.Fatal(err)
-			}
-			rows.Close()
+				defer func() {
+					if err := rows.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
+				for rows.Next() {
+					var line string
+					if err := rows.Scan(&line); err != nil {
+						t.Fatal(err)
+					}
+					b.WriteString(line + "\n")
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+			}()
 		}
 		return b.String()
 	}
@@ -162,7 +168,7 @@ AND contype IN ('c','f','p','u') ORDER BY 1`,
 		}
 	}
 	// Only primary keys on the new tables: no CHECK, no foreign key.
-	for _, line := range strings.Split(first, "\n") {
+	for line := range strings.SplitSeq(first, "\n") {
 		if (strings.HasPrefix(line, "target_pins ") || strings.HasPrefix(line, "target_gate_exemption_log ")) && !strings.Contains(line, "_pkey p ") {
 			t.Errorf("unexpected constraint on a target-gate table: %s", line)
 		}
@@ -629,7 +635,7 @@ func TestRestoreInterceptRowsWithoutTargetKey(t *testing.T) {
 		t.Fatal("control: the live row was expected to carry the target_key column")
 	}
 	delete(row, "target_key")
-	archived, _ := json.Marshal([]map[string]any{row})
+	archived := mustMarshalJSON(t, []map[string]any{row})
 	tx, err := d.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -996,7 +1002,7 @@ func TestTargetGateExemptionSeedAndLog(t *testing.T) {
 	if list, raw, err := d.TargetExemptions(); err != nil || list != nil || raw != "" {
 		t.Fatalf("unset list = %+v, %q, %v", list, raw, err)
 	}
-	if err := d.seedTargetGateExemptions(); err != nil {
+	if err := d.seedTargetGateExemptions(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	list, raw, err := d.TargetExemptions()
@@ -1013,7 +1019,7 @@ func TestTargetGateExemptionSeedAndLog(t *testing.T) {
 	if err := d.ReplaceTargetExemptions(own, "alice", "digest-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.seedTargetGateExemptions(); err != nil {
+	if err := d.seedTargetGateExemptions(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if list, _, err := d.TargetExemptions(); err != nil || !slices.Equal(list, own) {
@@ -1023,7 +1029,7 @@ func TestTargetGateExemptionSeedAndLog(t *testing.T) {
 	if err := d.ReplaceTargetExemptions(nil, "bob", "digest-2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.seedTargetGateExemptions(); err != nil {
+	if err := d.seedTargetGateExemptions(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if list, raw, err := d.TargetExemptions(); err != nil || len(list) != 0 || raw != "[]" {

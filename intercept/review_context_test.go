@@ -79,7 +79,7 @@ func TestReviewInputExplicitBackgroundOnly(t *testing.T) {
 			} else if in.Background != nil {
 				t.Fatal("accepted unknown background source")
 			}
-			raw, _ := json.Marshal(in)
+			raw := mustMarshal(in)
 			var fields map[string]json.RawMessage
 			_ = json.Unmarshal(raw, &fields)
 			for _, key := range []string{"task", "task_id", "goal", "description", "constraints", "worker_intent", "turn_input", "history", "history_truncated", "correlation", "context"} {
@@ -150,7 +150,7 @@ func TestAutomaticAllowRetainsActualReviewContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(input)
+	raw := mustMarshal(input)
 	reason := "Actual action: read the test file; Consequence if successful: returns the file content; Matched rule: A5"
 	a := auditFor(ctx, Decision{Action: "allow", Message: reason, ModelInput: raw, ModelInputDigest: digestInput(raw)}, args, "allowed")
 	var saved ReviewInput

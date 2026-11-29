@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -80,11 +79,10 @@ func TestProfilePricesThroughAPI(t *testing.T) {
 	if m.pg == nil {
 		db.SkipNoPG(t)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 
-	body, _ := json.Marshal(map[string]any{
+	body := mustJSON(map[string]any{
 		"name": "price-api-test", "format": "openai", "model": "m", "api_key": "k",
 		"price_input_per_m": 2.5, "price_output_per_m": 10, "price_cache_read_per_m": -1,
 	})
@@ -93,15 +91,19 @@ func TestProfilePricesThroughAPI(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save: HTTP %d %s", rec.Code, rec.Body.String())
 	}
-	var saved struct{ ID int64 }
+	var saved struct {
+		ID int64 `json:"id"`
+	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &saved)
 	t.Cleanup(func() { _, _ = m.pg.Exec("DELETE FROM llm_profiles WHERE id=$1", saved.ID) })
 
 	listed := func() LLMProfileDTO {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		s.pgListProfiles(rec, httptest.NewRequest(http.MethodGet, "/api/llm/profiles", nil))
-		var list struct{ Profiles []LLMProfileDTO }
+		s.pgListProfiles(rec, httptest.NewRequest(http.MethodGet, "/api/llm/profiles", http.NoBody))
+		var list struct {
+			Profiles []LLMProfileDTO `json:"profiles"`
+		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +125,7 @@ func TestProfilePricesThroughAPI(t *testing.T) {
 	check("after create")
 
 	// An API save that leaves the prices out keeps them.
-	body, _ = json.Marshal(map[string]any{"id": saved.ID, "name": "price-api-test", "format": "openai", "model": "m2"})
+	body = mustJSON(map[string]any{"id": saved.ID, "name": "price-api-test", "format": "openai", "model": "m2"})
 	rec = httptest.NewRecorder()
 	s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(body)))
 	if rec.Code != http.StatusOK {

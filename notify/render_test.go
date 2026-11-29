@@ -14,23 +14,23 @@ func TestTruncateBytesKeepsValidUTF8(t *testing.T) {
 	// multi-byte inputs with coprime lengths to hit every possible cut point.
 	inputs := []string{
 		"éééééé",
-		"mixed éé content content",
+		"mixed éé content",
 		"aébécédé",
 		"🔴🟠🟡🔵", // 4-byte emoji; a wrong cut is even more obvious
 		strings.Repeat("éé", 100),
 	}
 	for _, in := range inputs {
-		for max := 1; max <= len(in)+2; max++ {
-			got := TruncateBytes(in, max)
+		for limit := 1; limit <= len(in)+2; limit++ {
+			got := TruncateBytes(in, limit)
 			if !utf8.ValidString(got) {
-				t.Fatalf("input %q max=%d: produced invalid UTF-8 %q", in, max, got)
+				t.Fatalf("input %q max=%d: produced invalid UTF-8 %q", in, limit, got)
 			}
-			if len(got) > max {
-				t.Fatalf("input %q max=%d: result of %d bytes exceeds the limit", in, max, len(got))
+			if len(got) > limit {
+				t.Fatalf("input %q max=%d: result of %d bytes exceeds the limit", in, limit, len(got))
 			}
 			// Content must not be modified when not truncated.
-			if len(in) <= max && got != in {
-				t.Fatalf("input %q max=%d: content modified despite being within the limit -> %q", in, max, got)
+			if len(in) <= limit && got != in {
+				t.Fatalf("input %q max=%d: content modified despite being within the limit -> %q", in, limit, got)
 			}
 		}
 	}
@@ -93,15 +93,15 @@ func TestTruncateHTMLNeverCutsTagInHalf(t *testing.T) {
 	// Truncating HTML directly can cut out a fragment like `<a href="htt`, and
 	// the platform will reject the whole message.
 	s := `<b>Title</b>bodybodybody<a href="https://example.com/very/long/path">View details</a>`
-	for max := 1; max <= utf8.RuneCountInString(s)+2; max++ {
-		got := TruncateHTML(s, max)
-		if n := utf8.RuneCountInString(got); max > 0 && n > max {
-			t.Fatalf("max=%d: result of %d characters exceeds the limit", max, n)
+	for limit := 1; limit <= utf8.RuneCountInString(s)+2; limit++ {
+		got := TruncateHTML(s, limit)
+		if n := utf8.RuneCountInString(got); limit > 0 && n > limit {
+			t.Fatalf("max=%d: result of %d characters exceeds the limit", limit, n)
 		}
 		// The tail must not have an unclosed `<` (i.e. a `<` with no `>` in the
 		// last segment).
 		if lt := strings.LastIndex(got, "<"); lt >= 0 && !strings.Contains(got[lt:], ">") {
-			t.Fatalf("max=%d: tail tag was cut in half -> %q", max, got)
+			t.Fatalf("max=%d: tail tag was cut in half -> %q", limit, got)
 		}
 	}
 }
@@ -147,14 +147,14 @@ func TestSeverityAndStatusLabels(t *testing.T) {
 // that the cost is too high.
 func TestTruncateHTMLNeverCutsEntity(t *testing.T) {
 	s := "aaaa&amp;bbbb&lt;cccc&quot;dddd"
-	for max := 1; max <= utf8.RuneCountInString(s)+2; max++ {
-		got := TruncateHTML(s, max)
+	for limit := 1; limit <= utf8.RuneCountInString(s)+2; limit++ {
+		got := TruncateHTML(s, limit)
 		// The tail must not show an entity fragment of "a & with no matching ;".
 		if amp := strings.LastIndex(got, "&"); amp >= 0 && !strings.Contains(got[amp:], ";") {
-			t.Fatalf("max=%d: entity fragment left at the tail %q", max, got[amp:])
+			t.Fatalf("max=%d: entity fragment left at the tail %q", limit, got[amp:])
 		}
 		if strings.Contains(got, "&amp\x00") {
-			t.Fatalf("max=%d: malformed entity appeared", max)
+			t.Fatalf("max=%d: malformed entity appeared", limit)
 		}
 	}
 }

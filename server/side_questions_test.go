@@ -14,11 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sidequestion"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
 )
 
 type sideHTTPProvider struct {
@@ -58,13 +59,13 @@ func (p *sideHTTPProvider) Complete(ctx context.Context, req llm.CompletionReque
 }
 
 func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
-	for _, clear := range []bool{false, true} {
-		t.Run(fmt.Sprint(clear), func(t *testing.T) {
+	for _, shouldClear := range []bool{false, true} {
+		t.Run(strconv.FormatBool(shouldClear), func(t *testing.T) {
 			f := newSideHTTPFixture(t)
 			p, path := f.conversation(t)
 			snap := f.checkpoint(t, p)
-			for i := 0; i < 21; i++ {
-				e, _, err := f.m.pg.StartSideRequest(t.Context(), snap, fmt.Sprint(i), "past question")
+			for i := range 21 {
+				e, _, err := f.m.pg.StartSideRequest(t.Context(), snap, strconv.Itoa(i), "past question")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -101,7 +102,7 @@ func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
 			f.s.side.mu.Lock()
 			done := f.s.side.runs[e.ID].done
 			f.s.side.mu.Unlock()
-			if clear {
+			if shouldClear {
 				f.call(t, "DELETE", path, nil, 200)
 			} else {
 				f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
@@ -115,7 +116,7 @@ func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if clear {
+			if shouldClear {
 				if row != nil {
 					t.Fatal("cleared request reappeared")
 				}
@@ -172,7 +173,7 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 }
 func (f *sideHTTPFixture) call(t *testing.T, method, path string, body any, want int) *httptest.ResponseRecorder {
 	t.Helper()
-	raw, _ := json.Marshal(body)
+	raw := mustJSON(body)
 	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
 	req.Header.Set("Authorization", "Bearer "+f.token)
 	w := httptest.NewRecorder()
@@ -250,8 +251,8 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	// SSE reconnect always starts with a cumulative snapshot even with Last-Event-ID.
 	httpServer := httptest.NewServer(f.handler)
 	defer httpServer.Close()
-	for i := 0; i < 2; i++ {
-		req, _ := http.NewRequest("GET", httpServer.URL+"/api/side-questions/"+e.ID+"/events", nil)
+	for range 2 {
+		req, _ := http.NewRequest(http.MethodGet, httpServer.URL+"/api/side-questions/"+e.ID+"/events", http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+f.token)
 		req.Header.Set("Last-Event-ID", "999")
 		resp, err := http.DefaultClient.Do(req)
@@ -306,7 +307,7 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
 	f := newSideHTTPFixture(t)
 	var requests []sidequestion.Exchange
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		p, path := f.conversation(t)
 		f.checkpoint(t, p)
 		want := 202
@@ -407,7 +408,7 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	}
 	// All routes pass the same authentication middleware.
 	w := httptest.NewRecorder()
-	f.handler.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+	f.handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, http.NoBody))
 	if w.Code != 401 {
 		t.Fatalf("unauthenticated side route: %d", w.Code)
 	}
@@ -522,9 +523,9 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	close(f.provider.release)
 	bound := bindSideProvider(f.provider, f.s.llmCfg, 0, "fixture")
 	ctx, deps := sidequestion.Attach(runtime.ctx, p, harness.QueryDeps{}, bound)
-	_, _, _, err = deps.CallModelSync(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("after restart context")}})
+	msg, _, _, err := deps.CallModelSync(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("after restart context")}})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("completion %q: %v", msg.Text(), err)
 	}
 	f.s.flushSideSnapshots()
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())

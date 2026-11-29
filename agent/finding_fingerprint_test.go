@@ -119,7 +119,11 @@ func TestReportFindingFingerprintDedupWithoutTriageClientAndComplementsTriage(t 
 		DuplicateOfNodeID    int64  `json:"duplicate_of_finding_node_id"`
 		Fingerprint          string `json:"fingerprint"`
 	}
-	if err := json.Unmarshal([]byte(text[strings.Index(text, "{"):]), &ans); err != nil {
+	start := strings.IndexByte(text, '{')
+	if start < 0 {
+		t.Fatalf("missing JSON object in %q", text)
+	}
+	if err := json.Unmarshal([]byte(text[start:]), &ans); err != nil {
 		t.Fatalf("parse suppression json: %v (%s)", err, text)
 	}
 	if ans.DuplicateOfFindingID != origFID || ans.DuplicateOfNodeID != origNID || !strings.HasPrefix(ans.Fingerprint, "fp:") {

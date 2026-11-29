@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -22,8 +23,9 @@ func factAssetIDSchema() map[string]any {
 // shape of the legacy single-fact call (fields at the top level, no facts),
 // which the handler still accepts but the published schema no longer shows.
 func factItemSchema() map[string]any {
+	summary := str("Required: a non-empty one-sentence summary of this conclusion.")
 	schema := obj(map[string]any{
-		"summary":          str("Required: a non-empty one-sentence summary of this conclusion."),
+		"summary":          summary,
 		"intent_id":        idp("The intent that produced this fact. Omit it to link the fact to the intent this worker is running; a batch may name a different intent per item."),
 		"detail":           str("Details of this fact, including all related observations."),
 		"evidence":         str("One line of key evidence: the command and the most proving output lines. Put longer output in detail."),
@@ -32,7 +34,6 @@ func factItemSchema() map[string]any {
 		"asset_ids":        map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Asset IDs explicitly involved in this fact. Use asset_ids as the canonical field; tested_asset_ids is accepted as an alias. If both are provided, they must name the same set. Do not infer IDs from the intent."},
 		"tested_asset_ids": map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Compatibility alias for asset_ids, not an additional list. When both are provided their sets must match. Only include assets actually involved in this conclusion."},
 	}, "summary")
-	summary := schema["properties"].(map[string]any)["summary"].(map[string]any)
 	summary["minLength"] = 1
 	// Ollama and llama.cpp reject unanchored patterns, and "." stops at line
 	// ends there, so spell out "contains a non-whitespace character" with
@@ -69,6 +70,13 @@ func recordFactSchema() map[string]any {
 	return schema
 }
 
+func mapField(m map[string]any, key string) map[string]any {
+	if field, ok := m[key].(map[string]any); ok {
+		return field
+	}
+	return nil
+}
+
 // RepairRecordFactSchema brings a stored or cached record_fact schema to the
 // facts-only contract. The structure always comes from the code; of the stored
 // schema only the annotations (description, default) of facts and of its known
@@ -76,24 +84,22 @@ func recordFactSchema() map[string]any {
 // dropped: the handler still accepts them, but the model must not see them.
 func RepairRecordFactSchema(stored map[string]any) map[string]any {
 	out := recordFactSchema()
-	facts := out["properties"].(map[string]any)["facts"].(map[string]any)
-	storedProps, _ := stored["properties"].(map[string]any)
-	storedFacts, _ := storedProps["facts"].(map[string]any)
-	if storedFacts == nil {
+	facts := mapField(mapField(out, "properties"), "facts")
+	storedFacts := mapField(mapField(stored, "properties"), "facts")
+	if facts == nil || storedFacts == nil {
 		return out
 	}
 	if d, ok := storedFacts["description"].(string); ok && strings.TrimSpace(d) != "" {
 		facts["description"] = d
 	}
-	storedItems, _ := storedFacts["items"].(map[string]any)
-	storedItemProps, _ := storedItems["properties"].(map[string]any)
-	itemProps := facts["items"].(map[string]any)["properties"].(map[string]any)
-	for name, p := range itemProps {
-		sp, _ := storedItemProps[name].(map[string]any)
-		if sp == nil {
+	storedItemProps := mapField(mapField(storedFacts, "items"), "properties")
+	itemProps := mapField(mapField(facts, "items"), "properties")
+	for name := range itemProps {
+		prop := mapField(itemProps, name)
+		sp := mapField(storedItemProps, name)
+		if prop == nil || sp == nil {
 			continue
 		}
-		prop := p.(map[string]any)
 		for _, key := range []string{"description", "default"} {
 			if v, ok := sp[key]; ok && v != nil {
 				prop[key] = v
@@ -104,8 +110,9 @@ func RepairRecordFactSchema(stored map[string]any) map[string]any {
 }
 
 type recordFactInput struct {
-	Facts []factItem `json:"facts"`
 	factItem
+
+	Facts []factItem `json:"facts"`
 }
 
 // Validate exact field names before decoding: encoding/json otherwise treats
@@ -126,7 +133,7 @@ func decodeRecordFactInput(in json.RawMessage) (recordFactInput, bool, error) {
 			return out, true, fmt.Errorf("facts must be an array: %w", err)
 		}
 		if len(items) == 0 {
-			return out, true, fmt.Errorf("facts must be a non-empty array of complete facts, each with its own summary")
+			return out, true, errors.New("facts must be a non-empty array of complete facts, each with its own summary")
 		}
 		itemFields := make([]map[string]json.RawMessage, len(items))
 		for i, item := range items {
@@ -176,7 +183,7 @@ func exactFactFields(in json.RawMessage, topLevel bool) (map[string]json.RawMess
 		return nil, err
 	}
 	if fields == nil {
-		return nil, fmt.Errorf("record_fact input and each fact must be objects")
+		return nil, errors.New("record_fact input and each fact must be objects")
 	}
 	for name := range fields {
 		switch name {

@@ -14,8 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
+
+	"github.com/Autumn-27/artex/egress"
 )
 
 // startProxy runs a real recording proxy on a free loopback port and returns it
@@ -75,6 +76,7 @@ func proxyClient(t *testing.T, tr *Traffic, proxyURL string) *http.Client {
 // probe records the ClientConn of each request the proxy sees, after the sink.
 type probe struct {
 	mproxy.BaseAddon
+
 	mu   sync.Mutex
 	conn map[string]string // "METHOD url" -> ClientConn.Id
 }
@@ -96,7 +98,7 @@ func get(t *testing.T, c *http.Client, u string) {
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET %s: %d", u, resp.StatusCode)
 	}
 }

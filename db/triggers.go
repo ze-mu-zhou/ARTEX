@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"time"
@@ -46,7 +47,7 @@ func marshalToolNames(names []string) string {
 	return string(b)
 }
 
-func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
+func scanTrigger(sc rowScanner) (*AgentTrigger, error) {
 	var t AgentTrigger
 	var lf sql.NullTime
 	var toolNames string
@@ -56,7 +57,7 @@ func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
 	}
 	t.ToolNames = []string{}
 	if toolNames != "" {
-		_ = json.Unmarshal([]byte(toolNames), &t.ToolNames)
+		decodeOptionalJSON([]byte(toolNames), &t.ToolNames, "trigger tool names")
 	}
 	if lf.Valid {
 		t.LastFire = &lf.Time
@@ -66,7 +67,7 @@ func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
 
 // CreateTrigger inserts a trigger for agentKey and returns it.
 func (d *DB) CreateTrigger(t *AgentTrigger) (*AgentTrigger, error) {
-	row := d.QueryRow(`
+	row := d.QueryRowContext(context.Background(), `
 INSERT INTO agent_triggers(agent_key, enabled, interval_sec, on_finding, on_goal_met, on_task_timeout, on_tool_call, on_task_create, interval_message, finding_message, goal_message, task_timeout_message, tool_call_message, task_create_message, tool_names)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING `+triggerCols,
 		t.AgentKey, t.Enabled, t.IntervalSec, t.OnFinding, t.OnGoalMet, t.OnTaskTimeout, t.OnToolCall, t.OnTaskCreate,
@@ -76,7 +77,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING `+triggerC
 
 // UpdateTrigger updates a trigger's fields (not last_fire).
 func (d *DB) UpdateTrigger(t *AgentTrigger) error {
-	_, err := d.Exec(`UPDATE agent_triggers SET enabled=$2, interval_sec=$3, on_finding=$4, on_goal_met=$5, on_task_timeout=$6, on_tool_call=$7, on_task_create=$8, interval_message=$9, finding_message=$10, goal_message=$11, task_timeout_message=$12, tool_call_message=$13, task_create_message=$14, tool_names=$15 WHERE id=$1`,
+	_, err := d.ExecContext(context.Background(), `UPDATE agent_triggers SET enabled=$2, interval_sec=$3, on_finding=$4, on_goal_met=$5, on_task_timeout=$6, on_tool_call=$7, on_task_create=$8, interval_message=$9, finding_message=$10, goal_message=$11, task_timeout_message=$12, tool_call_message=$13, task_create_message=$14, tool_names=$15 WHERE id=$1`,
 		t.ID, t.Enabled, t.IntervalSec, t.OnFinding, t.OnGoalMet, t.OnTaskTimeout, t.OnToolCall, t.OnTaskCreate,
 		t.IntervalMessage, t.FindingMessage, t.GoalMessage, t.TaskTimeoutMessage, t.ToolCallMessage, t.TaskCreateMessage, marshalToolNames(t.ToolNames))
 	return err
@@ -84,7 +85,7 @@ func (d *DB) UpdateTrigger(t *AgentTrigger) error {
 
 // DeleteTrigger removes a trigger.
 func (d *DB) DeleteTrigger(id int64) error {
-	_, err := d.Exec(`DELETE FROM agent_triggers WHERE id=$1`, id)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM agent_triggers WHERE id=$1`, id)
 	return err
 }
 
@@ -99,11 +100,11 @@ func (d *DB) ListEnabledTriggers() ([]*AgentTrigger, error) {
 }
 
 func (d *DB) queryTriggers(q string, args ...any) ([]*AgentTrigger, error) {
-	rows, err := d.Query(q, args...)
+	rows, err := d.QueryContext(context.Background(), q, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []*AgentTrigger{}
 	for rows.Next() {
 		t, err := scanTrigger(rows)
@@ -117,13 +118,13 @@ func (d *DB) queryTriggers(q string, args ...any) ([]*AgentTrigger, error) {
 
 // TouchTriggerFire records an interval trigger's fire time (now).
 func (d *DB) TouchTriggerFire(id int64) error {
-	_, err := d.Exec(`UPDATE agent_triggers SET last_fire=now() WHERE id=$1`, id)
+	_, err := d.ExecContext(context.Background(), `UPDATE agent_triggers SET last_fire=now() WHERE id=$1`, id)
 	return err
 }
 
 // DeleteTriggersForAgent removes all triggers of an agent (custom agent delete).
 func (d *DB) DeleteTriggersForAgent(agentKey string) error {
-	_, err := d.Exec(`DELETE FROM agent_triggers WHERE agent_key=$1`, agentKey)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM agent_triggers WHERE agent_key=$1`, agentKey)
 	return err
 }
 
@@ -131,7 +132,7 @@ func (d *DB) DeleteTriggersForAgent(agentKey string) error {
 
 func (d *DB) GetSchedState(key string) (string, error) {
 	var v string
-	err := d.QueryRow(`SELECT value FROM scheduler_state WHERE key=$1`, key).Scan(&v)
+	err := d.QueryRowContext(context.Background(), `SELECT value FROM scheduler_state WHERE key=$1`, key).Scan(&v)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -139,7 +140,7 @@ func (d *DB) GetSchedState(key string) (string, error) {
 }
 
 func (d *DB) SetSchedState(key, value string) error {
-	_, err := d.Exec(`INSERT INTO scheduler_state(key,value) VALUES ($1,$2)
+	_, err := d.ExecContext(context.Background(), `INSERT INTO scheduler_state(key,value) VALUES ($1,$2)
 ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value)
 	return err
 }
@@ -165,7 +166,7 @@ type TaskEvent struct {
 // NewFindingsSince returns findings with node id > lastID across all live tasks,
 // ordered by id (monotonic watermark → no double-fire).
 func (d *DB) NewFindingsSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT n.id, t.id, t.description, t.goal, n.payload
 FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
 WHERE n.kind='finding' AND n.id > $1 AND t.deleted_at IS NULL
@@ -173,7 +174,7 @@ ORDER BY n.id`, lastID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
@@ -182,7 +183,7 @@ ORDER BY n.id`, lastID)
 			return nil, err
 		}
 		var p struct{ Summary, Vulnclass, Severity string }
-		_ = json.Unmarshal(payload, &p)
+		decodeOptionalJSON(payload, &p, "event payload")
 		e.Summary, e.VulnClass, e.Severity = p.Summary, p.Vulnclass, p.Severity
 		out = append(out, e)
 	}
@@ -193,14 +194,14 @@ ORDER BY n.id`, lastID)
 // time out in deadline order, not id order, so the scheduler filters out the
 // ones it already fired for via its persisted fired-set, not an id watermark.
 func (d *DB) TimedOutTasks() ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT id, description, goal FROM tasks
 WHERE status='timeout' AND deleted_at IS NULL
 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
@@ -218,14 +219,14 @@ ORDER BY id`)
 // ordered by id (monotonic watermark → no double-fire across restarts). Triggered
 // agent runs are conversations, not tasks, so this never fires on its own output.
 func (d *DB) NewTasksSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT id, description, goal FROM tasks
 WHERE deleted_at IS NULL AND id > $1
 ORDER BY id`, lastID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
@@ -246,7 +247,7 @@ ORDER BY id`, lastID)
 // Only task-execution activity is scanned — triggered agent runs are conversations
 // (conversation_activities), so a tool-call trigger never fires on its own output.
 func (d *DB) NewToolCallsSince(lastID int64) ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT r.id, t.id, t.description, t.goal, r.tool, COALESCE(u.detail,''), COALESCE(r.detail,''), r.is_error
 FROM activity r
 JOIN tasks t ON t.exploration_id = r.exploration_id
@@ -256,7 +257,7 @@ ORDER BY r.id`, lastID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
@@ -271,7 +272,7 @@ ORDER BY r.id`, lastID)
 // MetGoals returns all met goals across live tasks (the scheduler filters out the
 // ones it already fired for via the persisted fired-set).
 func (d *DB) MetGoals() ([]TaskEvent, error) {
-	rows, err := d.Query(`
+	rows, err := d.QueryContext(context.Background(), `
 SELECT n.id, t.id, t.description, t.goal, n.payload
 FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
 WHERE n.kind='goal' AND n.state='met' AND t.deleted_at IS NULL
@@ -279,7 +280,7 @@ ORDER BY n.id`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
@@ -288,7 +289,7 @@ ORDER BY n.id`)
 			return nil, err
 		}
 		var p struct{ Text, Summary string }
-		_ = json.Unmarshal(payload, &p)
+		decodeOptionalJSON(payload, &p, "event payload")
 		if p.Text != "" {
 			e.Summary = p.Text
 		} else {

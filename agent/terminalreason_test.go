@@ -32,10 +32,10 @@ func TestAbortCausePropagatesThroughRunContextChain(t *testing.T) {
 	workCtx, cancelWork := context.WithCancelCause(execCtx)
 	defer cancelWork(nil)
 	valued := context.WithValue(workCtx, key{}, "task-1")
-	runCtx, cancelRun := context.WithTimeoutCause(valued, time.Hour, AbortRunHardTimeout)
+	runCtx, cancelRun := context.WithTimeoutCause(valued, time.Hour, ErrAbortRunHardTimeout)
 	defer cancelRun()
 
-	cancelExec(AbortPausedByUser)
+	cancelExec(ErrAbortPausedByUser)
 	code, _, text, ok := AbortReason(runCtx)
 	if !ok || code != "paused_by_user" {
 		t.Fatalf("code=%q ok=%v, want paused_by_user", code, ok)
@@ -64,7 +64,7 @@ func TestAbortReasonFallbacks(t *testing.T) {
 
 func TestTerminalTextAbortedNamesCauseAndHangingTool(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	cancel(AbortKilledByPlanner)
+	cancel(ErrAbortKilledByPlanner)
 	trace := &runTrace{startedAt: time.Now().Add(-90 * time.Second)}
 	trace.start("tu_1", "Bash", `{"command":"nmap -p- 10.0.0.1"}`)
 	term := &harness.Terminal{
@@ -86,7 +86,7 @@ func TestTerminalTextAbortedNamesCauseAndHangingTool(t *testing.T) {
 
 func TestTerminalTextDirectContextCancellationKeepsCause(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	cancel(AbortChatStoppedByUser)
+	cancel(ErrAbortChatStoppedByUser)
 	summary, detail := terminalText(ctx, &harness.Terminal{Err: context.Canceled}, &runTrace{startedAt: time.Now()})
 	if !strings.Contains(summary, "user stopped") || !strings.Contains(detail, "chat_stopped_by_user") {
 		t.Fatalf("direct context cancellation lost cause: %q\n%s", summary, detail)
@@ -98,7 +98,7 @@ func TestTerminalTextDirectContextCancellationKeepsCause(t *testing.T) {
 
 func TestTerminalTextAbortedPreservesPartialOutput(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	cancel(AbortPausedByUser)
+	cancel(ErrAbortPausedByUser)
 	summary, detail := terminalText(ctx, &harness.Terminal{
 		Reason: harness.ReasonAbortedStreaming,
 		Text:   "the half-written answer generated so far",
@@ -113,7 +113,7 @@ func TestTerminalTextAbortedPreservesPartialOutput(t *testing.T) {
 
 func TestTerminalTextCompletedToolNotBlamed(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	cancel(AbortShutdown)
+	cancel(ErrAbortShutdown)
 	trace := &runTrace{startedAt: time.Now()}
 	trace.start("tu_1", "Read", `{"path":"/etc/hosts"}`)
 	trace.done("tu_1")
@@ -138,12 +138,12 @@ func TestTerminalTextNonAbortReasons(t *testing.T) {
 }
 
 func TestAbortCausesAreWellFormed(t *testing.T) {
-	all := []*AbortCause{
-		AbortPausedByUser, AbortPausedByOrchestrator, AbortTaskDeleted, AbortPausedOnReload,
-		AbortGoalMet, AbortSettleDrainTimeout, AbortKilledByPlanner, AbortWorkPausedByUser,
-		AbortWorkCancelledByUser, AbortWorkClaimLost, AbortWorkFinished, AbortPausedRaceGuard,
-		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished,
-		AbortShutdown, AbortRunHardTimeout,
+	all := []*AbortCauseError{
+		ErrAbortPausedByUser, ErrAbortPausedByOrchestrator, ErrAbortTaskDeleted, ErrAbortPausedOnReload,
+		ErrAbortGoalMet, ErrAbortSettleDrainTimeout, ErrAbortKilledByPlanner, ErrAbortWorkPausedByUser,
+		ErrAbortWorkCancelledByUser, ErrAbortWorkClaimLost, ErrAbortWorkFinished, ErrAbortPausedRaceGuard,
+		ErrAbortChatStoppedByUser, ErrAbortChatPausedWithTask, ErrAbortChatTurnFinished,
+		ErrAbortShutdown, ErrAbortRunHardTimeout,
 	}
 	seen := map[string]bool{}
 	for _, abort := range all {

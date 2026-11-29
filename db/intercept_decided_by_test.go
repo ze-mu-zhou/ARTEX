@@ -104,7 +104,7 @@ func TestInterceptDecidedBy(t *testing.T) {
 		if err != nil || total != len(rows) {
 			t.Fatalf("filter %+v: total=%d rows=%d err=%v", filter, total, len(rows), err)
 		}
-		ids := []int64{}
+		ids := make([]int64, 0, len(rows))
 		for _, r := range rows {
 			ids = append(ids, r.ID)
 		}

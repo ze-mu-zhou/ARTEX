@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"iter"
@@ -10,10 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sidequestion"
 )
 
 type sideAgentProvider struct {
@@ -49,7 +51,10 @@ func (p *sideAgentProvider) Stream(ctx context.Context, req llm.CompletionReques
 func (p *sideAgentProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.calls++
 	if p.calls == 1 {
-		input, _ := json.Marshal(map[string]string{"file_path": p.path})
+		input, err := json.Marshal(map[string]string{"file_path": p.path})
+		if err != nil {
+			return llm.Message{}, "", llm.Usage{}, err
+		}
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixture-read", Name: "Read", Input: input}}}, "tool_use", llm.Usage{}, nil
 	}
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("main finished")}}, "end_turn", llm.Usage{}, nil
@@ -64,7 +69,7 @@ func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) 
 			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(file, []byte("controlled-homepage-result"), 0600); err != nil {
+			if err := os.WriteFile(file, []byte("controlled-homepage-result"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			p := &sideAgentProvider{path: file}
@@ -115,7 +120,7 @@ func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(before) != string(after) || len(activities) != count {
+			if !bytes.Equal(before, after) || len(activities) != count {
 				t.Fatal("side question modified main transcript/activity")
 			}
 			if len(snapshots) == 0 || snapshots[len(snapshots)-1].Version != last.Version {

@@ -6,8 +6,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // ContextTelemetryEnv switches per-call context size telemetry into llm_context.
@@ -71,10 +72,7 @@ func MeasureContext(req llm.CompletionRequest) ContextMetrics {
 	// 1. System prompt bytes (split at DynamicBoundary when > 0, else single static block).
 	if len(req.System) > 0 {
 		if req.DynamicBoundary > 0 {
-			b := req.DynamicBoundary
-			if b > len(req.System) {
-				b = len(req.System)
-			}
+			b := min(req.DynamicBoundary, len(req.System))
 			m.SystemStaticBytes = joinedSegmentBytes(req.System[:b])
 			m.SystemDynamicBytes = joinedSegmentBytes(req.System[b:])
 		} else {

@@ -15,8 +15,9 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/Autumn-27/artex/agent"
 	"golang.org/x/sys/unix"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 // Environment names the shims read. They carry no secret: the executor id, the real
@@ -77,17 +78,7 @@ func prepareExecHome(p ExecPrivilege, dataDir string) error {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return err
 	}
-	fi, err := os.Lstat(home)
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", home)
-	}
-	if err := os.Lchown(home, int(p.UID), int(p.GID)); err != nil {
-		return err
-	}
-	if err := os.Chmod(home, 0o700); err != nil {
+	if err := setDirOwner(home, int(p.UID), int(p.GID), 0o700); err != nil {
 		return err
 	}
 	return os.Setenv(envExecHome, home)
@@ -111,17 +102,7 @@ func prepareExecScriptDir(p ExecPrivilege, dataDir string) (string, error) {
 	if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", err
 	}
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return "", err
-	}
-	if !fi.IsDir() {
-		return "", fmt.Errorf("%s is not a directory", dir)
-	}
-	if err := os.Lchown(dir, 0, int(p.GID)); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(dir, 0o750); err != nil {
+	if err := setDirOwner(dir, 0, int(p.GID), 0o750); err != nil {
 		return "", err
 	}
 	return dir, nil
@@ -144,7 +125,7 @@ func prepareNormaTaskDir(dir string, p ExecPrivilege) error {
 	if !p.Enabled {
 		return nil
 	}
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) { //nolint:gosec // Norma shares this system temp directory across UIDs. Only its root owner may create entries.
 		return err
 	}
 	fi, err := os.Lstat(dir)
@@ -240,14 +221,14 @@ func normaTaskDirExecWrite(perm fs.FileMode, uid, gid, execUID, execGID uint32) 
 
 // prepareExecScript lets the executor read a script the server wrote: the file stays
 // root-owned and becomes readable by the executor group only.
-func prepareExecScript(p ExecPrivilege, path string) error {
+func prepareExecScript(p ExecPrivilege, script *os.File) error {
 	if !p.Enabled {
 		return nil
 	}
-	if err := os.Chown(path, -1, int(p.GID)); err != nil {
+	if err := script.Chown(-1, int(p.GID)); err != nil {
 		return err
 	}
-	return os.Chmod(path, 0o640)
+	return script.Chmod(0o640)
 }
 
 // PrepareExecPrivilege sets up the state the executor needs before the server opens
@@ -356,16 +337,16 @@ func ownByRoot(path string) error {
 // created in it keeps the executor group.
 const runDirMode = 0o775 | os.ModeSetgid
 
-// setDirOwner makes dir root:gid with mode. dir is opened without following a
+// setDirOwner applies the given ownership and mode. dir is opened without following a
 // symlink and changed through the descriptor, so a planted link is refused and
 // never changes another directory.
-func setDirOwner(dir string, gid int, mode os.FileMode) error {
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+func setDirOwner(dir string, uid, gid int, mode os.FileMode) error {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0) //nolint:gosec // Open the designated directory without following its final link before changing ownership by descriptor.
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := f.Chown(0, gid); err != nil {
+	defer closeQuietly(f, "ownership change descriptor")
+	if err := f.Chown(uid, gid); err != nil {
 		return err
 	}
 	return f.Chmod(mode)
@@ -403,7 +384,7 @@ func shareSpillFiles(dir string, gid int) error {
 		if !e.Type().IsRegular() {
 			continue
 		}
-		f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // Names come from the root-owned spill directory. O_NOFOLLOW keeps descriptor changes off symlink targets.
 		if err != nil {
 			return err
 		}
@@ -411,8 +392,7 @@ func shareSpillFiles(dir string, gid int) error {
 		if err == nil {
 			err = f.Chmod(0o640)
 		}
-		f.Close()
-		if err != nil {
+		if err := errors.Join(err, f.Close()); err != nil {
 			return err
 		}
 	}
@@ -426,7 +406,7 @@ func shareRestoredSpillDir(p ExecPrivilege, dir string) error {
 		return nil
 	}
 	gid := int(p.GID)
-	if err := setDirOwner(dir, gid, spillDirMode); err != nil {
+	if err := setDirOwner(dir, 0, gid, spillDirMode); err != nil {
 		return err
 	}
 	return shareSpillFiles(dir, gid)
@@ -451,7 +431,7 @@ func makeLeafDir(base, leaf string, gid int, leafMode os.FileMode) error {
 		if err := os.Mkdir(dir, mode.Perm()); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		if err := setDirOwner(dir, group, mode); err != nil {
+		if err := setDirOwner(dir, 0, group, mode); err != nil {
 			return err
 		}
 	}
@@ -463,15 +443,15 @@ func makeLeafDir(base, leaf string, gid int, leafMode os.FileMode) error {
 // (sessions/<id>, tasks/<id>/main, tasks/<id>/i<N>) is shared with the executor
 // group with what it holds, like the older entries of a task directory.
 func shareRunDirs(dataDir string, gid int) error {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := mkdirExecutorReadable(dataDir); err != nil {
 		return err
 	}
 	for _, sub := range []string{"tasks", "sessions"} {
 		root := filepath.Join(dataDir, sub)
-		if err := os.Mkdir(root, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		if err := os.Mkdir(root, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		if err := setDirOwner(root, 0, 0o755); err != nil {
+		if err := setDirOwner(root, 0, 0, 0o755); err != nil {
 			return err
 		}
 		entries, err := os.ReadDir(root)
@@ -504,7 +484,7 @@ func shareRunDirs(dataDir string, gid int) error {
 // what is inside such an entry and cannot rename, remove or add one. A symlink
 // among them is not followed.
 func shareTaskDir(taskDir string, gid int) error {
-	if err := setDirOwner(taskDir, 0, 0o755); err != nil {
+	if err := setDirOwner(taskDir, 0, 0, 0o755); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(taskDir)
@@ -527,7 +507,7 @@ func shareTaskDir(taskDir string, gid int) error {
 
 // shareRunDir shares one run directory and what it holds with the executor group.
 func shareRunDir(leaf string, gid int) error {
-	if err := setDirOwner(leaf, gid, runDirMode); err != nil {
+	if err := setDirOwner(leaf, 0, gid, runDirMode); err != nil {
 		return err
 	}
 	return shareWithExecGroup(leaf, gid)
@@ -550,7 +530,7 @@ func shareRestoredTaskDir(p ExecPrivilege, taskDir string) error {
 // use the descriptor: replacing a name after the open cannot redirect them to a
 // root-only key outside the run directory.
 func shareWithExecGroup(root string, gid int) error {
-	f, err := os.OpenFile(root, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(root, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0) //nolint:gosec // The entry is under a root-controlled parent. O_NOFOLLOW pins the entry itself for ownership changes.
 	if errors.Is(err, syscall.ELOOP) {
 		// Older task directories can contain symlinks. Like WalkDir, leave the
 		// target alone; only the link itself receives the executor group.
@@ -559,7 +539,7 @@ func shareWithExecGroup(root string, gid int) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer closeQuietly(f, "ownership change descriptor")
 	return shareOpenedExecEntry(f, gid)
 }
 
@@ -571,7 +551,7 @@ func shareOpenedExecEntry(f *os.File, gid int) error {
 	if info.Mode().IsRegular() {
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || st.Nlink > 1 {
-			return fmt.Errorf("refusing to share a file with another hard link")
+			return errors.New("refusing to share a file with another hard link")
 		}
 	}
 	if err := f.Chown(-1, gid); err != nil {
@@ -641,7 +621,7 @@ func InstallBashShim(p ExecPrivilege) error {
 		return fmt.Errorf("create the shim directory: %w", err)
 	}
 	// Root-owned and traversable: the executor can run the shim, cannot change it.
-	if err := os.Chmod(dir, 0o755); err != nil {
+	if err := setDirOwner(dir, 0, int(p.GID), 0o750); err != nil {
 		return err
 	}
 	if err := os.Symlink(self, filepath.Join(dir, "bash")); err != nil {
@@ -782,7 +762,7 @@ func dropTo(uid, gid int) error {
 // shimExec replaces the process with target. It returns only on failure, and then
 // the shim stops: a command must never run with the server's identity by mistake.
 func shimExec(target string, argv []string) {
-	err := syscall.Exec(target, argv, os.Environ())
+	err := syscall.Exec(target, argv, os.Environ()) //nolint:gosec // Both shim callers verify the executor identity before replacing the process and preserving its PID.
 	shimFail(fmt.Errorf("exec %s: %w", target, err))
 }
 

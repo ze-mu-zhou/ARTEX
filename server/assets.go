@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,8 +22,7 @@ const maxCompanyMutationBodyBytes = 2 << 20
 func decodeCompanyMutationRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxCompanyMutationBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(value); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
 		} else {
 			writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -73,11 +73,11 @@ func (s *Server) companyStore() *db.CompanyStore {
 // companyHosts lists the hosts a company owns, for the views that filter on a
 // host string instead of an asset id (traffic). Empty for "all companies" and
 // for a company that owns no host yet.
-func (s *Server) companyHosts(id int64) ([]string, error) {
+func (s *Server) companyHosts(ctx context.Context, id int64) ([]string, error) {
 	if id <= 0 || s.m.pg == nil {
 		return nil, nil
 	}
-	rows, err := s.m.pg.Query(`
+	rows, err := s.m.pg.QueryContext(ctx, `
 		SELECT DISTINCT COALESCE(NULLIF(domain, ''), NULLIF(ip, ''))
 		FROM assets
 		WHERE company_id = $1
@@ -85,7 +85,7 @@ func (s *Server) companyHosts(id int64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logIgnoredErr("close asset rows", rows.Close()) }()
 	out := []string{}
 	for rows.Next() {
 		var host string
@@ -142,14 +142,13 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	id, added, skipped, invalid, scopeErrs, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
+	id, scopeResult, err := cs.CreateCompanyWithScope(req.Name, req.Logo, req.Scope, "api")
 	if err != nil {
 		if errors.Is(err, db.ErrCompanyNameConflict) {
 			writeErr(w, http.StatusConflict, "Company name already exists")
 			return
 		}
-		var validationErr *db.CompanyScopeValidationError
-		if errors.As(err, &validationErr) {
+		if validationErr, ok := errors.AsType[*db.CompanyScopeValidationError](err); ok {
 			writeErr(w, http.StatusBadRequest, validationErr.Error())
 			return
 		}
@@ -159,12 +158,12 @@ func (s *Server) createCompany(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
 		"id":            id,
 		"created":       true,
-		"scope_added":   added,
-		"scope_skipped": skipped,
-		"scope_invalid": invalid,
+		"scope_added":   scopeResult.Added,
+		"scope_skipped": scopeResult.Skipped,
+		"scope_invalid": scopeResult.Invalid,
 	}
-	if len(scopeErrs) > 0 {
-		out["scope_errors"] = scopeErrs
+	if len(scopeResult.ValidationErrors) > 0 {
+		out["scope_errors"] = scopeResult.ValidationErrors
 	}
 	writeJSON(w, 201, out)
 }
@@ -241,8 +240,7 @@ func (s *Server) addCompanyScope(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "company not found")
 			return
 		}
-		var validationErr *db.CompanyScopeValidationError
-		if errors.As(mutationErr, &validationErr) {
+		if validationErr, ok := errors.AsType[*db.CompanyScopeValidationError](mutationErr); ok {
 			writeErr(w, http.StatusBadRequest, validationErr.Error())
 			return
 		}
@@ -351,8 +349,8 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	typ := q.Get("type")
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit := optionalInt(q.Get("limit"))
+	offset := optionalInt(q.Get("offset"))
 	if limit <= 0 {
 		limit = defaultAssetPageSize
 	} else if limit > maxAssetPageSize {
@@ -366,7 +364,7 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 	var err error
 	// total is the full match count ignoring limit/offset. Count first so an offset
 	// beyond the last row can return an empty page without an expensive scan.
-	total := 0
+	var total int
 
 	if dsl := q.Get("dsl"); dsl != "" {
 		if err := db.ValidateDSL(dsl); err != nil {
@@ -377,15 +375,15 @@ func (s *Server) listAssets(w http.ResponseWriter, r *http.Request) {
 		// "test assets" search); 0 means the global asset view. company_id
 		// narrows it to one company (the sidebar switcher). Both are applied as
 		// SQL clauses next to the compiled DSL, never pasted into the DSL text.
-		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
-		companyID, _ := strconv.ParseInt(q.Get("company_id"), 10, 64)
+		taskID := optionalInt64(q.Get("task_id"))
+		companyID := optionalInt64(q.Get("company_id"))
 		total, err = as.CountDSLForCompany(dsl, typ, taskID, companyID)
 		if err == nil && offset < total {
 			assets, err = as.QueryDSLForCompany(dsl, typ, taskID, companyID, limit, offset)
 		}
 	} else {
-		companyID, _ := strconv.ParseInt(q.Get("company_id"), 10, 64)
-		taskID, _ := strconv.ParseInt(q.Get("task_id"), 10, 64)
+		companyID := optionalInt64(q.Get("company_id"))
+		taskID := optionalInt64(q.Get("task_id"))
 		switch {
 		case companyID > 0:
 			total, err = as.CountByCompany(companyID, typ)
@@ -431,7 +429,7 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
 	}
 	var counts map[string]int
 	var err error
-	if taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64); taskID > 0 {
+	if taskID := optionalInt64(r.URL.Query().Get("task_id")); taskID > 0 {
 		counts, err = as.CountsByTypeForTask(taskID)
 	} else {
 		counts, err = as.CountsByType()
@@ -514,8 +512,7 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		} `json:"assets"`
 	}
 	if err := decode(w, r, &req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeErr(w, http.StatusRequestEntityTooLarge, "Request body too large")
 			return
 		}
@@ -577,7 +574,7 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if req.TaskID > 0 {
-			_ = as.SetTaskAssetSource(req.TaskID, id, "api", "registered via the asset API", nil)
+			logIgnoredErr("record asset source", as.SetTaskAssetSource(req.TaskID, id, "api", "registered via the asset API", nil))
 		}
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}

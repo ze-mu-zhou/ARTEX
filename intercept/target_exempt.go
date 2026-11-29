@@ -30,10 +30,13 @@ var metadataAddrs = []netip.Addr{
 // addresses outside the link-local ranges. A host that is not an IP literal
 // passes: names are the void rule's business.
 func ValidateExemptionHost(host string) error {
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return nil
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return validateExemptionAddr(addr, host)
 	}
+	return nil // Domain names are checked at resolution time.
+}
+
+func validateExemptionAddr(addr netip.Addr, host string) error {
 	addr = addr.Unmap().WithZone("")
 	kind := ""
 	switch {
@@ -125,7 +128,7 @@ func (i *Interceptor) SetExemptions(list []db.TargetExemption, changedBy string)
 			return nil, "", fmt.Errorf("%w: %s needs a port between 1 and 65535, got %d", ErrInvalidExemption, host, e.Port)
 		}
 		if err := ValidateExemptionHost(host); err != nil {
-			return nil, "", fmt.Errorf("%w: %v", ErrInvalidExemption, err)
+			return nil, "", fmt.Errorf("%w: %w", ErrInvalidExemption, err)
 		}
 		if key := db.TargetKey(host, e.Port); !seen[key] {
 			seen[key] = true
@@ -174,7 +177,7 @@ func IsNonPublicAddr(addr netip.Addr) bool {
 		return true
 	}
 	addr = addr.Unmap().WithZone("")
-	return addr.IsPrivate() || ValidateExemptionHost(addr.String()) != nil
+	return addr.IsPrivate() || validateExemptionAddr(addr, addr.String()) != nil
 }
 
 // voidsExemption reports whether one resolved address voids a stored

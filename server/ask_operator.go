@@ -10,14 +10,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 const askOperatorMaxImage = 10 << 20
@@ -60,14 +62,14 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if ri.TaskID == 0 || ri.IntentID == 0 {
 				return actool.Errorf("Error: ask_operator can only be used inside a worker intent run"), nil
 			}
-			taskID := fmt.Sprintf("%d", ri.TaskID)
+			taskID := strconv.FormatInt(ri.TaskID, 10)
 			t := s.m.ResolveTask(taskID)
 			if t == nil {
 				return actool.Errorf("Error: task not found"), nil
 			}
 			att, err := stageAskOperatorImage(s.m.dir, ri.TaskID, ri.IntentID, req.ImagePath)
 			if err != nil {
-				return actool.Errorf("Error: " + err.Error()), nil
+				return toolFailure("Error: " + err.Error())
 			}
 			text := "OPERATOR INPUT REQUESTED: " + q + " (this intent is pausing; reply here to resume it with your answer)"
 			if s.browser != nil {
@@ -86,7 +88,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			// The control call runs on a detached context: pausing may cancel the
 			// run's context, and the pause bookkeeping itself must complete.
 			if _, err := s.applyIntentControl(context.Background(), t, ri.IntentID, "pause_handoff", firstLine(q, 120), ""); err != nil {
-				return actool.Errorf("Error: question delivered but pausing the intent failed: " + err.Error()), nil
+				return toolFailure("Error: question delivered but pausing the intent failed: " + err.Error())
 			}
 			return actool.Text("Question delivered to the operator. This intent is pausing now: finish your current step, record everything you already know as facts, and stop. The operator's reply will resume this run and arrive as your next input."), nil
 		})
@@ -96,7 +98,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 // command-string rules (intercept.ExtractTargets on a Bash command): URLs with a
 // scheme, IP literals, IP:port, host:port and CIDR. A bare host name is not read.
 func commandTargets(s string) []intercept.Target {
-	in, _ := json.Marshal(map[string]string{"command": s})
+	in := encodeJSON(map[string]string{"command": s})
 	return intercept.ExtractTargets("Bash", in)
 }
 
@@ -163,7 +165,7 @@ func askOperatorActivity(text string, att []chatAttachment, derived []string) db
 		if att == nil {
 			att = []chatAttachment{} // the UI reads the JSON form only with an attachments array
 		}
-		blob, _ := json.Marshal(map[string]any{"text": text, "attachments": att, "target_derived_hosts": derived})
+		blob := encodeJSON(map[string]any{"text": text, "attachments": att, "target_derived_hosts": derived})
 		a.Detail = string(blob)
 	}
 	return a
@@ -178,27 +180,25 @@ func resolveAskOperatorImage(runDir, src string) (string, error) {
 	if !askOperatorImageExt[ext] {
 		return "", fmt.Errorf("image_path must be a png/jpg/jpeg/webp/gif file, got %q", filepath.Base(src))
 	}
-	for _, el := range strings.Split(filepath.ToSlash(src), "/") {
-		if el == ".." {
-			return "", fmt.Errorf("image_path must stay inside the run directory")
-		}
+	if slices.Contains(strings.Split(filepath.ToSlash(src), "/"), "..") {
+		return "", errors.New("image_path must stay inside the run directory")
 	}
 	if !filepath.IsAbs(src) {
 		src = filepath.Join(runDir, src)
 	}
 	realRoot, err := filepath.EvalSymlinks(runDir)
 	if err != nil {
-		return "", fmt.Errorf("image not readable")
+		return "", errors.New("image not readable")
 	}
-	real, err := filepath.EvalSymlinks(src)
+	resolvedPath, err := filepath.EvalSymlinks(src)
 	if err != nil {
-		return "", fmt.Errorf("image not readable")
+		return "", errors.New("image not readable")
 	}
-	rel, err := filepath.Rel(realRoot, real)
+	rel, err := filepath.Rel(realRoot, resolvedPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("image_path must stay inside the run directory")
+		return "", errors.New("image_path must stay inside the run directory")
 	}
-	return real, nil
+	return rel, nil
 }
 
 // openAskOperatorImage opens the image at path and requires the opened file to be
@@ -206,31 +206,44 @@ func resolveAskOperatorImage(runDir, src string) (string, error) {
 // EvalSymlinks of resolveAskOperatorImage and this open, the agent can replace the
 // file with a symlink: Lstat does not follow one and the open does, so the two then
 // name different files and the image is refused.
-func openAskOperatorImage(path string, lst os.FileInfo) (*os.File, error) {
+func openAskOperatorImage(root *os.Root, path string, lst os.FileInfo) (*os.File, error) {
 	if !lst.Mode().IsRegular() {
-		return nil, fmt.Errorf("image_path must be a regular file")
+		return nil, errors.New("image_path must be a regular file")
 	}
-	f, err := os.Open(path)
+	f, err := root.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("image not readable")
+		return nil, errors.New("image not readable")
 	}
 	if st, err := f.Stat(); err != nil || !os.SameFile(lst, st) {
-		f.Close()
-		return nil, fmt.Errorf("image changed while it was read")
+		_ = f.Close()
+		return nil, errors.New("image changed while it was read")
 	}
 	return f, nil
 }
 
-// askOperatorUploadsDir returns tasks/<id>/uploads, created when absent. A symlink
-// or anything else that is not a directory is refused: the copy would be written
-// through it.
-func askOperatorUploadsDir(taskDir string) (string, error) {
-	dir := filepath.Join(taskDir, "uploads")
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return "", err
+// askOperatorUploadsDir opens the uploads directory without accepting a symlink
+// in its place. Check the opened directory against the original directory entry.
+func askOperatorUploadsDir(taskDir string) (*os.Root, error) {
+	task, err := os.OpenRoot(taskDir)
+	if err != nil {
+		return nil, err
 	}
-	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
-		return "", fmt.Errorf("the task uploads directory is not a directory")
+	defer closeQuietly(task, "task root")
+	const name = "uploads"
+	if err := task.Mkdir(name, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	info, err := task.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return nil, errors.New("the task uploads directory is not a directory")
+	}
+	dir, err := task.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	if opened, err := dir.Stat("."); err != nil || !os.SameFile(info, opened) {
+		_ = dir.Close()
+		return nil, errors.New("the task uploads directory changed")
 	}
 	return dir, nil
 }
@@ -259,19 +272,25 @@ func stageAskOperatorImage(dataDir string, taskID, intentID int64, src string) (
 		return nil, nil
 	}
 	taskDir := filepath.Join(dataDir, "tasks", strconv.FormatInt(taskID, 10))
-	resolved, err := resolveAskOperatorImage(agent.EnsureRunDir(dataDir, taskID, intentID), src)
+	runDir := agent.EnsureRunDir(dataDir, taskID, intentID)
+	run, err := os.OpenRoot(runDir)
 	if err != nil {
 		return nil, err
 	}
-	st, err := os.Lstat(resolved)
-	if err != nil {
-		return nil, fmt.Errorf("image not readable")
-	}
-	in, err := openAskOperatorImage(resolved, st)
+	defer closeQuietly(run, "run root")
+	resolved, err := resolveAskOperatorImage(runDir, src)
 	if err != nil {
 		return nil, err
 	}
-	defer in.Close()
+	st, err := run.Lstat(resolved)
+	if err != nil {
+		return nil, errors.New("image not readable")
+	}
+	in, err := openAskOperatorImage(run, resolved, st)
+	if err != nil {
+		return nil, err
+	}
+	defer closeQuietly(in, "attachment file")
 	if st.Size() > askOperatorMaxImage {
 		return nil, fmt.Errorf("image too large (%s, max 10MB)", humanBytes(st.Size()))
 	}
@@ -279,12 +298,13 @@ func stageAskOperatorImage(dataDir string, taskID, intentID int64, src string) (
 	if err != nil {
 		return nil, err
 	}
+	defer closeQuietly(dir, "attachment dir")
 	ext := strings.ToLower(filepath.Ext(resolved))
 	var name string
 	var out *os.File
 	for try := 1; ; try++ {
 		name = askOperatorStageName(ext)
-		out, err = os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+		out, err = dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
 		if err == nil {
 			break
 		}
@@ -292,9 +312,12 @@ func stageAskOperatorImage(dataDir string, taskID, intentID int64, src string) (
 			return nil, err
 		}
 	}
-	defer out.Close()
-	if _, err := io.Copy(out, in); err != nil {
-		return nil, err
+	size, copyErr := io.Copy(out, io.LimitReader(in, askOperatorMaxImage+1))
+	if size > askOperatorMaxImage {
+		copyErr = errors.New("image too large (max 10MB)")
 	}
-	return []chatAttachment{{Name: name, Path: "uploads/" + name, Size: st.Size()}}, nil
+	if err := errors.Join(copyErr, out.Close()); err != nil {
+		return nil, errors.Join(err, dir.Remove(name))
+	}
+	return []chatAttachment{{Name: name, Path: "uploads/" + name, Size: size}}, nil
 }

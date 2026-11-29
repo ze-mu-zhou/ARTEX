@@ -19,16 +19,16 @@ const ellipsis = "…"
 //
 // max<=0 means unlimited. An ellipsis is appended after truncation, unless max is
 // too small to fit the ellipsis.
-func TruncateBytes(s string, max int) string {
-	if max <= 0 || len(s) <= max {
+func TruncateBytes(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
 		return s
 	}
-	budget := max - len(ellipsis)
+	budget := limit - len(ellipsis)
 	suffix := ellipsis
 	if budget < 0 {
 		// max is shorter than the ellipsis itself: give up the ellipsis and just
 		// truncate, so the result does not exceed max.
-		budget = max
+		budget = limit
 		suffix = ""
 	}
 	cut := budget
@@ -42,9 +42,9 @@ func TruncateBytes(s string, max int) string {
 // whitespace, then truncates by character count. Used for the title line of IM
 // messages — summaries often contain newlines, and stuffing them directly into a
 // table/title breaks the layout. max<=0 means no length limit.
-func OneLine(s string, max int) string {
+func OneLine(s string, limit int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	return TruncateRunes(s, max)
+	return TruncateRunes(s, limit)
 }
 
 // TruncateRunes truncates s to at most max characters (not bytes), appending an
@@ -55,18 +55,18 @@ func OneLine(s string, max int) string {
 // error out; it just cuts messages far shorter than intended (1 CJK character =
 // 3 bytes, so cutting at 4096 bytes leaves only about 1365 characters), which is
 // why both functions must exist and be chosen per channel.
-func TruncateRunes(s string, max int) string {
-	if max <= 0 {
+func TruncateRunes(s string, limit int) string {
+	if limit <= 0 {
 		return s
 	}
 	runes := []rune(s)
-	if len(runes) <= max {
+	if len(runes) <= limit {
 		return s
 	}
-	if max <= 1 {
-		return string(runes[:max])
+	if limit <= 1 {
+		return string(runes[:limit])
 	}
-	return string(runes[:max-1]) + ellipsis
+	return string(runes[:limit-1]) + ellipsis
 }
 
 // TruncateHTML truncates an HTML fragment by character count and guarantees no
@@ -82,11 +82,11 @@ func TruncateRunes(s string, max int) string {
 // unclosed tags automatically, and implementing balancing ourselves would have to
 // handle quotes inside attributes, comments, and self-closing tags — complexity
 // out of proportion to the benefit.
-func TruncateHTML(s string, max int) string {
-	if max <= 0 || len([]rune(s)) <= max {
+func TruncateHTML(s string, limit int) string {
+	if limit <= 0 || len([]rune(s)) <= limit {
 		return s
 	}
-	cut := TruncateRunes(s, max)
+	cut := TruncateRunes(s, limit)
 	// If the tail is a fragment starting with `<` (no `>` after the last `<`),
 	// back off to before the `<`.
 	if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
@@ -128,10 +128,7 @@ func packItemCount(items []Item, maxSize, reserve int, footer string, size func(
 	if maxSize <= 0 {
 		return len(items)
 	}
-	budget := maxSize - reserve - size(footer)
-	if budget < 0 {
-		budget = 0
-	}
+	budget := max(maxSize-reserve-size(footer), 0)
 	used := 0
 	for i, it := range items {
 		used += size(render(it, i))

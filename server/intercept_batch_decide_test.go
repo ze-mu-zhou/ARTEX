@@ -46,7 +46,7 @@ func TestInterceptBatchDecideHTTP(t *testing.T) {
 	}
 	pending := func(cmd string) int64 {
 		t.Helper()
-		input, _ := json.Marshal(map[string]string{"command": cmd})
+		input := mustJSON(map[string]string{"command": cmd})
 		id, err := d.CreateInterceptPending(0, 0, scope, "test", "Bash", input, "fixture")
 		if err != nil {
 			t.Fatal(err)
@@ -57,7 +57,7 @@ func TestInterceptBatchDecideHTTP(t *testing.T) {
 
 	// The pending JSON keeps every historical field and adds risk.
 	var historical map[string]any
-	raw, _ := json.Marshal(db.InterceptPending{})
+	raw := mustJSON(db.InterceptPending{})
 	_ = json.Unmarshal(raw, &historical)
 	checkFields := func(where string, item map[string]any) {
 		t.Helper()

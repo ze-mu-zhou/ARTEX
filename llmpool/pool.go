@@ -118,7 +118,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			lastErr = ErrExhausted
 		}
 		slog.Error("[llmpool] failover chain exhausted, all profiles failed", "profiles", len(order), "last_err", trimErr(lastErr))
-		yield(llm.StreamEvent{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr))
+		yield(llm.StreamEvent{}, fmt.Errorf("%w: %w", ErrExhausted, lastErr))
 	}
 }
 
@@ -157,7 +157,7 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 		lastErr = ErrExhausted
 	}
 	slog.Error("[llmpool] failover chain exhausted, all profiles failed", "profiles", len(order), "last_err", trimErr(lastErr))
-	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr)
+	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %w", ErrExhausted, lastErr)
 }
 
 // order picks the members to try, in order: skip those in a cooling-off window
@@ -195,10 +195,9 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 		}
 		g := in[i:j]
 		if len(g) > 1 {
-			off := int(n % uint64(len(g)))
-			for k := range g {
-				out = append(out, g[(k+off)%len(g)])
-			}
+			off := n % uint64(len(g))
+			out = append(out, g[off:]...)
+			out = append(out, g[:off]...)
 		} else {
 			out = append(out, g...)
 		}
@@ -218,7 +217,10 @@ func statusOf(err error) int {
 	if m == nil {
 		return 0
 	}
-	code, _ := strconv.Atoi(m[1])
+	code, parseErr := strconv.Atoi(m[1])
+	if parseErr != nil {
+		return 0
+	}
 	return code
 }
 

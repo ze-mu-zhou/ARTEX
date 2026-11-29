@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +43,10 @@ func WithConvID(ctx context.Context, convID int64) context.Context {
 
 // ConvIDFromContext extracts the conversation ID (0 if absent).
 func ConvIDFromContext(ctx context.Context) int64 {
-	v, _ := ctx.Value(ConvIDKey).(int64)
+	v, ok := ctx.Value(ConvIDKey).(int64)
+	if !ok {
+		return 0
+	}
 	return v
 }
 
@@ -75,7 +79,10 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 }
 
 func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
-	f, _ := ctx.Value(taskEmitCtxKey).(func(db.Activity))
+	f, ok := ctx.Value(taskEmitCtxKey).(func(db.Activity))
+	if !ok {
+		return nil
+	}
 	return f
 }
 
@@ -119,6 +126,7 @@ func TargetScopeFromContext(ctx context.Context) (s TargetScope, ok bool) {
 // ask rule whose pattern does not compile: it matches every call, as a deny.
 type compiledRule struct {
 	db.InterceptRule
+
 	re   *regexp.Regexp
 	argv []string
 	bad  bool
@@ -516,10 +524,11 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	c.Prompt = DefaultJudgePrompt
+	if v, ok, err := i.db.GetSetting(settingJudgePrompt); err != nil {
+		slog.Warn("read judge prompt", "err", err)
+	} else if ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
-	} else {
-		c.Prompt = DefaultJudgePrompt
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultJudgeTimeoutSecs
@@ -548,10 +557,8 @@ func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) strin
 		return def
 	}
 	v = strings.TrimSpace(v)
-	for _, a := range allowed {
-		if v == a {
-			return v
-		}
+	if slices.Contains(allowed, v) {
+		return v
 	}
 	return def
 }
@@ -631,14 +638,17 @@ func judgeWith(ctx context.Context, cfg JudgeConfig, rv Reviewer, cp Completer, 
 	// Closed mode checks the argument cap before building its own input.
 	var input ReviewInput
 	var contextErr error
+	var modelInput []byte
 	if !closed {
 		input, contextErr = BuildReviewInput(cctx, tool, arguments)
+		if contextErr == nil {
+			modelInput, contextErr = json.Marshal(input)
+		}
 	}
 	policy := cfg.Prompt // closed mode: the stored prompt is the operator policy (data)
 	cfg.Prompt = EffectiveJudgePrompt(cfg.Prompt)
 	var out Decision
 	var err error
-	var modelInput []byte
 	switch {
 	case closed:
 		// Never sets err and always returns allow, ask or deny: every failure is ask.
@@ -648,7 +658,6 @@ func judgeWith(ctx context.Context, cfg JudgeConfig, rv Reviewer, cp Completer, 
 		// the configured model-failure strategy. A human must resolve the input.
 		out = Decision{Action: "ask", ModelFallback: true, Message: "review context incomplete, manual confirmation required: " + contextErr.Error()}
 	default:
-		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
 	}
 	if err != nil {
@@ -660,6 +669,10 @@ func judgeWith(ctx context.Context, cfg JudgeConfig, rv Reviewer, cp Completer, 
 	default:
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "model output unparsable, applying failure policy"}
 	}
+	return finalizeJudgeDecision(out, cfg, modelInput), true
+}
+
+func finalizeJudgeDecision(out Decision, cfg JudgeConfig, modelInput []byte) Decision {
 	// A model verdict never carries a rule; keep RuleID 0 (→ NULL) for history.
 	out.RuleID = 0
 	if len(modelInput) > 0 {
@@ -670,15 +683,14 @@ func judgeWith(ctx context.Context, cfg JudgeConfig, rv Reviewer, cp Completer, 
 		cfg.ProfileID = out.ProfileID
 	}
 	out.ProfileID = cfg.ProfileID
-	configJSON, _ := json.Marshal(cfg)
-	out.ConfigDigest = digestInput(configJSON)
+	out.ConfigDigest = configDigest(cfg)
 	out.Message = JudgeReason(out.Action, out.Message)
 	if out.Action == "ask" {
 		out.TimeoutEnabled = true
 		out.TimeoutSeconds = cfg.AskTimeoutSeconds
 		out.TimeoutAction = cfg.AskTimeoutAction
 	}
-	return out, true
+	return out
 }
 
 // JudgeReason is the reason stored for a judge verdict: the model's message, or
@@ -722,9 +734,8 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
 			}
-			configJSON, _ := json.Marshal(r.InterceptRule)
 			return Decision{
-				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+				RuleName: r.Name, ConfigDigest: configDigest(r.InterceptRule),
 				Action:         r.Action,
 				Message:        msg,
 				RuleID:         r.ID,
@@ -769,9 +780,8 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 		if msg == "" {
 			msg = defaultMessage(r.Action, r.Name)
 		}
-		configJSON, _ := json.Marshal(r.InterceptRule)
 		return Decision{
-			RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+			RuleName: r.Name, ConfigDigest: configDigest(r.InterceptRule),
 			Action:  r.Action,
 			Message: msg,
 			RuleID:  r.ID,
@@ -899,25 +909,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
 	}
 
-	detail, _ := json.Marshal(map[string]any{
-		"pending_id": pendingID,
-		"tool":       toolName,
-		"input":      json.RawMessage(input),
-	})
-	activity := db.Activity{
-		Kind:    "intercept_request",
-		Summary: fmt.Sprintf("tool %s requests approval (#%d)", toolName, pendingID),
-		Detail:  string(detail),
-	}
-
-	if convID != 0 {
-		// Chat session: write inline card to the conversation stream.
-		_, _ = i.db.AppendConvActivity(convID, activity)
-	} else if taskEmit != nil {
-		// Task worker: emit to the exploration activity stream so it appears
-		// inline in the session transcript (the emit fn stamps NodeID + Worker).
-		taskEmit(activity)
-	}
+	i.emitApprovalRequest(convID, pendingID, toolName, input, taskEmit)
 
 	if !dec.TimeoutEnabled {
 		// No timeout: wait indefinitely until user decides or worker stops.
@@ -925,8 +917,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled", "system")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+			i.cancelApproval(pendingID, audit)
 			return false
 		}
 	}
@@ -956,9 +947,45 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		}
 		return allowed
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "work cancelled", "system")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false)
+		i.cancelApproval(pendingID, audit)
 		return false
+	}
+}
+
+func (i *Interceptor) emitApprovalRequest(convID, pendingID int64, toolName string, input []byte, taskEmit func(db.Activity)) {
+	activity := db.Activity{
+		Kind:    "intercept_request",
+		Summary: fmt.Sprintf("tool %s requests approval (#%d)", toolName, pendingID),
+		Detail:  approvalDetail(pendingID, toolName, input),
+	}
+
+	if convID != 0 {
+		// Chat session: write inline card to the conversation stream.
+		if _, err := i.db.AppendConvActivity(convID, activity); err != nil {
+			slog.Error("append approval activity", "id", pendingID, "err", err)
+		}
+	} else if taskEmit != nil {
+		// Task worker: emit to the exploration activity stream so it appears
+		// inline in the session transcript (the emit fn stamps NodeID + Worker).
+		taskEmit(activity)
+	}
+}
+
+func approvalDetail(id int64, tool string, input []byte) string {
+	detail, err := json.Marshal(map[string]any{"pending_id": id, "tool": tool, "input": json.RawMessage(input)})
+	if err != nil {
+		slog.Error("encode approval activity", "id", id, "err", err)
+		return ""
+	}
+	return string(detail)
+}
+
+func (i *Interceptor) cancelApproval(id int64, audit *db.InterceptAudit) {
+	if _, err := i.db.ResolveIntercept(id, "denied", "deny", "work cancelled", "system"); err != nil {
+		slog.Error("resolve cancelled intercept", "id", id, "err", err)
+	}
+	if err := i.db.CompleteIntercept(id, audit.RunID, audit.ToolUseID, "not_executed", "work cancelled before execution", false); err != nil {
+		slog.Error("complete cancelled intercept", "id", id, "err", err)
 	}
 }
 

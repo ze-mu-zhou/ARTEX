@@ -247,7 +247,7 @@ func TestAdversarialReplayBypassCoversSSE(t *testing.T) {
 	tr, _, _ := startProxy(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 		fl := w.(http.Flusher)
 		for _, ev := range []string{"data: one\n\n", "data: two\n\n"} {
 			_, _ = io.WriteString(w, ev)

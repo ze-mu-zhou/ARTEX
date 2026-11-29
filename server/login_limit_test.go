@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
@@ -30,22 +31,21 @@ func loginServer(t *testing.T, clk *fakeClock) (*Server, func(remote, password s
 	if err != nil {
 		t.Fatal(err)
 	}
-	getSetting := func(key string) (string, bool, error) {
-		if key != authPassKey {
-			return "", false, nil
-		}
-		return string(hash), true, nil
-	}
 	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), loginLimit: newLoginLimiter(clk.now), pwdLimit: newLoginLimiter(clk.now)}
 	post := func(remote, password string, hdr map[string]string) *httptest.ResponseRecorder {
 		body := fmt.Sprintf(`{"username":"ARTEX","password":%q}`, password)
-		r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(body))
+		r := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
 		r.RemoteAddr = remote
 		for k, v := range hdr {
 			r.Header.Set(k, v)
 		}
 		w := httptest.NewRecorder()
-		s.login(w, r, getSetting)
+		s.login(w, r, func(key string) (string, bool, error) {
+			if key != authPassKey {
+				return "", false, nil
+			}
+			return string(hash), true, nil
+		})
 		return w
 	}
 	return s, post
@@ -53,7 +53,7 @@ func loginServer(t *testing.T, clk *fakeClock) (*Server, func(remote, password s
 
 func failN(t *testing.T, post func(string, string, map[string]string) *httptest.ResponseRecorder, remote string, n int) {
 	t.Helper()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if w := post(remote, "wrong-password", nil); w.Code != 401 {
 			t.Fatalf("attempt %d from %s: status=%d want 401; body=%s", i+1, remote, w.Code, w.Body.String())
 		}
@@ -192,7 +192,7 @@ func TestClientIP(t *testing.T) {
 		{"IPv6 client behind the proxy", "127.0.0.1:5000", []string{"2001:db8::7"}, trusted, "2001:db8::7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest("GET", "/", nil)
+			r := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
 			r.RemoteAddr = tc.remote
 			for _, v := range tc.xff {
 				r.Header.Add("X-Forwarded-For", v)
@@ -213,7 +213,7 @@ func TestLoginRateLimitBehindTrustedProxy(t *testing.T) {
 	const proxy = "127.0.0.1:50000"
 	via := func(xff string) map[string]string { return map[string]string{"X-Forwarded-For": xff} }
 
-	for i := 0; i < loginMaxAttempts; i++ {
+	for i := range loginMaxAttempts {
 		if w := post(proxy, "wrong-password", via("198.51.100.20")); w.Code != 401 {
 			t.Fatalf("attempt %d: status=%d want 401", i+1, w.Code)
 		}
@@ -309,7 +309,7 @@ func TestHealthHidesVersionWithoutToken(t *testing.T) {
 	s := &Server{jwtKey: key}
 
 	w := httptest.NewRecorder()
-	s.health(w, httptest.NewRequest("GET", "/api/health", nil))
+	s.health(w, httptest.NewRequest(http.MethodGet, "/api/health", http.NoBody))
 	if got := strings.TrimSpace(w.Body.String()); w.Code != 200 || got != `{"ok":true}` {
 		t.Fatalf("no token: status=%d body=%s want {\"ok\":true}", w.Code, got)
 	}
@@ -318,7 +318,7 @@ func TestHealthHidesVersionWithoutToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/health", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/health", http.NoBody)
 	r.Header.Set("Authorization", "Bearer "+tok)
 	w = httptest.NewRecorder()
 	s.health(w, r)

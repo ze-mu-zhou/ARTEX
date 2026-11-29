@@ -8,9 +8,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/klauspost/compress/zstd"
 )
 
 func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
@@ -272,5 +273,31 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !os.IsNotExist(err) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
+	}
+}
+
+func TestTaskArchiveExtractionRefusesSymlinkOutsideDestination(t *testing.T) {
+	payload := t.TempDir()
+	if err := os.Mkdir(filepath.Join(payload, "files"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(payload, "files", "notes"), []byte("notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "task.tar.zst")
+	_, _, checksum, err := writeTaskArchivePackage(archive, payload, &pgdb.TaskArchiveSnapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, outside := t.TempDir(), t.TempDir()
+	external := filepath.Join(outside, "notes")
+	if err := os.Symlink(outside, filepath.Join(dest, "files")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := extractTaskArchivePackage(archive, checksum, dest); err == nil {
+		t.Fatal("extraction accepted an escaping link")
+	}
+	if _, err := os.Stat(external); !os.IsNotExist(err) {
+		t.Fatalf("unexpected file outside extraction directory: %v", err)
 	}
 }

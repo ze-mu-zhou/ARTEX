@@ -3,40 +3,34 @@ package server
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
-func TestRefuseUploadSymlink(t *testing.T) {
+func TestOpenUploadFileCreatesAndOverwritesRegularFile(t *testing.T) {
 	dir := t.TempDir()
-	target := filepath.Join(dir, "secret")
-	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(dir, "upload")
-	if err := os.Symlink(target, link); err != nil {
-		t.Skipf("symlink: %v", err)
-	}
-	if err := refuseUploadSymlink(link); err == nil {
-		t.Fatal("symlink destination was accepted")
-	}
-	body, err := os.ReadFile(target)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(body) != "keep" {
-		t.Fatalf("target changed to %q", body)
-	}
-	missing := filepath.Join(dir, "fresh")
-	if err := refuseUploadSymlink(missing); err != nil {
-		t.Fatal(err)
+	defer root.Close()
+	for _, body := range []string{"initial", "new"} {
+		f, err := openUploadFileNoFollow(root, "upload")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(body)
+		closeErr := f.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("write upload: %v, close: %v", err, closeErr)
+		}
+		got, err := root.ReadFile("upload")
+		if err != nil || string(got) != body {
+			t.Fatalf("read upload = %q, %v; want %q", got, err, body)
+		}
 	}
 }
 
 func TestOpenUploadFileNoFollowRejectsSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("O_NOFOLLOW is Unix-only")
-	}
 	dir := t.TempDir()
 	target := filepath.Join(dir, "secret")
 	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
@@ -46,7 +40,12 @@ func TestOpenUploadFileNoFollowRejectsSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
-	if f, err := openUploadFileNoFollow(link); err == nil {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if f, err := openUploadFileNoFollow(root, filepath.Base(link)); err == nil {
 		_ = f.Close()
 		t.Fatal("openUploadFileNoFollow accepted a symlink")
 	}
@@ -65,10 +64,16 @@ func TestUniqueUploadPathSkipsDanglingSymlink(t *testing.T) {
 	if err := os.Symlink(filepath.Join(dir, "nonexistent"), dangling); err != nil {
 		t.Skipf("symlink: %v", err)
 	}
-	got, err := uniqueUploadPath(dir, "note.txt")
+	uploads, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer uploads.Close()
+	f, got, err := createChatUpload(uploads, "note.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
 	if filepath.Base(got) != "note-1.txt" {
 		t.Fatalf("got %s, want note-1.txt", got)
 	}

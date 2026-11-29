@@ -63,7 +63,7 @@ SELECT id,'completed','fixed','{}'::jsonb FROM findings WHERE task_id=$1 AND nam
 		t.Fatal(err)
 	}
 	call := func(method, path string) (int, map[string]any) {
-		req := httptest.NewRequest(method, path, nil)
+		req := httptest.NewRequest(method, path, http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)
@@ -161,7 +161,7 @@ VALUES ($1,'xss','Reflected XSS','reflected in search','high','confirmed')`, tas
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/lessons", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/lessons", http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)

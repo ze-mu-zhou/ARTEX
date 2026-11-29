@@ -1,10 +1,10 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -42,7 +42,7 @@ type cdpProxy struct {
 }
 
 func newCDPProxy(b *sharedBrowser) (*cdpProxy, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("cdp proxy listen: %w", err)
 	}
@@ -75,7 +75,7 @@ func (p *cdpProxy) Close() {
 	_ = p.srv.Close()
 }
 
-func (p *cdpProxy) IssueToken(holder string) (token string, endpoint string, revoke func()) {
+func (p *cdpProxy) IssueToken(holder string) (token, endpoint string, revoke func()) {
 	var raw [32]byte
 	_, _ = rand.Read(raw[:])
 	token = hex.EncodeToString(raw[:])
@@ -165,15 +165,13 @@ func (p *cdpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch rest {
 	case "/json/version":
 		wsURL := fmt.Sprintf("ws://%s/cdp/%s/devtools/browser", p.addr, token)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"Browser":              "ARTEX-Shared-Browser",
 			"Protocol-Version":     "1.3",
 			"webSocketDebuggerUrl": wsURL,
 		})
 	case "/json", "/json/list":
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode([]any{})
+		writeJSON(w, http.StatusOK, []any{})
 	default:
 		http.NotFound(w, r)
 	}
@@ -184,7 +182,7 @@ func (p *cdpProxy) handleWS(w http.ResponseWriter, r *http.Request, token, holde
 	if err != nil {
 		return
 	}
-	defer ws.Close()
+	defer closeQuietly(ws, "cdp websocket")
 	ws.SetReadLimit(32 << 20)
 
 	evCh, unsub := conn.SubscribeRawEvents()

@@ -27,7 +27,7 @@ func TestHypothesisLedgerOverviewAndClosedVariantRejection(t *testing.T) {
 		t.Fatalf("parse created hypothesis: %v (%s)", err, res.Flatten())
 	}
 
-	closeBody, _ := json.Marshal(map[string]any{
+	closeBody := marshalTestJSON(t, map[string]any{
 		"id":           created.ID,
 		"status":       "closed",
 		"close_reason": "negative_sweep_identical_responses",
@@ -44,7 +44,7 @@ func TestHypothesisLedgerOverviewAndClosedVariantRejection(t *testing.T) {
 	}
 
 	// 3. add_intent rejects variants matching by hypothesis_id OR normalized direction.
-	byID, _ := json.Marshal(map[string]any{
+	byID := marshalTestJSON(t, map[string]any{
 		"summary":       "Try another X-Estate-Peer header",
 		"hypothesis_id": created.ID,
 	})
@@ -58,7 +58,7 @@ func TestHypothesisLedgerOverviewAndClosedVariantRejection(t *testing.T) {
 	}
 
 	// 4. Providing both new_evidence and reopen_reason reopens the hypothesis and creates the intent.
-	reopen, _ := json.Marshal(map[string]any{
+	reopen := marshalTestJSON(t, map[string]any{
 		"summary":       "Test X-Estate-Peer with enrolment token from contract",
 		"hypothesis_id": created.ID,
 		"new_evidence":  "GET /api/v1/contract returned enrolment_token",

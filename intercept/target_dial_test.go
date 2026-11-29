@@ -104,7 +104,7 @@ func pinnedClient(scoped bool) *http.Client {
 }
 
 func get(ctx context.Context, client *http.Client, rawURL string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
 		return "", err
 	}
@@ -322,7 +322,12 @@ func TestPinnedDialNormalisesLikeTheCheck(t *testing.T) {
 		dialled = addr
 		return nil, errors.New("recorded")
 	}}
-	_, _ = (&http.Client{Transport: tr}).Get("http://bücher.example/")
+	resp, err := (&http.Client{Transport: tr}).Get("http://bücher.example/")
+	if err == nil {
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}
 	if dialled != "xn--bcher-kva.example:80" {
 		t.Fatalf("net/http dialled %q, want the ASCII name and the scheme's port", dialled)
 	}
@@ -444,8 +449,7 @@ func TestPinnedDialHTTPSVerifiesName(t *testing.T) {
 		t.Fatalf("https by the pinned address: %q, %v", body, err)
 	}
 	_, err := get(g.ctx(), client, "https://other.example:"+port+"/")
-	var verr *tls.CertificateVerificationError
-	if !errors.As(err, &verr) {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); !ok {
 		t.Fatalf("a name the certificate does not hold: %v, want a verification error", err)
 	}
 	if got := rec.calls(); !slices.Equal(got, []string{"203.0.113.7:" + port, "203.0.113.7:" + port}) {

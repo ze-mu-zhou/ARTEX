@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 )
 
@@ -34,7 +35,7 @@ func (d *DB) SetFindingVerification(findingID int64, status string, poe int, not
 	if poe < 0 || poe > 4 {
 		return fmt.Errorf("invalid POE level %d (want 0-4)", poe)
 	}
-	res, err := d.Exec(`UPDATE findings SET verification_status=$2, poe_level=$3, verification_note=$4 WHERE id=$1`,
+	res, err := d.ExecContext(context.Background(), `UPDATE findings SET verification_status=$2, poe_level=$3, verification_note=$4 WHERE id=$1`,
 		findingID, status, poe, note)
 	if err != nil {
 		return err

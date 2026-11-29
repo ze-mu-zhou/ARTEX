@@ -4,14 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/tool"
 )
 
 // Real PostgreSQL + SDK hooks: Worker reviews receive the current call only.
@@ -31,7 +33,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := d.Exploration(expID)
-	taskID := fmt.Sprint(expID)
+	taskID := strconv.FormatInt(expID, 10)
 	t.Cleanup(func() {
 		_, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, taskID)
 		_, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
@@ -91,7 +93,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawIntent, _ := json.Marshal(intentPayload)
+	rawIntent := marshalTestJSON(t, intentPayload)
 	worker := NewWorker(provider, "test-model", workDir, nil, 0, 3, probe)
 	_, _, err = worker.Execute(ctx, "test-agent", expID, nil, ts, &db.Node{ID: intentID, Payload: rawIntent}, guard.NewWithInterceptor(ic).Hooks(), nil, nil, nil)
 	runDir := ensureRunDir(workDir, expID, intentID)
@@ -106,7 +108,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		if in.Version != 4 || in.Background != nil || in.WorkingDir != runDir {
 			t.Fatalf("unexpected Worker background: %+v", in)
 		}
-		raw, _ := json.Marshal(in)
+		raw := marshalTestJSON(t, in)
 		for _, forbidden := range []string{"create and clean up", "PARENT_BACKGROUND_SENTINEL", `"background"`, "only operate in the isolated test directory", "verify creation and cleanup", "no further cleanup allowed", "FULL_INTENT_SENTINEL", "Global exploration overview", `"task_id"`, `"task"`, `"turn_input"`, `"worker_intent"`, `"history"`, `"history_truncated"`, `"correlation"`, "Created a new fixture"} {
 			if strings.Contains(string(raw), forbidden) {
 				t.Fatalf("unexpected review data: %s", forbidden)
@@ -155,5 +157,4 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 			t.Fatal("denial recorded an execution")
 		}
 	}
-
 }

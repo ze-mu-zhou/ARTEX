@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,8 +22,7 @@ func TestBedrockGatewaySavedProfileAndConnection(t *testing.T) {
 	if m.pg == nil {
 		db.SkipNoPG(t)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	const token = "synthetic-gateway-token"
 	const header = "X-Example-Route: synthetic-route"
@@ -51,12 +49,12 @@ func TestBedrockGatewaySavedProfileAndConnection(t *testing.T) {
 		if p.ID != id {
 			continue
 		}
-		b, _ := json.Marshal(llmProfileDTO(p))
+		b := mustJSON(llmProfileDTO(p))
 		if !strings.Contains(string(b), `"custom_headers_set":true`) || strings.Contains(string(b), token) || strings.Contains(string(b), "synthetic-route") {
 			t.Fatal("profile DTO exposed a secret or omitted header status")
 		}
 	}
-	body, _ := json.Marshal(map[string]any{"profile_id": id})
+	body := mustJSON(map[string]any{"profile_id": id})
 	rec := httptest.NewRecorder()
 	s.testLLM(rec, httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(body)))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ok":true`) || calls.Load() != 1 {
@@ -65,13 +63,13 @@ func TestBedrockGatewaySavedProfileAndConnection(t *testing.T) {
 	otherCalls := atomic.Int32{}
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { otherCalls.Add(1) }))
 	defer other.Close()
-	body, _ = json.Marshal(map[string]any{"provider": "bedrock-gateway", "model": "test.model", "base_url": other.URL + "/bedrock", "profile_id": id, "streaming": false})
+	body = mustJSON(map[string]any{"provider": "bedrock-gateway", "model": "test.model", "base_url": other.URL + "/bedrock", "profile_id": id, "streaming": false})
 	rec = httptest.NewRecorder()
 	s.testLLM(rec, httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(body)))
 	if otherCalls.Load() != 0 || !strings.Contains(rec.Body.String(), `"ok":false`) {
 		t.Fatal("stored bearer token was used at a different endpoint")
 	}
-	body, _ = json.Marshal(map[string]any{"id": id, "name": "t-bedrock-server", "format": "bedrock-gateway", "model": "test.model", "base_url": other.URL + "/bedrock", "api_key": ""})
+	body = mustJSON(map[string]any{"id": id, "name": "t-bedrock-server", "format": "bedrock-gateway", "model": "test.model", "base_url": other.URL + "/bedrock", "api_key": ""})
 	rec = httptest.NewRecorder()
 	s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(body)))
 	if rec.Code != http.StatusBadRequest {
@@ -81,7 +79,7 @@ func TestBedrockGatewaySavedProfileAndConnection(t *testing.T) {
 	if err != nil || stored.BaseURL != fake.URL+"/bedrock" {
 		t.Fatal("rejected endpoint edit changed the saved profile")
 	}
-	body, _ = json.Marshal(map[string]any{"id": id, "name": "t-bedrock-server", "format": "bedrock-gateway", "model": "test.model", "base_url": other.URL + "/bedrock", "api_key": "synthetic-new-token"})
+	body = mustJSON(map[string]any{"id": id, "name": "t-bedrock-server", "format": "bedrock-gateway", "model": "test.model", "base_url": other.URL + "/bedrock", "api_key": "synthetic-new-token"})
 	rec = httptest.NewRecorder()
 	s.pgSaveProfile(rec, httptest.NewRequest(http.MethodPost, "/api/llm/profiles", bytes.NewReader(body)))
 	if rec.Code != http.StatusOK {
@@ -119,7 +117,7 @@ func TestLegacyLLMEndpointDoesNotCarryGatewayHeaders(t *testing.T) {
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	post := func(baseURL, token string) {
 		t.Helper()
-		body, _ := json.Marshal(map[string]string{
+		body := mustJSON(map[string]string{
 			"provider": "bedrock-gateway", "model": "test.model", "base_url": baseURL, "api_key": token,
 		})
 		rec := httptest.NewRecorder()

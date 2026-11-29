@@ -3,14 +3,16 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
 	"sync/atomic"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 var capabilityStrictOverride atomic.Int32 // 0=env, 1=shadow(false), 2=strict(true)
@@ -124,7 +126,7 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 			for _, pidv := range provingIDs {
 				n, err := t.ts.GetNodeWithSources(pidv)
 				if err != nil || n == nil || (n.Kind != db.KindFinding && n.Kind != db.KindFact) {
-					return actool.Errorf(fmt.Sprintf("proving_id %d must be an existing finding or fact node", pidv)), nil
+					return toolFailure(fmt.Sprintf("proving_id %d must be an existing finding or fact node", pidv))
 				}
 				validProving = append(validProving, pidv)
 			}
@@ -159,7 +161,7 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			for _, provID := range validProving {
-				_ = t.ts.Link(provID, db.RelDerivedFrom, id)
+				logIgnoredErr("link capability proving fact", t.ts.Link(provID, db.RelDerivedFrom, id))
 			}
 			return jsonResult(map[string]any{
 				"id":       id,
@@ -175,7 +177,8 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 func (t *ToolSet) checkIntentCapabilities(it intentItem) (warning string, err error) {
 	// Reject/flag assuming a closed capability.
 	if t.ts != nil && len(it.Consumes) > 0 {
-		nodes, _ := t.ts.ListByKind(db.KindFact, 500)
+		nodes, listErr := t.ts.ListByKind(db.KindFact, 500)
+		logIgnoredErr("list capability facts", listErr)
 		closedByID := map[int64]capabilityPayload{}
 		for _, n := range nodes {
 			if p, ok := isCapabilityNode(n); ok && p.Status == "closed" {
@@ -197,7 +200,7 @@ func (t *ToolSet) checkIntentCapabilities(it intentItem) (warning string, err er
 	if len(it.Gains) == 0 {
 		msg := "intent declares no capability gains (shadow capability ledger #613)"
 		if capabilityStrictEnabled() {
-			return "", fmt.Errorf("intent rejected: must declare at least one capability in gains")
+			return "", errors.New("intent rejected: must declare at least one capability in gains")
 		}
 		slog.Warn("[capability] shadow flag on add_intent", "summary", it.Summary, "reason", msg)
 		if warning == "" {

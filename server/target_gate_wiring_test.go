@@ -13,7 +13,6 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // The gate wired into the server: the exemption API, the exemptions derived
@@ -130,8 +129,9 @@ func TestTargetGateExemptionsAPI(t *testing.T) {
 func TestTargetGateEndpointsFollowConfig(t *testing.T) {
 	g := newGateServer(t)
 	derived := func() []string {
-		var out []string
-		for _, e := range g.m.interceptor.DerivedExemptions() {
+		exemptions := g.m.interceptor.DerivedExemptions()
+		out := make([]string, 0, len(exemptions))
+		for _, e := range exemptions {
 			out = append(out, db.TargetKey(e.Host, e.Port))
 		}
 		return out
@@ -156,10 +156,10 @@ func TestTargetGateEndpointsFollowConfig(t *testing.T) {
 		}
 	}
 
-	on, backend, _, _, _, proxy := g.m.WebSearch()
+	search := g.m.WebSearch()
 	globalProxy := g.m.GlobalProxy()
 	t.Cleanup(func() {
-		_ = g.m.SetWebSearch(on, backend, nil, nil, nil, &proxy)
+		_ = g.m.SetWebSearch(search.Enabled, search.Backend, nil, nil, nil, &search.Proxy)
 		_ = g.m.SetGlobalProxy(globalProxy)
 	})
 	searchProxy := "http://search-proxy.example.net:8118"
@@ -249,7 +249,7 @@ func TestTaskGuardsRunTargetGate(t *testing.T) {
 		return n
 	}
 	hook := func(hooks interface {
-		PreToolUse(context.Context, string, []byte) (bool, string, []byte)
+		PreToolUse(ctx context.Context, tool string, input []byte) (bool, string, []byte)
 	}, ctx context.Context) (bool, string) {
 		block, msg, _ := hooks.PreToolUse(ctx, "WebFetch", []byte(fetch))
 		return block, msg
@@ -257,7 +257,7 @@ func TestTaskGuardsRunTargetGate(t *testing.T) {
 
 	// Gate off, the default: both guards pass the call and write nothing.
 	for name, hooks := range map[string]interface {
-		PreToolUse(context.Context, string, []byte) (bool, string, []byte)
+		PreToolUse(ctx context.Context, tool string, input []byte) (bool, string, []byte)
 	}{"worker": task.Guard.Hooks(), "planner": task.TargetGuard.Hooks()} {
 		if block, msg := hook(hooks, ctxOf(name, 0)); block {
 			t.Fatalf("gate off, %s: blocked: %s", name, msg)
@@ -275,7 +275,7 @@ func TestTaskGuardsRunTargetGate(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		hooks interface {
-			PreToolUse(context.Context, string, []byte) (bool, string, []byte)
+			PreToolUse(ctx context.Context, tool string, input []byte) (bool, string, []byte)
 		}
 	}{{"planner", task.TargetGuard.Hooks()}, {"worker", task.Guard.Hooks()}} {
 		block, msg := hook(c.hooks, ctxOf(c.name, 0))
@@ -313,7 +313,7 @@ WHERE task_id=$1 AND status='pending' AND target_key='203.0.113.7:8080'`, task.I
 	}
 	ring := len(task.TargetGuard.Audit())
 	for name, hooks := range map[string]interface {
-		PreToolUse(context.Context, string, []byte) (bool, string, []byte)
+		PreToolUse(ctx context.Context, tool string, input []byte) (bool, string, []byte)
 	}{"worker": task.Guard.Hooks(), "planner": task.TargetGuard.Hooks()} {
 		if block, msg := hook(hooks, ctxOf(name, 0)); block {
 			t.Fatalf("pinned, %s: blocked: %s", name, msg)
@@ -338,11 +338,7 @@ WHERE task_id=$1 AND status='pending' AND target_key='203.0.113.7:8080'`, task.I
 // be added to the gate's list of tools without a target.
 func TestHostToolsDeclareNoTarget(t *testing.T) {
 	s := &Server{}
-	var tools []actool.CoreTool
-	tools = append(tools, s.orchestrationTools()...)
-	tools = append(tools, s.findingRetestTools()...)
-	tools = append(tools, s.platformTools()...)
-	tools = append(tools, traffic.SeedToolMetas()...)
+	tools := slices.Concat(s.orchestrationTools(), s.findingRetestTools(), s.platformTools(), traffic.SeedToolMetas())
 	if len(tools) < 25 {
 		t.Fatalf("only %d host tools found", len(tools))
 	}

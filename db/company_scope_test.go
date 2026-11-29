@@ -107,9 +107,10 @@ func TestParseAutoScopeLine(t *testing.T) {
 				t.Fatalf("kind=%q want %q", rule.Kind, tc.kind)
 			}
 			got := rule.Value
-			if rule.Kind == "domain" {
+			switch rule.Kind {
+			case "domain":
 				got = rule.Domain
-			} else if rule.Kind == "ip" || rule.Kind == "cidr" {
+			case "ip", "cidr":
 				got = rule.Net
 			}
 			if got != tc.normalized {
@@ -374,7 +375,7 @@ func TestCompanyScopeAttribution(t *testing.T) {
 	ipOut := "203.0.113.9"
 	outDomain := fmt.Sprintf("other%s.net", uniq)
 
-	cid, _, err = cs.UpsertCompany(fmt.Sprintf("ScopeCo %s", uniq), "")
+	cid, _, err = cs.UpsertCompany("ScopeCo "+uniq, "")
 	if err != nil {
 		t.Fatalf("UpsertCompany: %v", err)
 	}
@@ -470,7 +471,7 @@ func TestCompanyScopeWildcardAttribution(t *testing.T) {
 
 	uniq := fmt.Sprintf("%d%d", time.Now().UnixNano(), rand.Uint32())
 	root := fmt.Sprintf("wildcardtest%s.com", uniq)
-	cid, _, err = cs.UpsertCompany(fmt.Sprintf("WildcardCo %s", uniq), "")
+	cid, _, err = cs.UpsertCompany("WildcardCo "+uniq, "")
 	if err != nil {
 		t.Fatalf("UpsertCompany: %v", err)
 	}

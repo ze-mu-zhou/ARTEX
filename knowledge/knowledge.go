@@ -7,6 +7,7 @@ package knowledge
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -55,15 +56,15 @@ type Pack struct {
 var (
 	defaultOnce sync.Once
 	defaultPack *Pack
-	defaultErr  error
+	errDefault  error
 )
 
 // Default returns the embedded pack, loading it once. A malformed embedded pack
 // is a build error, not a runtime condition; the error is returned so a caller
 // can fail at startup.
 func Default() (*Pack, error) {
-	defaultOnce.Do(func() { defaultPack, defaultErr = Load() })
-	return defaultPack, defaultErr
+	defaultOnce.Do(func() { defaultPack, errDefault = Load() })
+	return defaultPack, errDefault
 }
 
 // Load parses the embedded sources. It is exported for tests and for callers
@@ -165,7 +166,7 @@ func (p *Pack) Lookup(source, id string) (Entry, bool) {
 // number of matches before the limit. An exact id wins and returns one entry.
 func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 	if p == nil {
-		return nil, 0, fmt.Errorf("knowledge pack is not loaded")
+		return nil, 0, errors.New("knowledge pack is not loaded")
 	}
 	s, ok := p.sources[strings.ToLower(strings.TrimSpace(source))]
 	if !ok {
@@ -173,14 +174,14 @@ func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 	}
 	q := strings.TrimSpace(query)
 	if q == "" {
-		return nil, 0, fmt.Errorf("query is required")
+		return nil, 0, errors.New("query is required")
 	}
 	if i, ok := s.byID[strings.ToUpper(q)]; ok {
 		return []Entry{s.entries[i]}, 1, nil
 	}
 	tokens := strings.Fields(strings.ToLower(q))
 	if len(tokens) == 0 {
-		return nil, 0, fmt.Errorf("query is required")
+		return nil, 0, errors.New("query is required")
 	}
 	type hit struct {
 		entry Entry
@@ -189,25 +190,10 @@ func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 	hits := make([]hit, 0, 16)
 	lowerQuery := strings.ToLower(q)
 	for _, e := range s.entries {
-		hay := strings.ToLower(strings.Join([]string{
-			e.ID, e.Name, strings.Join(e.Category, " "), e.Status, e.Description,
-		}, " "))
-		if !containsAll(hay, tokens) {
-			continue
+		score := searchScore(e, lowerQuery, tokens)
+		if score > 0 {
+			hits = append(hits, hit{entry: e, score: score})
 		}
-		score := 1
-		name := strings.ToLower(e.Name)
-		id := strings.ToLower(e.ID)
-		switch {
-		case strings.HasPrefix(name, lowerQuery):
-			score += 4
-		case strings.Contains(name, lowerQuery):
-			score += 3
-		}
-		if strings.HasPrefix(id, lowerQuery) {
-			score += 2
-		}
-		hits = append(hits, hit{entry: e, score: score})
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
@@ -230,6 +216,28 @@ func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 		out[i] = hits[i].entry
 	}
 	return out, total, nil
+}
+
+func searchScore(e Entry, lowerQuery string, tokens []string) int {
+	hay := strings.ToLower(strings.Join([]string{
+		e.ID, e.Name, strings.Join(e.Category, " "), e.Status, e.Description,
+	}, " "))
+	if !containsAll(hay, tokens) {
+		return 0
+	}
+	score := 1
+	name := strings.ToLower(e.Name)
+	id := strings.ToLower(e.ID)
+	switch {
+	case strings.HasPrefix(name, lowerQuery):
+		score += 4
+	case strings.Contains(name, lowerQuery):
+		score += 3
+	}
+	if strings.HasPrefix(id, lowerQuery) {
+		score += 2
+	}
+	return score
 }
 
 func containsAll(hay string, tokens []string) bool {

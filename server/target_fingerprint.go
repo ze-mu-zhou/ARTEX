@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -155,7 +154,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		},
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sanitizedURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, sanitizedURL, http.NoBody)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -164,7 +163,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 		return nil, 0, err
 	}
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	ct := resp.Header.Get("Content-Type")
 	bodyStr := string(bodyBytes)
@@ -283,7 +282,7 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 	if len(warnings) > 0 {
 		summary += "; WARNING: " + strings.Join(warnings, " | ")
 	}
-	evBytes, _ := json.Marshal(fp)
+	evBytes := encodeJSON(fp)
 	payload := map[string]any{
 		"subtype":     db.FactSubtypeTargetFingerprint,
 		"fingerprint": fp,
@@ -313,18 +312,18 @@ func (s *Server) FingerprintTarget(ctx context.Context, t *Task, goalURL string)
 }
 
 func probeHeadThenGet(ctx context.Context, client *http.Client, target string) int {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, http.NoBody)
 	if err != nil {
 		return 0
 	}
 	resp, err := client.Do(req)
 	if err == nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			return resp.StatusCode
 		}
 	}
-	reqGet, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	reqGet, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {
 		return 0
 	}
@@ -333,7 +332,7 @@ func probeHeadThenGet(ctx context.Context, client *http.Client, target string) i
 		return 0
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(respGet.Body, 4096))
-	respGet.Body.Close()
+	_ = respGet.Body.Close()
 	return respGet.StatusCode
 }
 

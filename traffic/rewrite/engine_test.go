@@ -97,7 +97,7 @@ func TestRequestActions(t *testing.T) {
 		Action{Type: ActionReplaceBody, Regex: `(\w+) there`, Value: "$1, $1"}))
 	res := s.Apply(PhaseRequest, Input{Request: req})
 	got := res.Request
-	if !res.Changed || got.Method != "POST" || got.URL.String() != "http://h.example/new/path?q=20" || string(got.Body) != "hello, hello" {
+	if !res.Changed || got.Method != http.MethodPost || got.URL.String() != "http://h.example/new/path?q=20" || string(got.Body) != "hello, hello" {
 		t.Fatalf("method=%s url=%s body=%q", got.Method, got.URL, got.Body)
 	}
 	wantHeader := http.Header{"Cookie": {"sid=xyz", "theme=dark"}, "X-Keep": {"k"}, "X-New": {"v"}}
@@ -203,7 +203,7 @@ func TestRuleAtomicFailOpen(t *testing.T) {
 	res := s.Apply(PhaseRequest, Input{Request: req})
 	wantLines(t, res.Lines, "1:set_header:header:X-First:applied:", "2:replace_body:body:error:expansion_limit", "3:set_header:header:X-Third:applied:")
 	got := res.Request
-	if got.Method != "GET" || got.Header.Get("X-Second") != "" || !bytes.Equal(got.Body, req.Body) {
+	if got.Method != http.MethodGet || got.Header.Get("X-Second") != "" || !bytes.Equal(got.Body, req.Body) {
 		t.Fatalf("rule 2 left a trace on the request: method=%s header=%v", got.Method, got.Header)
 	}
 	if got.Header.Get("X-First") != "1" || got.Header.Get("X-Third") != "3" {
@@ -516,7 +516,10 @@ func TestSensitiveValueNeverTraced(t *testing.T) {
 		t.Helper()
 		plain := sha256Hex([]byte(secret))
 		for _, l := range res.Lines {
-			blob, _ := json.Marshal(l)
+			blob, err := json.Marshal(l)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if strings.Contains(string(blob)+string(l.After), secret) || l.AfterHash == plain || l.BeforeHash == plain {
 				t.Fatalf("the sensitive value, or a plain hash of it, is in line %+v", l)
 			}
@@ -614,17 +617,18 @@ func TestRuleSnapshot(t *testing.T) {
 		}
 	}
 	var snap struct {
-		ID       int64
-		Name     string
-		Phase    string
-		Priority int
-		Matchers Matchers
+		ID       int64    `json:"id"`
+		Name     string   `json:"name"`
+		Phase    string   `json:"phase"`
+		Priority int      `json:"priority"`
+		Matchers Matchers `json:"matchers"`
 		Actions  []struct {
-			Type, Name  string
-			Value       *string
-			ValueLen    int    `json:"value_len"`
-			ValueSHA256 string `json:"value_sha256"`
-		}
+			Type        string  `json:"type"`
+			Name        string  `json:"name"`
+			Value       *string `json:"value"`
+			ValueLen    int     `json:"value_len"`
+			ValueSHA256 string  `json:"value_sha256"`
+		} `json:"actions"`
 	}
 	if err := json.Unmarshal([]byte(res.Lines[0].RuleSnapshot), &snap); err != nil {
 		t.Fatal(err)

@@ -3,6 +3,7 @@ package chatbridge
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -90,9 +91,9 @@ func (d Decision) String() string {
 		return "muted"
 	case DecisionHandled:
 		return "handled"
-	default:
-		return "ignored"
+	case DecisionIgnored:
 	}
+	return "ignored"
 }
 
 // Router applies the transport-independent rules to an update and picks the
@@ -267,10 +268,5 @@ func parseCommand(text, botUserName string) (name, args string, forOther bool) {
 }
 
 func contains(list []string, v string) bool {
-	for _, s := range list {
-		if s == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, v)
 }

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -230,6 +231,5 @@ func mustCreateExploration(t *testing.T) int64 {
 }
 
 func itoa(v int64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+	return strconv.FormatInt(v, 10)
 }

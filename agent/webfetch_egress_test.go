@@ -6,13 +6,15 @@ import (
 	"sync/atomic"
 	"testing"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // pinNoiseOff runs t with the off noise profile, whatever ARTEX_NOISE_PROFILE says.
 func pinNoiseOff(t *testing.T) {
+	t.Helper()
 	old := egressGovernor
 	egressGovernor = func() *egress.Governor { return egress.New(egress.Profile{Name: "off"}) }
 	t.Cleanup(func() { egressGovernor = old })
@@ -34,7 +36,7 @@ func TestWebFetchProfileDoesNotCache(t *testing.T) {
 	tool := governedFetch{inner}
 	ctx := intercept.WithTargetScope(t.Context(), intercept.TargetScope{TaskID: "7"})
 	for range 2 {
-		res, err := tool.Call(ctx, json.RawMessage(fetchInputJSON(pair.start)), &actool.ToolContext{})
+		res, err := tool.Call(ctx, json.RawMessage(fetchInputJSON(t, pair.start)), &actool.ToolContext{})
 		if err != nil || res.IsError {
 			t.Fatalf("WebFetch: err=%v result=%q", err, res.Flatten())
 		}

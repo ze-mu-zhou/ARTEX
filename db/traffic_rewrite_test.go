@@ -129,7 +129,7 @@ func TestTrafficRewriteRuleCRUDSealed(t *testing.T) {
 	if _, err := d.UpdateTrafficRewriteRule(r.ID, func(s TrafficRewriteRule) (TrafficRewriteRule, error) {
 		s.Name = "t-rw-never"
 		return s, errEdit
-	}); err != errEdit {
+	}); !errors.Is(err, errEdit) {
 		t.Fatalf("edit error = %v", err)
 	}
 	if got, _ := d.GetTrafficRewriteRule(r.ID); got.Name != "t-rw-crud2" {
@@ -186,7 +186,7 @@ func TestTrafficRewriteRuleCRUDSealed(t *testing.T) {
 func TestTrafficRewriteRuleLimits(t *testing.T) {
 	d := openRewriteRules(t)
 	var enabled, disabled []int64
-	for i := 0; i < MaxTrafficRewriteRules; i++ {
+	for i := range MaxTrafficRewriteRules {
 		on := i < MaxEnabledTrafficRewriteRules
 		r, err := d.CreateTrafficRewriteRule(rewriteRule(fmt.Sprintf("t-rw-limit-%03d", i), on))
 		if err != nil {
@@ -200,13 +200,13 @@ func TestTrafficRewriteRuleLimits(t *testing.T) {
 	}
 	enable := func(s TrafficRewriteRule) (TrafficRewriteRule, error) { s.Enabled = true; return s, nil }
 
-	if _, err := d.CreateTrafficRewriteRule(rewriteRule("t-rw-limit-over", false)); err != ErrTrafficRewriteRuleLimit {
+	if _, err := d.CreateTrafficRewriteRule(rewriteRule("t-rw-limit-over", false)); !errors.Is(err, ErrTrafficRewriteRuleLimit) {
 		t.Fatalf("101st rule: %v", err)
 	}
-	if err := d.ToggleTrafficRewriteRule(disabled[0], true); err != ErrTrafficRewriteEnabledLimit {
+	if err := d.ToggleTrafficRewriteRule(disabled[0], true); !errors.Is(err, ErrTrafficRewriteEnabledLimit) {
 		t.Fatalf("51st enabled rule by toggle: %v", err)
 	}
-	if _, err := d.UpdateTrafficRewriteRule(disabled[0], enable); err != ErrTrafficRewriteEnabledLimit {
+	if _, err := d.UpdateTrafficRewriteRule(disabled[0], enable); !errors.Is(err, ErrTrafficRewriteEnabledLimit) {
 		t.Fatalf("51st enabled rule by update: %v", err)
 	}
 	// At the limit an enabled rule can still be saved, and toggled on again.
@@ -220,7 +220,7 @@ func TestTrafficRewriteRuleLimits(t *testing.T) {
 	if err := d.DeleteTrafficRewriteRule(disabled[1]); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.CreateTrafficRewriteRule(rewriteRule("t-rw-limit-on", true)); err != ErrTrafficRewriteEnabledLimit {
+	if _, err := d.CreateTrafficRewriteRule(rewriteRule("t-rw-limit-on", true)); !errors.Is(err, ErrTrafficRewriteEnabledLimit) {
 		t.Fatalf("51st enabled rule by create: %v", err)
 	}
 	// Disabling one frees a slot.
@@ -243,12 +243,12 @@ func TestTrafficRewriteRuleLimits(t *testing.T) {
 // than the one that sealed the rules is refused at startup.
 func TestTrafficRewriteRuleBackfillAndKeyChecks(t *testing.T) {
 	d := openRewriteRules(t)
-	var legacy, clear int64
+	var legacy, clearID int64
 	ins := `INSERT INTO traffic_rewrite_rules(name, phase, matchers, actions) VALUES ($1, 'request', $2::jsonb, $3::jsonb) RETURNING id`
 	if err := d.QueryRow(ins, "t-rw-legacy", rewriteMatchersPlain, rewriteActionsPlain).Scan(&legacy); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.QueryRow(ins, "t-rw-legacy-empty", `{}`, rewriteActionsPlain).Scan(&clear); err != nil {
+	if err := d.QueryRow(ins, "t-rw-legacy-empty", `{}`, rewriteActionsPlain).Scan(&clearID); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(secretKeyEnv, base64.StdEncoding.EncodeToString(testSecretKey))
@@ -256,7 +256,7 @@ func TestTrafficRewriteRuleBackfillAndKeyChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRewriteRuleSealed(t, d, legacy)
-	if m, a := rawRewriteRule(t, d, clear); m != "{}" || !isSealed(colRewriteActions, a) {
+	if m, a := rawRewriteRule(t, d, clearID); m != "{}" || !isSealed(colRewriteActions, a) {
 		t.Fatalf("empty matchers must stay {}, got %s; actions %s", m, a)
 	}
 	firstMatchers, firstActions := rawRewriteRule(t, d, legacy)
@@ -278,7 +278,7 @@ func TestTrafficRewriteRuleBackfillAndKeyChecks(t *testing.T) {
 	t.Setenv(secretKeyEnv, "")
 	dir := t.TempDir()
 	withRules := encryptedCount(t, d, dir)
-	if err := d.DeleteTrafficRewriteRule(clear); err != nil {
+	if err := d.DeleteTrafficRewriteRule(clearID); err != nil {
 		t.Fatal(err)
 	}
 	if n := encryptedCount(t, d, dir); withRules-n != 1 {

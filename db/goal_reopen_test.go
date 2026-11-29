@@ -1,13 +1,9 @@
 package db
 
-import (
-	"context"
-	"testing"
-)
+import "testing"
 
 func TestFindingStatusReopensProvedGoals(t *testing.T) {
 	d := notifyTestDB(t)
-	ctx := context.Background()
 
 	newTaskWithProvedGoal := func(t *testing.T, label string) (taskID int64, es *ExplorationStore, findingID, findingNodeID, goalID int64) {
 		t.Helper()
@@ -21,7 +17,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rec, err := es.RecordFinding(ctx, RecordFindingInput{
+		rec, err := es.RecordFinding(t.Context(), RecordFindingInput{
 			TaskID:        task.ID,
 			ExplorationID: task.ExplorationID,
 			VulnClass:     "sqli",
@@ -81,7 +77,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 			t.Run(status, func(t *testing.T) {
 				_, es, fid, fnid, gid := newTaskWithProvedGoal(t, "single-"+status)
 				vBefore := goalContentVersion(t, gid)
-				_, found, _, err := d.SetFindingStatusWithNotify(ctx, fid, status)
+				_, found, _, err := d.SetFindingStatusWithNotify(t.Context(), fid, status)
 				if err != nil || !found {
 					t.Fatalf("SetFindingStatusWithNotify(%s): found=%v err=%v", status, found, err)
 				}
@@ -97,7 +93,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 	t.Run("bulk_status_path_reopens_all_proved_goals", func(t *testing.T) {
 		_, es1, fid1, fnid1, gid1 := newTaskWithProvedGoal(t, "bulk-1")
 		_, es2, fid2, fnid2, gid2 := newTaskWithProvedGoal(t, "bulk-2")
-		res, err := d.SetFindingStatusesWithNotify(ctx, []int64{fid1, fid2}, FindingFalsePositive)
+		res, err := d.SetFindingStatusesWithNotify(t.Context(), []int64{fid1, fid2}, FindingFalsePositive)
 		if err != nil || len(res) != 2 {
 			t.Fatalf("SetFindingStatusesWithNotify: res=%+v err=%v", res, err)
 		}
@@ -110,7 +106,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 	t.Run("retest_path_uses_same_tx_semantics", func(t *testing.T) {
 		_, es, fid, fnid, gid := newTaskWithProvedGoal(t, "retest")
 		// Retest concluding "fixed" calls SetFindingStatusTx(FindingFixed): goal stays met.
-		rt, conv, _, err := d.CreateFindingRetest(ctx, fid, "test")
+		rt, conv, _, err := d.CreateFindingRetest(t.Context(), fid, "test")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,10 +114,10 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 			_, _ = d.Exec(`DELETE FROM rsi_lessons WHERE id IN (SELECT lesson_id FROM rsi_lesson_evidence WHERE source_kind='retest' AND source_id=$1)`, rt.ID)
 			_ = d.DeleteConversation(conv.ID)
 		})
-		if _, err := d.StartFindingRetest(ctx, rt.ID); err != nil {
+		if _, err := d.StartFindingRetest(t.Context(), rt.ID); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.RecordFindingRetestResult(ctx, conv.ID, "fixed", "patched", "verified 403"); err != nil {
+		if err := d.RecordFindingRetestResult(t.Context(), conv.ID, "fixed", "patched", "verified 403"); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.FinishFindingRetest(rt.ID, "completed", ""); err != nil {
@@ -131,16 +127,16 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 
 		// In-transaction rollback check: SetFindingStatusTx(FindingFalsePositive) reopens inside
 		// the same tx, and rolling back the tx leaves the goal met.
-		tx, err := d.BeginTx(ctx, nil)
+		tx, err := d.BeginTx(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, found, changed, _, err := SetFindingStatusTx(ctx, tx, fid, FindingFalsePositive); err != nil || !found || !changed {
+		if _, found, changed, _, err := SetFindingStatusTx(t.Context(), tx, fid, FindingFalsePositive); err != nil || !found || !changed {
 			tx.Rollback()
 			t.Fatalf("SetFindingStatusTx: found=%v changed=%v err=%v", found, changed, err)
 		}
 		var stateInTx string
-		if err := tx.QueryRowContext(ctx, `SELECT state FROM exploration_nodes WHERE id=$1`, gid).Scan(&stateInTx); err != nil {
+		if err := tx.QueryRowContext(t.Context(), `SELECT state FROM exploration_nodes WHERE id=$1`, gid).Scan(&stateInTx); err != nil {
 			tx.Rollback()
 			t.Fatal(err)
 		}
@@ -155,7 +151,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 
 	t.Run("finding_that_never_proved_a_goal_does_not_touch_other_goals", func(t *testing.T) {
 		taskID, es, _, fnid1, gid1 := newTaskWithProvedGoal(t, "unlinked")
-		rec2, err := es.RecordFinding(ctx, RecordFindingInput{
+		rec2, err := es.RecordFinding(t.Context(), RecordFindingInput{
 			TaskID:        taskID,
 			ExplorationID: es.ID(),
 			VulnClass:     "xss",
@@ -170,7 +166,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 		t.Cleanup(func() {
 			_, _ = d.Exec(`DELETE FROM rsi_lessons WHERE id IN (SELECT lesson_id FROM rsi_lesson_evidence WHERE source_kind='finding' AND source_id=$1)`, rec2.FindingID)
 		})
-		if _, found, _, err := d.SetFindingStatusWithNotify(ctx, rec2.FindingID, FindingFalsePositive); err != nil || !found {
+		if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), rec2.FindingID, FindingFalsePositive); err != nil || !found {
 			t.Fatalf("SetFindingStatusWithNotify(unlinked): found=%v err=%v", found, err)
 		}
 		assertGoalState(t, es, gid1, "met")
@@ -179,7 +175,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 
 	t.Run("risk_accepted_keeps_proved_goal_met", func(t *testing.T) {
 		_, es, fid, fnid, gid := newTaskWithProvedGoal(t, "risk-accepted")
-		if _, found, _, err := d.SetFindingStatusWithNotify(ctx, fid, FindingRiskAccepted); err != nil || !found {
+		if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), fid, FindingRiskAccepted); err != nil || !found {
 			t.Fatalf("SetFindingStatusWithNotify(risk_accepted): found=%v err=%v", found, err)
 		}
 		assertGoalState(t, es, gid, "met")
@@ -188,7 +184,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 
 	t.Run("stays_met_when_another_valid_finding_proves_goal", func(t *testing.T) {
 		taskID, es, fidA, fnidA, gid := newTaskWithProvedGoal(t, "multi-finding-A")
-		recB, err := es.RecordFinding(ctx, RecordFindingInput{
+		recB, err := es.RecordFinding(t.Context(), RecordFindingInput{
 			TaskID:        taskID,
 			ExplorationID: es.ID(),
 			VulnClass:     "sqli",
@@ -203,7 +199,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 		t.Cleanup(func() {
 			_, _ = d.Exec(`DELETE FROM rsi_lessons WHERE id IN (SELECT lesson_id FROM rsi_lesson_evidence WHERE source_kind='finding' AND source_id=$1)`, recB.FindingID)
 		})
-		if _, found, _, err := d.SetFindingStatusWithNotify(ctx, recB.FindingID, FindingConfirmed); err != nil || !found {
+		if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), recB.FindingID, FindingConfirmed); err != nil || !found {
 			t.Fatalf("confirm finding B: found=%v err=%v", found, err)
 		}
 		if err := es.Link(recB.NodeID, RelProves, gid); err != nil {
@@ -211,7 +207,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 		}
 
 		// Invalidating A while confirmed B still proves the goal must keep the goal met.
-		if _, found, _, err := d.SetFindingStatusWithNotify(ctx, fidA, FindingFalsePositive); err != nil || !found {
+		if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), fidA, FindingFalsePositive); err != nil || !found {
 			t.Fatalf("invalidate finding A: found=%v err=%v", found, err)
 		}
 		assertGoalState(t, es, gid, "met")
@@ -219,7 +215,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 		assertProvesEdgeKept(t, recB.NodeID, gid)
 
 		// Once B is also invalidated, no valid proof remains and the goal reopens.
-		if _, found, _, err := d.SetFindingStatusWithNotify(ctx, recB.FindingID, FindingFalsePositive); err != nil || !found {
+		if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), recB.FindingID, FindingFalsePositive); err != nil || !found {
 			t.Fatalf("invalidate finding B: found=%v err=%v", found, err)
 		}
 		assertGoalState(t, es, gid, "open")
@@ -242,7 +238,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, found, _, err := d.SetFindingStatusWithNotify(ctx, fidA, FindingFalsePositive); err != nil || !found {
+		if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), fidA, FindingFalsePositive); err != nil || !found {
 			t.Fatalf("invalidate finding A: found=%v err=%v", found, err)
 		}
 		assertGoalState(t, es, gid, "met")
@@ -269,7 +265,7 @@ func TestFindingStatusReopensProvedGoals(t *testing.T) {
 				if err := es.Link(factID, RelProves, gid); err != nil {
 					t.Fatal(err)
 				}
-				if _, found, _, err := d.SetFindingStatusWithNotify(ctx, fidA, FindingFalsePositive); err != nil || !found {
+				if _, found, _, err := d.SetFindingStatusWithNotify(t.Context(), fidA, FindingFalsePositive); err != nil || !found {
 					t.Fatalf("invalidate finding A: found=%v err=%v", found, err)
 				}
 				assertGoalState(t, es, gid, "open")

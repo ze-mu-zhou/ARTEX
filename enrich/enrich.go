@@ -28,7 +28,7 @@ import (
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
 )
 
-type jobKind int
+type jobKind byte
 
 const (
 	jobDNS  jobKind = iota // resolve a domain
@@ -85,7 +85,7 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
 	}
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go e.worker()
 	}
 	return e
@@ -103,19 +103,21 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 // off by default), so a changed profile applies without rebuilding the client.
 func buildClient(proxy func() string) *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // This observation-only transport accepts self-signed and recording-proxy certificates. Peer identity is unverified.
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 		DialContext:         intercept.PinnedDialer("enrich", true),
 	}
 	if proxy != nil {
+		// net/http uses a nil proxy URL for a direct connection.
+		direct := http.ProxyURL(nil)
 		tr.Proxy = func(req *http.Request) (*url.URL, error) {
 			if intercept.GateOn(req.Context()) {
-				return nil, nil // direct: the dialer decides on the target
+				return direct(req) // the dialer decides on the target
 			}
 			p := proxy()
 			if p == "" {
-				return nil, nil // direct
+				return direct(req)
 			}
 			return url.Parse(p)
 		}
@@ -206,33 +208,26 @@ func (e *Engine) doDNS(id int64, host string) {
 	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
 	// Upsert resolved IPs into the asset store.
 	for _, ip := range ips {
-		_, _ = e.as.UpsertIP(db.UpsertIPReq{
+		if _, err := e.as.UpsertIP(db.UpsertIPReq{
 			IP:           ip,
 			BoundDomains: []string{host},
-		})
+		}); err != nil {
+			slog.Warn("persist asset observation", "operation", "UpsertIP", "id", id, "err", err)
+		}
 	}
 	// Record A records as subdomains if host looks like a subdomain.
-	for _, a := range data.A {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
-			Domain:      host,
-			RecordType:  "A",
-			RecordValue: []string{a},
-		})
+	record := func(kind string, values []string) {
+		for _, value := range values {
+			if _, err := e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+				Domain: host, RecordType: kind, RecordValue: []string{value},
+			}); err != nil {
+				slog.Warn("persist DNS record", "type", kind, "id", id, "err", err)
+			}
+		}
 	}
-	for _, aaaa := range data.AAAA {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
-			Domain:      host,
-			RecordType:  "AAAA",
-			RecordValue: []string{aaaa},
-		})
-	}
-	for _, cname := range data.CNAME {
-		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
-			Domain:      host,
-			RecordType:  "CNAME",
-			RecordValue: []string{cname},
-		})
-	}
+	record("A", data.A)
+	record("AAAA", data.AAAA)
+	record("CNAME", data.CNAME)
 }
 
 // ---- HTTP probe ----
@@ -244,7 +239,7 @@ func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
 	if host == "" {
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
 		return
 	}
@@ -253,17 +248,26 @@ func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			slog.Debug("close HTTP response body", "err", err)
+		}
+	}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // cap 1 MiB
+	if err != nil {
+		slog.Debug("read partial HTTP observation", "id", id, "err", err)
+	}
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+	if _, err := e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,
 		ContentLength: &bodyLen,
 		PageTitle:     title,
-	})
+	}); err != nil {
+		slog.Warn("persist asset observation", "operation", "UpsertHTTPService", "id", id, "err", err)
+	}
 }
 
 func extractTitle(body []byte) string {

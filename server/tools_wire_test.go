@@ -5,9 +5,10 @@ import (
 	"encoding/json"
 	"testing"
 
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 func names(tools []actool.CoreTool) map[string]actool.CoreTool {
@@ -169,7 +170,7 @@ ON CONFLICT (key) DO UPDATE SET schema=EXCLUDED.schema`, k, schema); err != nil 
 	}
 	before, beforeRequired, beforeBlank := read(key), read(probeRequired), read(probeBlank)
 
-	s.healListTaskCredentialsSchema()
+	s.healListTaskCredentialsSchema(t.Context())
 
 	healed := read(key)
 	var schema map[string]any
@@ -186,7 +187,7 @@ ON CONFLICT (key) DO UPDATE SET schema=EXCLUDED.schema`, k, schema); err != nil 
 		t.Errorf("heal changed description/bindings/enabled: %+v -> %+v", before, healed)
 	}
 
-	s.healListTaskCredentialsSchema()
+	s.healListTaskCredentialsSchema(t.Context())
 
 	if again := read(key); again != healed {
 		t.Errorf("second heal changed the row: %+v -> %+v", healed, again)
@@ -197,9 +198,4 @@ ON CONFLICT (key) DO UPDATE SET schema=EXCLUDED.schema`, k, schema); err != nil 
 	if got := read(probeBlank); got != beforeBlank {
 		t.Errorf("heal touched another tool key: %+v -> %+v", beforeBlank, got)
 	}
-}
-
-func mustJSON(v any) json.RawMessage {
-	b, _ := json.Marshal(v)
-	return b
 }

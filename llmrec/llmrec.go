@@ -12,9 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // errStreamAbandoned marks a stream whose consumer stopped reading before
@@ -40,7 +41,10 @@ func TaskIDFrom(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	taskID, _ := ctx.Value(taskIDContextKey{}).(string)
+	taskID, ok := ctx.Value(taskIDContextKey{}).(string)
+	if !ok {
+		return ""
+	}
 	return strings.TrimSpace(taskID)
 }
 
@@ -62,7 +66,10 @@ func workerFrom(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	worker, _ := ctx.Value(workerContextKey{}).(string)
+	worker, ok := ctx.Value(workerContextKey{}).(string)
+	if !ok {
+		return ""
+	}
 	return strings.TrimSpace(worker)
 }
 
@@ -90,7 +97,7 @@ func WithStopSink(ctx context.Context, sink func(stopReason string)) context.Con
 
 // reportStop hands stopReason to the ctx stop sink, if one is attached.
 func reportStop(ctx context.Context, stopReason string) {
-	if sink, _ := ctx.Value(stopSinkContextKey{}).(func(string)); sink != nil {
+	if sink, ok := ctx.Value(stopSinkContextKey{}).(func(string)); ok && sink != nil {
 		sink(stopReason)
 	}
 }
@@ -160,17 +167,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	collectContext := ContextTelemetryEnabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
-	parsedID, worker := parseSession(session)
-	if ov := workerFrom(ctx); ov != "" {
-		worker = ov
-	}
-	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		// Backward compatibility for non-task callers. For task calls, the task
-		// runtime always supplies the registry id explicitly.
-		taskID = parsedID
-	}
+	taskID, worker, expID := recordingScope(ctx, session)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {
@@ -190,14 +187,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
-		var (
-			textBuf     strings.Builder
-			thinkingBuf strings.Builder
-			usage       llm.Usage
-			stopReason  string
-			streamErr   error
-			complete    bool // message_stop was seen
-		)
+		var response streamResponse
 
 		finished := false
 		finish := func(err error) {
@@ -210,72 +200,100 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(ctx, taskID, expID, worker, response.usage, int(time.Since(start).Milliseconds()), status)
 			// Context size telemetry (on by default) — independent of recordBodies.
 			if collectContext {
-				r.recordContext(taskID, worker, ctxMetrics, usage, status)
+				r.recordContext(taskID, worker, ctxMetrics, response.usage, status)
 			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				r.record(session, taskID, worker, reqBody, capt, start, response.textBuf.String(), response.thinkingBuf.String(), response.usage, response.stopReason, err)
 			}
 		}
 		defer func() { finish(ctx.Err()) }()
 
 		for ev, err := range r.inner.Stream(ctx, req) {
 			if err != nil {
-				streamErr = err
-				finish(streamErr)
-				if !yield(ev, err) {
-					return
-				}
-				return
+				finish(err)
+				yield(ev, err)
 			}
-			// Always track usage (cheap); accumulate text/thinking only for bodies.
-			// message_start carries the input side (input + cache) and is added.
-			// Since Norma v0.4.7 message_delta also echoes that input side next to the
-			// output, so it is folded with llm.Usage.MergeEcho (max on echoed fields,
-			// sum on output), as llm.Accumulator does; Add would count the input and
-			// cache twice. An output-only delta folds the same either way.
-			switch ev.Type {
-			case llm.SETextDelta:
-				if recordBodies {
-					textBuf.WriteString(ev.Text)
-				}
-			case llm.SEThinkingDelta:
-				if recordBodies {
-					thinkingBuf.WriteString(ev.Text)
-				}
-			case llm.SEMessageStart:
-				usage.Add(ev.Usage)
-			case llm.SEMessageDelta:
-				if ev.StopReason != "" {
-					stopReason = ev.StopReason
-				}
-				usage.MergeEcho(ev.Usage)
-			case llm.SEMessageStop:
-				complete = true
-			}
+			response.add(ev, recordBodies)
 			if !yield(ev, err) {
 				// The consumer stopped early. Decide the status here from what
 				// is known, not later in the deferred finish: the call only
 				// counts as "ok" if message_stop arrived and ctx is live.
-				switch {
-				case ctx.Err() != nil:
-					finish(ctx.Err())
-				case !complete:
-					finish(errStreamAbandoned)
-				default:
-					finish(nil)
-				}
+				finish(response.consumerStopError(ctx))
 				return
 			}
 		}
 
 		// Stream completed normally.
-		reportStop(ctx, stopReason)
-		finish(streamErr)
+		reportStop(ctx, response.stopReason)
+		finish(nil)
 	}
+}
+
+type streamResponse struct {
+	textBuf     strings.Builder
+	thinkingBuf strings.Builder
+	usage       llm.Usage
+	stopReason  string
+	complete    bool // message_stop was seen
+}
+
+func (s *streamResponse) add(ev llm.StreamEvent, recordBodies bool) {
+	// Always track usage (cheap); accumulate text/thinking only for bodies.
+	// message_start carries the input side (input + cache) and is added.
+	// Since Norma v0.4.7 message_delta also echoes that input side next to the
+	// output, so it is folded with llm.Usage.MergeEcho (max on echoed fields,
+	// sum on output), as llm.Accumulator does; Add would count the input and
+	// cache twice. An output-only delta folds the same either way.
+	switch ev.Type {
+	case llm.SETextDelta:
+		if recordBodies {
+			s.textBuf.WriteString(ev.Text)
+		}
+	case llm.SEThinkingDelta:
+		if recordBodies {
+			s.thinkingBuf.WriteString(ev.Text)
+		}
+	case llm.SEMessageStart:
+		s.usage.Add(ev.Usage)
+	case llm.SEMessageDelta:
+		if ev.StopReason != "" {
+			s.stopReason = ev.StopReason
+		}
+		s.usage.MergeEcho(ev.Usage)
+	case llm.SEMessageStop:
+		s.complete = true
+	case llm.SEThinkingSignature, llm.SEToolUseStart, llm.SEToolInputJSON, llm.SEToolUseSignature, llm.SERedactedThinking:
+		// These events carry no recorded text, thinking deltas, or usage.
+	}
+}
+
+func (s *streamResponse) consumerStopError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.complete {
+		return errStreamAbandoned
+	}
+	return nil
+}
+
+func recordingScope(ctx context.Context, session string) (taskID, worker string, expID int64) {
+	parsedID, worker := parseSession(session)
+	if ov := workerFrom(ctx); ov != "" {
+		worker = ov
+	}
+	expID = db.ParseExpID(parsedID)
+	taskID = TaskIDFrom(ctx)
+	if taskID == "" {
+		// Backward compatibility for non-task callers. For task calls, the task
+		// runtime always supplies the registry id explicitly.
+		taskID = parsedID
+	}
+	return taskID, worker, expID
 }
 
 // Complete implements the atomic completion path while preserving the same
@@ -285,15 +303,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	collectContext := ContextTelemetryEnabled()
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
-	parsedID, worker := parseSession(session)
-	if ov := workerFrom(ctx); ov != "" {
-		worker = ov
-	}
-	expID := db.ParseExpID(parsedID)
-	taskID := TaskIDFrom(ctx)
-	if taskID == "" {
-		taskID = parsedID
-	}
+	taskID, worker, expID := recordingScope(ctx, session)
 
 	var ctxMetrics ContextMetrics
 	if collectContext {
@@ -319,7 +329,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		r.recordContext(taskID, worker, ctxMetrics, usage, status)
 	}
 	if recordBodies {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+		r.record(session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
 	return msg, stopReason, usage, err
 }
@@ -343,7 +353,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
-	if sink, _ := ctx.Value(usageSinkContextKey{}).(func(llm.Usage)); sink != nil {
+	if sink, ok := ctx.Value(usageSinkContextKey{}).(func(llm.Usage)); ok && sink != nil {
 		sink(usage)
 	}
 	if r.pg == nil {
@@ -370,7 +380,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+func (r *Recorder) record(session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""
@@ -393,13 +403,12 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	if thinking != "" {
 		resp["thinking"] = thinking
 	}
-	respBody, _ := json.Marshal(resp)
-
-	model := ""
-	if len(req.System) > 0 {
-		// model is not in CompletionRequest; use the configured model name
+	respBody, marshalErr := json.Marshal(resp)
+	if marshalErr != nil {
+		slog.Error("encode LLM response for recording", "err", marshalErr)
 	}
-	model = r.model
+
+	model := r.model
 
 	rec := &db.LLMRecord{
 		SessionID:    session,
@@ -462,6 +471,10 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 	if len(req.Stop) > 0 {
 		m["stop"] = req.Stop
 	}
-	b, _ := json.Marshal(m)
+	b, err := json.Marshal(m)
+	if err != nil {
+		slog.Error("encode LLM request for recording", "err", err)
+		return ""
+	}
 	return string(b)
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"strconv"
@@ -67,7 +68,10 @@ func (s *scanIngest) full() bool {
 // typed fields only, the detail is the compact JSON of detail as one Go-quoted
 // inert string.
 func (s *scanIngest) fact(summary string, detail any) {
-	b, _ := json.Marshal(detail)
+	b, err := json.Marshal(detail)
+	if err != nil {
+		slog.Debug("could not encode fact detail", "error_type", fmt.Sprintf("%T", err))
+	}
 	s.Facts = append(s.Facts, factItem{Summary: summary, Detail: strconv.Quote(string(b)), Source: factSourceToolOutput})
 }
 
@@ -230,14 +234,7 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	}
 	s.hosts[ip] = true
 	detail := map[string]any{"ip": ip, "hostnames": h.Names, "os": h.OS}
-	var bound []string
-	for _, n := range h.Names {
-		// Only the name the operator scanned is bound to the IP; a PTR name is
-		// third-party data and stays in the fact detail.
-		if hn := scanHost(n.Name); n.Type == "user" && hn != "" && net.ParseIP(hn) == nil {
-			bound = append(bound, hn)
-		}
-	}
+	bound := nmapBoundDomains(h)
 	var open []db.PortService
 	var list []string
 	var ports []map[string]any
@@ -269,6 +266,11 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	}
 	s.Assets = append(s.Assets, assetInputItem{Type: "ip", IP: ip, BoundDomains: bound, OpenPorts: open})
 	s.note("hosts", fmt.Sprintf("%s (%d open ports)", ip, len(list)))
+	detail["ports"] = ports
+	s.fact(nmapHostSummary(ip, list), detail)
+}
+
+func nmapHostSummary(ip string, list []string) string {
 	shown := list
 	if len(shown) > 50 {
 		shown = shown[:50]
@@ -277,8 +279,19 @@ func (s *scanIngest) addNmapHost(h nmapHost) {
 	if len(list) > len(shown) {
 		summary += fmt.Sprintf(" and %d more", len(list)-len(shown))
 	}
-	detail["ports"] = ports
-	s.fact(summary, detail)
+	return summary
+}
+
+func nmapBoundDomains(h nmapHost) []string {
+	var bound []string
+	for _, n := range h.Names {
+		// Only the name the operator scanned is bound to the IP; a PTR name is
+		// third-party data and stays in the fact detail.
+		if hn := scanHost(n.Name); n.Type == "user" && hn != "" && net.ParseIP(hn) == nil {
+			bound = append(bound, hn)
+		}
+	}
+	return bound
 }
 
 // readJSONLines calls fn with each non-blank line of r, and returns the number

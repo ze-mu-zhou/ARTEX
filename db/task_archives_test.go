@@ -2,40 +2,32 @@ package db
 
 import (
 	"bytes"
+	"database/sql"
+	"strconv"
+
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
-type archiveJSONTestRows struct {
-	values [][]byte
-	next   int
-}
-
-func (r *archiveJSONTestRows) Next() bool {
-	if r.next >= len(r.values) {
-		return false
+func archiveTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	conn, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
 	}
-	r.next++
-	return true
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return conn
 }
-
-func (r *archiveJSONTestRows) Scan(dest ...any) error {
-	if len(dest) != 1 || r.next == 0 || r.next > len(r.values) {
-		return fmt.Errorf("invalid archive test row scan")
-	}
-	target, ok := dest[0].(*[]byte)
-	if !ok {
-		return fmt.Errorf("archive test row destination is %T", dest[0])
-	}
-	*target = append((*target)[:0], r.values[r.next-1]...)
-	return nil
-}
-
-func (r *archiveJSONTestRows) Err() error { return nil }
 
 func TestQueryArchiveRowsStreamsJSON(t *testing.T) {
 	payload := strings.Repeat("large request/response payload ", 64*1024)
@@ -49,7 +41,7 @@ func TestQueryArchiveRowsStreamsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, count, err := encodeArchiveRows(&archiveJSONTestRows{values: values})
+	raw, count, err := queryArchiveRows(archiveTestDB(t), "SELECT ? UNION ALL SELECT ?", values[0], values[1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +69,7 @@ func TestWriteArchiveRowsProducesJSONSequence(t *testing.T) {
 		json.RawMessage(`{"id":2,"body":"second\\nline"}`),
 	}
 	var output bytes.Buffer
-	count, err := writeArchiveRows(&archiveJSONTestRows{values: values}, &output)
+	count, err := streamArchiveRows(archiveTestDB(t), &output, "SELECT ? UNION ALL SELECT ?", values[0], values[1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,8 +148,8 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	var assetID, findingID int64
 	defer func() {
-		_, _ = d.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, fmt.Sprint(task.ID), task.ExplorationID)
-		_, _ = d.Exec(`DELETE FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID))
+		_, _ = d.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, strconv.FormatInt(task.ID, 10), task.ExplorationID)
+		_, _ = d.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(task.ID, 10))
 		_, _ = d.Exec(`DELETE FROM skill_usage WHERE task_id=$1 OR exploration_id=$2`, task.ID, task.ExplorationID)
 		_, _ = d.Exec(`DELETE FROM tool_usage WHERE task_id=$1 OR exploration_id=$2`, task.ID, task.ExplorationID)
 		_, _ = d.DeleteFindingsByTask(task.ID)
@@ -199,7 +191,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	skillName := fmt.Sprintf("archive-skill-%d", task.ID)
 	toolName := fmt.Sprintf("archive-tool-%d", task.ID)
 	vulnclass := fmt.Sprintf("archive-vuln-%d", task.ID)
-	if err := d.InsertLLMUsage(&LLMUsage{TaskID: fmt.Sprint(task.ID), ExplorationID: task.ExplorationID, Worker: "worker", Model: "test", ProfileName: profileName, InputTokens: 11, OutputTokens: 7}); err != nil {
+	if err := d.InsertLLMUsage(&LLMUsage{TaskID: strconv.FormatInt(task.ID, 10), ExplorationID: task.ExplorationID, Worker: "worker", Model: "test", ProfileName: profileName, InputTokens: 11, OutputTokens: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.InsertSkillUsage(&SkillUsage{Skill: skillName, AgentKey: "worker", TaskID: task.ID, ExplorationID: task.ExplorationID, Found: true}); err != nil {
@@ -209,7 +201,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		t.Fatal(err)
 	}
 	if err := d.InsertLLMRecord(&LLMRecord{
-		TaskID: fmt.Sprint(task.ID), Model: "archive-model", SessionID: "archive-session",
+		TaskID: strconv.FormatInt(task.ID, 10), Model: "archive-model", SessionID: "archive-session",
 		Status: "ok", RawRequest: strings.Repeat("request", 1024), RawResponse: strings.Repeat("response", 1024),
 	}); err != nil {
 		t.Fatal(err)
@@ -259,7 +251,7 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1`, assetID).Scan(&assets); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&usage); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, strconv.FormatInt(task.ID, 10)).Scan(&usage); err != nil {
 		t.Fatal(err)
 	}
 	if nodes != 0 || assets != 0 || usage != 0 {
@@ -321,14 +313,14 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE id=$1 AND $2=ANY(task_ids)`, assetID, task.ID).Scan(&assets); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&usage); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM llm_usage WHERE task_id=$1`, strconv.FormatInt(task.ID, 10)).Scan(&usage); err != nil {
 		t.Fatal(err)
 	}
 	if nodes < 2 || assets != 1 || usage != 1 {
 		t.Fatalf("restore incomplete nodes=%d assets=%d usage=%d", nodes, assets, usage)
 	}
 	var restoredRawRequest, restoredRawResponse string
-	if err := d.QueryRow(`SELECT COALESCE(raw_request,''),COALESCE(raw_response,'') FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).
+	if err := d.QueryRow(`SELECT COALESCE(raw_request,''),COALESCE(raw_response,'') FROM llm_records WHERE task_id=$1`, strconv.FormatInt(task.ID, 10)).
 		Scan(&restoredRawRequest, &restoredRawResponse); err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +403,7 @@ func TestTaskArchiveBlockersIgnoreQueuedDependents(t *testing.T) {
 
 // assertPerTaskBlockers checks TaskArchiveBlocker against the expected blocker
 // of each task and against the global TaskArchiveBlockers map.
-func assertPerTaskBlockers(t *testing.T, d *DB, global map[int64]int64, want map[int64]int64) {
+func assertPerTaskBlockers(t *testing.T, d *DB, global, want map[int64]int64) {
 	t.Helper()
 	for taskID, wantBlocker := range want {
 		got, err := d.TaskArchiveBlocker(taskID)

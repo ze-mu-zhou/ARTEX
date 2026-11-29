@@ -59,7 +59,7 @@ func TestLLMTestHonorsMaxTokensField(t *testing.T) {
 		mu.Lock()
 		lastBody = nil
 		mu.Unlock()
-		body, _ := json.Marshal(form)
+		body := mustJSON(form)
 		req := httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()

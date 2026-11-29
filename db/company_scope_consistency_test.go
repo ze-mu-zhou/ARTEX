@@ -37,7 +37,7 @@ func TestAssetUpsertWaitsForCompanyScopeMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mutation.Rollback() //nolint:errcheck
+	defer mutation.Rollback()
 	if err := lockCompanyScopeMutation(mutation); err != nil {
 		t.Fatal(err)
 	}
@@ -239,9 +239,9 @@ func TestCompanyScopeCheckedReturnsSystemErrorSeparately(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, validationErrors, err := companies.AddScopeInputsChecked(1, nil, "test")
+	added, _, _, validationErrors, err := companies.AddScopeInputsChecked(1, nil, "test")
 	if err == nil {
-		t.Fatal("closed database did not return a system error")
+		t.Fatalf("closed database added %d entries without a system error", added)
 	}
 	if len(validationErrors) != 0 {
 		t.Fatalf("system error leaked into validation errors: %v", validationErrors)

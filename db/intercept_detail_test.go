@@ -113,7 +113,7 @@ func TestInterceptDetails(t *testing.T) {
 		}
 	})
 	t.Run("archive compatibility", func(t *testing.T) {
-		for _, legacy := range []bool{true, false} {
+		checkArchive := func(legacy bool) {
 			id := create(t, &InterceptAudit{InitialAction: "ask", ExecutionStatus: "not_started"})
 			var raw []byte
 			if err := d.QueryRow(`SELECT row_to_json(ip) FROM intercept_pending ip WHERE id=$1`, id).Scan(&raw); err != nil {
@@ -164,6 +164,9 @@ func TestInterceptDetails(t *testing.T) {
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
 			}
+		}
+		for _, legacy := range []bool{true, false} {
+			checkArchive(legacy)
 		}
 	})
 }

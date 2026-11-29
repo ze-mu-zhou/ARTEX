@@ -37,7 +37,7 @@ func TestReportCountsOnlyTheTaskAssets(t *testing.T) {
 	}()
 
 	stamp := time.Now().UnixNano()
-	var ids []int64
+	ids := make([]int64, 0, 3)
 	for i, taskID := range []int64{mineID, otherID, otherID} {
 		root := fmt.Sprintf("r%d-%d.invalid", stamp, i)
 		var id int64
@@ -56,7 +56,7 @@ func TestReportCountsOnlyTheTaskAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/report?task="+mine.ID, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/report?task="+mine.ID, http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, req)
@@ -64,7 +64,7 @@ func TestReportCountsOnlyTheTaskAssets(t *testing.T) {
 		t.Fatalf("report status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var line string
-	for _, l := range strings.Split(rec.Body.String(), "\n") {
+	for l := range strings.SplitSeq(rec.Body.String(), "\n") {
 		if strings.HasPrefix(l, "- Assets: ") {
 			line = l
 		}

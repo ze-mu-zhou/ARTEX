@@ -147,7 +147,9 @@ func bbotQuote(data, dataJSON json.RawMessage) string {
 		return strconv.Quote(s)
 	}
 	var buf bytes.Buffer
-	_ = json.Compact(&buf, raw) // raw is valid JSON: the whole line decoded
+	if err := json.Compact(&buf, raw); err != nil {
+		return strconv.Quote("")
+	}
 	return strconv.Quote(buf.String())
 }
 

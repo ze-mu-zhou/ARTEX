@@ -2,7 +2,7 @@ package server
 
 import (
 	"bytes"
-	"fmt"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -168,9 +168,24 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abs := cp.realPath
-	fi, err := os.Stat(abs)
+	rel, err := filepath.Rel(cp.realRoot, abs)
 	if err != nil {
-		writeErr(w, 404, "file does not exist")
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	file, err := os.OpenInRoot(cp.realRoot, rel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "file does not exist")
+		} else {
+			writeErr(w, 500, safeFSErr(err))
+		}
+		return
+	}
+	defer closeQuietly(file, "workspace file")
+	fi, err := file.Stat()
+	if err != nil {
+		writeErr(w, 500, safeFSErr(err))
 		return
 	}
 	if fi.IsDir() {
@@ -181,9 +196,13 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
-	data, err := os.ReadFile(abs)
+	data, err := io.ReadAll(io.LimitReader(file, maxWorkspaceRead+1))
 	if err != nil {
 		writeErr(w, 500, safeFSErr(err))
+		return
+	}
+	if len(data) > maxWorkspaceRead {
+		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": len(data), "too_large": true, "binary": true})
 		return
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
@@ -213,11 +232,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "target is a directory")
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		writeErr(w, 500, safeFSErr(err))
-		return
-	}
-	if err := os.WriteFile(abs, []byte(req.Content), 0o644); err != nil {
+	if err := cp.writeSharedFile([]byte(req.Content)); err != nil {
 		writeErr(w, 500, safeFSErr(err))
 		return
 	}
@@ -239,7 +254,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abs := cp.realPath
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	if err := cp.mkdirShared(); err != nil {
 		writeErr(w, 500, safeFSErr(err))
 		return
 	}
@@ -331,7 +346,7 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "invalid path")
 			return
 		}
-		if err := saveUpload(hdr, dest.realPath); err != nil {
+		if err := saveUpload(hdr, dest); err != nil {
 			writeErr(w, 500, safeFSErr(err))
 			return
 		}
@@ -340,40 +355,53 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"uploaded": saved})
 }
 
-func saveUpload(hdr *multipart.FileHeader, dest string) error {
-	if err := refuseUploadSymlink(dest); err != nil {
+func saveUpload(hdr *multipart.FileHeader, dest confinedPath) error {
+	root, name, err := dest.openRoot()
+	if err != nil {
 		return err
 	}
+	defer closeQuietly(root, "workspace directory")
 	src, err := hdr.Open()
 	if err != nil {
 		return err
 	}
-	defer src.Close()
-	out, err := openUploadFileNoFollow(dest)
+	defer closeQuietly(src, "uploaded file")
+	out, err := openUploadFileNoFollow(root, name)
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 	_, err = io.Copy(out, src)
-	return err
+	return errors.Join(err, out.Close())
 }
 
-// refuseUploadSymlink rejects a destination that is already a symlink. os.Create
-// follows one, including a dangling link that Stat reports as missing, so an
-// agent that can write the uploads directory could aim the server's write at
-// another path. Lstat sees the link itself.
-func refuseUploadSymlink(dest string) error {
-	fi, err := os.Lstat(dest)
+// openUploadFileNoFollow creates a new file exclusively. For an overwrite, verify
+// the open descriptor against the regular directory entry before truncating it.
+func openUploadFileNoFollow(root *os.Root, name string) (*os.File, error) {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+		return nil, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to write through a symlink")
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("refusing to overwrite a non-regular file")
 	}
-	return nil
+	file, err := root.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err == nil && !os.SameFile(info, opened) {
+		err = errors.New("upload destination changed")
+	}
+	if err == nil {
+		err = file.Truncate(0)
+	}
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
 }
 
 // sanitizeFilename strips characters unsafe for a Content-Disposition filename token.

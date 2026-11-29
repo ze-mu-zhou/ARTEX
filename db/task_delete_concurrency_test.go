@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -176,7 +178,10 @@ func waitForTaskDeleteBlock(observer *DB, pid int, done <-chan error) error {
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-done:
-			return fmt.Errorf("operation returned before reaching the task deletion lock: %v", err)
+			if err == nil {
+				return errors.New("operation returned before reaching the task deletion lock")
+			}
+			return fmt.Errorf("operation returned before reaching the task deletion lock: %w", err)
 		default:
 		}
 		var blockers int
@@ -196,15 +201,10 @@ func waitForTaskDeleteResult(done <-chan error) error {
 	case err := <-done:
 		return err
 	case <-time.After(12 * time.Second):
-		return fmt.Errorf("timed out waiting for concurrent task deletion operation")
+		return errors.New("timed out waiting for concurrent task deletion operation")
 	}
 }
 
 func containsDeleteHost(hosts []string, want string) bool {
-	for _, host := range hosts {
-		if host == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(hosts, want)
 }

@@ -2,7 +2,6 @@ package intercept
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -79,7 +78,10 @@ func (i *Interceptor) baseDialer() func(ctx context.Context, network, addr strin
 // the address as received. A stored exemption that holds, and a pin that
 // holds every address of the lookup, dial those addresses and nothing else.
 func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolName, network, addr string) (net.Conn, error) {
-	input, _ := json.Marshal(map[string]string{"dial": addr})
+	input, err := renderedInput("dial", addr)
+	if err != nil {
+		return nil, err
+	}
 	ctx = WithCall(ctx, toolName, input)
 	t, err := addrTarget(network, addr)
 	if err != nil {
@@ -89,8 +91,8 @@ func (i *Interceptor) dialTarget(ctx context.Context, scope TargetScope, toolNam
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true}
-	unpinned, res := c.run([]Target{t})
+	c := &targetCheck{i: i, scope: scope, tool: toolName, input: input, fresh: true}
+	unpinned, res := c.run(ctx, []Target{t})
 	if res.Code != "" {
 		return nil, blocked(res)
 	}
@@ -200,8 +202,7 @@ func (e *dialError) Error() string {
 // refusing a target before dialing (rule block, unpinned target, or unavailable
 // target gate), returning its platform control code.
 func IsTargetBlocked(err error) (string, bool) {
-	var de *dialError
-	if errors.As(err, &de) {
+	if de, ok := errors.AsType[*dialError](err); ok {
 		return de.code, true
 	}
 	return "", false
@@ -240,8 +241,8 @@ func (i *Interceptor) DialSOCKS5(ctx context.Context, network, addr string) (net
 		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
 	}
 	if t.Kind == TargetDomain {
-		c := &targetCheck{i: i, ctx: ctx, tool: "socks5", fresh: true}
-		c.resolve(ct, true)
+		c := &targetCheck{i: i, tool: "socks5", fresh: true}
+		c.resolve(ctx, ct, true)
 		if ct.err != nil {
 			return nil, ct.err
 		}
@@ -306,8 +307,8 @@ func (i *Interceptor) ResolveUDP4(ctx context.Context, addr string) (*net.UDPAdd
 		return nil, &dialError{code: TargetRuleBlocked, target: t.String(), reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
 	}
 	if t.Kind == TargetDomain {
-		c := &targetCheck{i: i, ctx: ctx, tool: "socks5-udp", fresh: true}
-		c.resolve(ct, true)
+		c := &targetCheck{i: i, tool: "socks5-udp", fresh: true}
+		c.resolve(ctx, ct, true)
 		if ct.err != nil {
 			return nil, ct.err
 		}
@@ -319,7 +320,10 @@ func (i *Interceptor) ResolveUDP4(ctx context.Context, addr string) (*net.UDPAdd
 }
 
 func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, toolName, addr string) (*net.UDPAddr, error) {
-	input, _ := json.Marshal(map[string]string{"udp": addr})
+	input, err := renderedInput("udp", addr)
+	if err != nil {
+		return nil, err
+	}
 	ctx = WithCall(ctx, toolName, input)
 	t, err := addrTargetUDP("udp4", addr)
 	if err != nil {
@@ -329,8 +333,8 @@ func (i *Interceptor) resolveTargetUDP4(ctx context.Context, scope TargetScope, 
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true}
-	unpinned, res := c.run([]Target{t})
+	c := &targetCheck{i: i, scope: scope, tool: toolName, input: input, fresh: true}
+	unpinned, res := c.run(ctx, []Target{t})
 	if res.Code != "" {
 		return nil, blocked(res)
 	}

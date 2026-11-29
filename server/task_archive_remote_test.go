@@ -42,14 +42,14 @@ func TestRemoteArchiveLifecycle(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch r.Method {
-		case "PUT":
+		case http.MethodPut:
 			objects[r.URL.Path], _ = io.ReadAll(r.Body)
 			w.Header().Set("ETag", `"test"`)
-		case "HEAD":
+		case http.MethodHead:
 			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 			w.Header().Set("ETag", `"test"`)
 			w.Header().Set("Content-Length", strconv.Itoa(len(objects[r.URL.Path])))
-		case "GET":
+		case http.MethodGet:
 			data := objects[r.URL.Path]
 			if corrupt && len(data) > 0 {
 				data = bytes.Clone(data)
@@ -65,15 +65,15 @@ func TestRemoteArchiveLifecycle(t *testing.T) {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(data[start : end+1])
-		case "DELETE":
+		case http.MethodDelete:
 			if failDelete {
-				w.WriteHeader(403)
+				w.WriteHeader(http.StatusForbidden)
 				return
 			}
 			delete(objects, r.URL.Path)
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		default:
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer remote.Close()
@@ -91,10 +91,10 @@ func TestRemoteArchiveLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(m.dir, "tasks", task.ID, "workspace", "important.txt")
-	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, []byte("keep this content"), 0600); err != nil {
+	if err := os.WriteFile(file, []byte("keep this content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pgTask, err := m.pg.GetTask(id)
@@ -294,10 +294,10 @@ func TestTaskArchiveStageRecoveryAfterCommit(t *testing.T) {
 					checksum = strings.Repeat("a", 64)
 				}
 				packagePath := taskArchivePath(m.dir, job.ID, task.ID)
-				if err := os.MkdirAll(filepath.Dir(packagePath), 0700); err != nil {
+				if err := os.MkdirAll(filepath.Dir(packagePath), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(packagePath, []byte("verified package"), 0600); err != nil {
+				if err := os.WriteFile(packagePath, []byte("verified package"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				location := packagePath
@@ -308,10 +308,10 @@ func TestTaskArchiveStageRecoveryAfterCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 				file := filepath.Join(m.dir, "tasks", task.ID, "workspace", "remaining.txt")
-				if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(file, []byte("retain until commit"), 0600); err != nil {
+				if err := os.WriteFile(file, []byte("retain until commit"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				stage, err := stageTaskArchiveFiles(m.dir, job.ID, task.ID, pgTask.ExplorationID)
@@ -373,10 +373,10 @@ func TestRemoteArchiveJournalPreservesLocalRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	filename := taskArchivePath(m.dir, job.ID, task.ID)
-	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filename, []byte("committed local archive"), 0600); err != nil {
+	if err := os.WriteFile(filename, []byte("committed local archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.pg.Exec("UPDATE task_archives SET state=$2,archive_path=$3,sha256=$4 WHERE id=$1", job.ID, pgdb.ArchiveReady, filename, strings.Repeat("a", 64)); err != nil {

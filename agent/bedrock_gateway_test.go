@@ -98,6 +98,8 @@ func TestBedrockGatewayCompleteAndStream(t *testing.T) {
 			toolName = ev.ToolName
 		case llm.SEToolInputJSON:
 			toolInput += ev.Text
+		case llm.SEMessageStart, llm.SEThinkingDelta, llm.SEThinkingSignature, llm.SEToolUseSignature, llm.SEMessageDelta, llm.SEMessageStop, llm.SERedactedThinking:
+			// The assertion only inspects the events collected above.
 		}
 	}
 	if streamed != "streamed" || toolName != "lookup" || toolInput != `{"q":"x"}` || calls.Load() != 2 {
@@ -192,9 +194,9 @@ func TestBedrockGatewayDoesNotFollowRedirectWithToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err = p.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hello")}})
+	msg, _, _, err := p.Complete(context.Background(), llm.CompletionRequest{Messages: []llm.Message{llm.UserText("hello")}})
 	if err == nil || redirected.Load() {
-		t.Fatal("redirect followed or treated as success")
+		t.Fatalf("redirect followed or treated as success: %q", msg.Text())
 	}
 }
 
@@ -257,6 +259,8 @@ func TestBedrockGatewayChatCompletionCompleteAndStream(t *testing.T) {
 			streamed += ev.Text
 		case llm.SEThinkingDelta:
 			thoughtStream += ev.Text
+		case llm.SEMessageStart, llm.SEThinkingSignature, llm.SEToolUseStart, llm.SEToolInputJSON, llm.SEToolUseSignature, llm.SEMessageDelta, llm.SEMessageStop, llm.SERedactedThinking:
+			// The assertion only inspects the events collected above.
 		}
 	}
 	if streamed != "OK" || thoughtStream != "The user asked for OK." {
@@ -303,6 +307,8 @@ func TestBedrockGatewayChatCompletionChunkStream(t *testing.T) {
 		case llm.SEMessageDelta:
 			stop = ev.StopReason
 			usage = ev.Usage
+		case llm.SEMessageStart, llm.SEThinkingSignature, llm.SEToolUseSignature, llm.SEMessageStop, llm.SERedactedThinking:
+			// The assertion only inspects the events collected above.
 		}
 	}
 	if streamed != "OK" || thought != "think" || toolName != "lookup" || toolInput != `{"q":"x"}` || stop != "tool_use" || usage.InputTokens != 3 || usage.OutputTokens != 2 {
@@ -340,6 +346,8 @@ func TestBedrockGatewayChatCompletionToolCall(t *testing.T) {
 			inputs = append(inputs, ev.Text)
 		case llm.SEMessageDelta:
 			stop = ev.StopReason
+		case llm.SEMessageStart, llm.SETextDelta, llm.SEThinkingDelta, llm.SEThinkingSignature, llm.SEToolUseSignature, llm.SEMessageStop, llm.SERedactedThinking:
+			// The assertion only inspects the events collected above.
 		}
 	}
 	if strings.Join(names, ",") != "lookup,fetch" || strings.Join(inputs, ",") != `{"q":"x"},{"u":"y"}` || stop != "tool_use" {
@@ -481,13 +489,13 @@ func TestBedrockGatewayChatRequestRejectionStaysRedacted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err = p.Complete(context.Background(), llm.CompletionRequest{
+	msg, _, _, err := p.Complete(context.Background(), llm.CompletionRequest{
 		Messages:  []llm.Message{llm.UserText("hi")},
 		Tools:     []llm.ToolSchema{{Name: "lookup", Description: "d", InputSchema: map[string]any{"type": "object"}}},
 		MaxTokens: 32,
 	})
 	if err == nil || !strings.Contains(err.Error(), "400") || strings.Contains(err.Error(), "synthetic-secret") {
-		t.Fatalf("error = %v", err)
+		t.Fatalf("response = %q, error = %v", msg.Text(), err)
 	}
 }
 

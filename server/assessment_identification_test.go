@@ -60,28 +60,31 @@ func TestAssessmentHTTPToolUserAgent(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	tagged := assessmentTaskContext(t, "42", "FS-17", srv.URL)
-	base := assessmentTaskContext(t, "43", "", srv.URL)
-	untagged := gatedCtx(&Task{ID: "44"}, 0)
-	conversation := intercept.WithTargetScope(context.Background(), intercept.TargetScope{ConversationID: 42})
+	contexts := map[string]context.Context{
+		"tagged":       assessmentTaskContext(t, "42", "FS-17", srv.URL),
+		"base":         assessmentTaskContext(t, "43", "", srv.URL),
+		"untagged":     gatedCtx(&Task{ID: "44"}, 0),
+		"editor":       context.Background(),
+		"conversation": intercept.WithTargetScope(context.Background(), intercept.TargetScope{ConversationID: 42}),
+	}
 	for _, tc := range []struct {
 		name    string
-		ctx     context.Context
+		scope   string
 		headers map[string]string
 		legacy  bool
 		want    string
 	}{
-		{name: "tagged task, noise off", ctx: tagged, want: assessmentTestUA},
-		{name: "configured without reference", ctx: base, want: "ARTEX-Assessment/1.0"},
-		{name: "unconfigured task after tagged task", ctx: untagged, want: goTestUA},
-		{name: "unscoped editor test", ctx: context.Background(), want: goTestUA},
-		{name: "conversation ID equals configured task ID", ctx: conversation, want: goTestUA},
-		{name: "tagged task, legacy configured", ctx: tagged, legacy: true, want: assessmentTestUA},
-		{name: "unconfigured task, legacy configured", ctx: untagged, legacy: true, want: legacyTestUA},
-		{name: "explicit UA", ctx: tagged, headers: map[string]string{"user-agent": "RequiredFixture/2.0"}, legacy: true, want: "RequiredFixture/2.0"},
-		{name: "explicit empty UA", ctx: tagged, headers: map[string]string{"user-agent": ""}},
-		{name: "explicit empty UA with legacy fallback", ctx: tagged, headers: map[string]string{"user-agent": ""}, legacy: true, want: legacyTestUA},
-		{name: "tagged task repeated", ctx: tagged, want: assessmentTestUA},
+		{name: "tagged task, noise off", scope: "tagged", want: assessmentTestUA},
+		{name: "configured without reference", scope: "base", want: "ARTEX-Assessment/1.0"},
+		{name: "unconfigured task after tagged task", scope: "untagged", want: goTestUA},
+		{name: "unscoped editor test", scope: "editor", want: goTestUA},
+		{name: "conversation ID equals configured task ID", scope: "conversation", want: goTestUA},
+		{name: "tagged task, legacy configured", scope: "tagged", legacy: true, want: assessmentTestUA},
+		{name: "unconfigured task, legacy configured", scope: "untagged", legacy: true, want: legacyTestUA},
+		{name: "explicit UA", scope: "tagged", headers: map[string]string{"user-agent": "RequiredFixture/2.0"}, legacy: true, want: "RequiredFixture/2.0"},
+		{name: "explicit empty UA", scope: "tagged", headers: map[string]string{"user-agent": ""}},
+		{name: "explicit empty UA with legacy fallback", scope: "tagged", headers: map[string]string{"user-agent": ""}, legacy: true, want: legacyTestUA},
+		{name: "tagged task repeated", scope: "tagged", want: assessmentTestUA},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			profile := egress.Profile{Name: "off"}
@@ -89,7 +92,7 @@ func TestAssessmentHTTPToolUserAgent(t *testing.T) {
 				profile = legacy
 			}
 			egress.SetProfile(profile)
-			runAssessmentHTTPTool(t, &Server{}, tc.ctx, httpExec{URL: srv.URL, Headers: tc.headers})
+			runAssessmentHTTPTool(t, &Server{}, contexts[tc.scope], httpExec{URL: srv.URL, Headers: tc.headers})
 			select {
 			case got := <-received:
 				if got != tc.want {

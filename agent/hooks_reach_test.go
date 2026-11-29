@@ -2,18 +2,18 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
 )
 
 // Every agent kind hands its tool calls to the hooks it is given, on the context
@@ -98,7 +98,6 @@ type hookReachFixture struct {
 	workDir string
 	marker  string
 	bash    string
-	ctx     context.Context
 }
 
 func newHookReachFixture(t *testing.T) hookReachFixture {
@@ -110,12 +109,15 @@ func newHookReachFixture(t *testing.T) hookReachFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
-	f := hookReachFixture{expID: expID, taskID: fmt.Sprint(expID), ts: d.Exploration(expID), workDir: t.TempDir()}
+	f := hookReachFixture{expID: expID, taskID: strconv.FormatInt(expID, 10), ts: d.Exploration(expID), workDir: t.TempDir()}
 	f.marker = filepath.Join(f.workDir, "tool-ran")
-	input, _ := json.Marshal(map[string]string{"command": "touch " + f.marker})
+	input := marshalTestJSON(t, map[string]string{"command": "touch " + f.marker})
 	f.bash = string(input)
-	f.ctx = intercept.WithTargetScope(t.Context(), intercept.TargetScope{TaskID: f.taskID, WaitBound: intercept.DefaultTargetWaitBound})
 	return f
+}
+
+func (f hookReachFixture) scopedContext(parent context.Context) context.Context {
+	return intercept.WithTargetScope(parent, intercept.TargetScope{TaskID: f.taskID, WaitBound: intercept.DefaultTargetWaitBound})
 }
 
 func (f hookReachFixture) assertToolDidNotRun(t *testing.T) {
@@ -129,7 +131,7 @@ func TestPlannerToolCallReachesHooks(t *testing.T) {
 	f := newHookReachFixture(t)
 	hooks := &recordingHooks{}
 	planner := NewPlanner(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
-	if _, _, err := planner.Plan(f.ctx, f.expID, nil, f.ts, "probe goal", nil, hooks, nil); err != nil {
+	if _, _, err := planner.Plan(f.scopedContext(t.Context()), f.expID, nil, f.ts, "probe goal", nil, hooks, nil); err != nil {
 		t.Fatal(err)
 	}
 	hooks.assertOneScopedCall(t, "Bash", f.taskID)
@@ -140,7 +142,7 @@ func TestMainAgentToolCallReachesHooks(t *testing.T) {
 	f := newHookReachFixture(t)
 	hooks := &recordingHooks{}
 	main := NewMainAgent(toolCallThenStop("add_hint", `{"text":"focus on auth"}`), "test-model", f.workDir, nil, 0, 3)
-	if _, err := main.Chat(f.ctx, f.expID, 0, nil, f.ts, "probe goal", "focus on auth", hooks, nil, nil, nil, nil, nil); err != nil {
+	if _, err := main.Chat(f.scopedContext(t.Context()), f.expID, 0, nil, f.ts, "probe goal", "focus on auth", hooks, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	hooks.assertOneScopedCall(t, "add_hint", f.taskID)
@@ -158,10 +160,10 @@ func TestWorkerToolCallReachesHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(payload)
+	raw := marshalTestJSON(t, payload)
 	hooks := &recordingHooks{}
 	worker := NewWorker(toolCallThenStop("Bash", f.bash), "test-model", f.workDir, nil, 0, 3)
-	if _, _, err := worker.Execute(f.ctx, "work#1", f.expID, nil, f.ts, &db.Node{ID: intentID, Payload: raw}, hooks, nil, nil, nil); err != nil {
+	if _, _, err := worker.Execute(f.scopedContext(t.Context()), "work#1", f.expID, nil, f.ts, &db.Node{ID: intentID, Payload: raw}, hooks, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	hooks.assertOneScopedCall(t, "Bash", f.taskID)

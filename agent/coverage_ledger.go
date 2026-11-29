@@ -6,8 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // recordCoverage writes one coverage-ledger entry (db/coverage_ledger.go). It is a
@@ -35,6 +36,7 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 			}
 			var raw struct {
 				db.CoverageEntry
+
 				DiscoveryArtifact *DiscoveryArtifact `json:"discovery_artifact"`
 			}
 			if err := json.Unmarshal(in, &raw); err != nil {

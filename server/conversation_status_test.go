@@ -8,7 +8,7 @@ import (
 
 func TestConversationListRunningState(t *testing.T) {
 	s, _ := newRetestServer(t)
-	var ids []int64
+	ids := make([]int64, 0, 3)
 	for _, key := range []string{"auto", "reporter", "retester"} {
 		c, err := s.m.pg.CreateConversation(key, "runtime status test", nil)
 		if err != nil {

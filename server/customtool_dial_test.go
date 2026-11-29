@@ -77,7 +77,7 @@ func approveTarget(t *testing.T, g *gateServer, task *Task, tool interface {
 	if !ok {
 		t.Fatalf("no request on %s", key)
 	}
-	decide(t, g, id, "allowed")
+	allowPending(t, g, id)
 }
 
 // A gated direct call reaches its target at the pinned address; once the name
@@ -141,7 +141,7 @@ func TestCustomHTTPGateOffTransportUnchanged(t *testing.T) {
 // The proxy URL of the http tool's transport: an address with a scheme is kept
 // as is, a bare host:port gets "http://"; never a doubled scheme.
 func TestHTTPProxyTransportProxyScheme(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://api.example.com/", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://api.example.com/", http.NoBody)
 	for _, c := range []struct {
 		name, globalProxy string
 		spec              httpExec
@@ -323,7 +323,7 @@ func TestTargetGateEndToEndDialRebindBlocked(t *testing.T) {
 		id, _, _, ok = openTargetRequest(t, pg, task.ID, key)
 		return ok
 	})
-	decide(t, g, id, "allowed")
+	allowPending(t, g, id)
 	if r := p.next(t); !strings.Contains(r, "probe-reached") || hits.Load() != 1 {
 		t.Fatalf("first call after the approval: %q hits=%d", r, hits.Load())
 	}
@@ -342,7 +342,7 @@ func TestTargetGateEndToEndDialRebindBlocked(t *testing.T) {
 		!slices.Equal(detail.Audit.Targets[0].ResolvedIPs, []string{"203.0.113.9"}) {
 		t.Fatalf("new_ip request detail = %+v, %v", detail, err)
 	}
-	decide(t, g, newIP, "allowed")
+	allowPending(t, g, newIP)
 	close(p.hold[3])
 	if r := p.next(t); !strings.Contains(r, "probe-reached") || hits.Load() != 2 {
 		t.Fatalf("third call after the new_ip approval: %q hits=%d", r, hits.Load())

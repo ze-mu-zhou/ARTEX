@@ -71,25 +71,25 @@ func TestCreateCompanyWithScopeRejectsNormalizedDuplicate(t *testing.T) {
 
 	stamp := time.Now().UnixNano()
 	name := fmt.Sprintf("Strict Company %d", stamp)
-	id, added, _, _, validationErrors, err := cs.CreateCompanyWithScope(name, "", []ScopeInput{
+	id, scopeResult, err := cs.CreateCompanyWithScope(name, "", []ScopeInput{
 		{Kind: "domain", Value: fmt.Sprintf("strict-%d.example", stamp)},
 	}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanupCompany(d, id)
-	if added != 1 || len(validationErrors) != 0 {
-		t.Fatalf("initial scope: added=%d errors=%v", added, validationErrors)
+	if scopeResult.Added != 1 || len(scopeResult.ValidationErrors) != 0 {
+		t.Fatalf("initial scope: added=%d errors=%v", scopeResult.Added, scopeResult.ValidationErrors)
 	}
 
-	_, _, _, _, _, err = cs.CreateCompanyWithScope(
+	duplicateID, duplicateScope, err := cs.CreateCompanyWithScope(
 		"  "+strings.ToUpper(strings.ReplaceAll(name, " ", "   "))+"  ",
 		"",
 		[]ScopeInput{{Kind: "domain", Value: fmt.Sprintf("replacement-%d.example", stamp)}},
 		"test",
 	)
 	if !errors.Is(err, ErrCompanyNameConflict) {
-		t.Fatalf("duplicate create error=%v want ErrCompanyNameConflict", err)
+		t.Fatalf("duplicate create id=%d added=%d validation=%v error=%v want ErrCompanyNameConflict", duplicateID, duplicateScope.Added, duplicateScope.ValidationErrors, err)
 	}
 	scope, err := cs.GetScope(id)
 	if err != nil {
@@ -109,11 +109,11 @@ func TestCreateCompanyWithScopeRollsBackOnScopeWriteFailure(t *testing.T) {
 	cs := d.Companies()
 
 	name := fmt.Sprintf("Atomic Create %d", time.Now().UnixNano())
-	_, _, _, _, _, err = cs.CreateCompanyWithScope(name, "", []ScopeInput{
+	id, scopeResult, err := cs.CreateCompanyWithScope(name, "", []ScopeInput{
 		{Kind: "keyword", Value: "invalid\x00postgres-text"},
 	}, "test")
 	if err == nil {
-		t.Fatal("expected scope database write to fail")
+		t.Fatalf("expected scope database write to fail: id=%d added=%d validation=%v", id, scopeResult.Added, scopeResult.ValidationErrors)
 	}
 	company, getErr := cs.GetCompanyByName(name)
 	if getErr != nil {
@@ -363,7 +363,7 @@ VALUES ('root_domain', $1, $1, $2, 'explicit')
 RETURNING id`, domain, id).Scan(&assetID); err != nil {
 		t.Fatal(err)
 	}
-	defer d.Exec(`DELETE FROM assets WHERE id = $1`, assetID) //nolint:errcheck
+	defer d.Exec(`DELETE FROM assets WHERE id = $1`, assetID)
 
 	deleted, err := cs.DeleteCompanyWithAssets(id, true)
 	if err != nil {

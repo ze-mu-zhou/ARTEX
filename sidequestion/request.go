@@ -3,6 +3,7 @@ package sidequestion
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -46,7 +47,11 @@ func EstimateInputTokens(req llm.CompletionRequest) int {
 		tokens += (len(text)+2)/3 + 8
 	}
 	for _, tool := range req.Tools {
-		b, _ := json.Marshal(tool)
+		b, err := json.Marshal(tool)
+		if err != nil {
+			// Keep the framing cost for a tool whose schema cannot be measured.
+			slog.Warn("estimate tool schema size", "err", err)
+		}
 		tokens += (len(b)+2)/3 + 8
 	}
 	return tokens

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -82,7 +83,7 @@ type tamperDryRunReq struct {
 
 var errTamperHookInvalid = errors.New("invalid tampering hook")
 
-func tamperHookInvalid(err error) error { return fmt.Errorf("%w: %v", errTamperHookInvalid, err) }
+func tamperHookInvalid(err error) error { return fmt.Errorf("%w: %w", errTamperHookInvalid, err) }
 
 func tamperHookWriteErr(w http.ResponseWriter, err error) {
 	switch {
@@ -161,9 +162,7 @@ func (m *Manager) reloadTamperHooks() {
 		defs = append(defs, d)
 	}
 	hs, loadErrs := traffic.CompileHooks(defs, db.TrafficTraceKey())
-	for id, msg := range decodeErrs {
-		loadErrs[id] = msg
-	}
+	maps.Copy(loadErrs, decodeErrs)
 	for id, msg := range loadErrs {
 		slog.Warn("[traffic] tampering hook not loaded", "hook_id", id, "msg", msg)
 	}
@@ -212,7 +211,7 @@ func (s *Server) tamperCreateHook(w http.ResponseWriter, r *http.Request) {
 		tamperHookWriteErr(w, tamperHookInvalid(err))
 		return
 	}
-	matchersJSON, _ := json.Marshal(req.Matchers)
+	matchersJSON := encodeJSON(req.Matchers)
 	row, err := pg.CreateTrafficTamperHook(db.TrafficTamperHook{
 		Name: req.Name, Enabled: false, Phase: string(req.Phase), Priority: req.Priority,
 		Matchers: matchersJSON, Source: req.Source, Note: req.Note,
@@ -248,7 +247,7 @@ func (s *Server) tamperUpdateHook(w http.ResponseWriter, r *http.Request) {
 		tamperHookWriteErr(w, tamperHookInvalid(err))
 		return
 	}
-	matchersJSON, _ := json.Marshal(req.Matchers)
+	matchersJSON := encodeJSON(req.Matchers)
 	row, err := pg.UpdateTrafficTamperHook(id, func(stored db.TrafficTamperHook) (db.TrafficTamperHook, error) {
 		return db.TrafficTamperHook{
 			Name: req.Name, Enabled: req.Enabled, Phase: string(req.Phase), Priority: req.Priority,

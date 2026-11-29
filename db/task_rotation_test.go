@@ -11,15 +11,18 @@ func TestTaskRotationPersistenceAndFailover(t *testing.T) {
 	if err != nil {
 		SkipPGUnavailable(t, err)
 	}
-	defer d.Close()
-	ids := []int64{}
-	for i := 0; i < 2; i++ {
+	t.Cleanup(func() { d.Close() })
+	ids := make([]int64, 0, 2)
+	createProfile := func(i int) int64 {
 		id, err := d.SaveProfile(&LLMProfile{Name: fmt.Sprintf("rotation-%d-%d", time.Now().UnixNano(), i), Format: "openai", Model: "test", APIKey: "test-key"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids = append(ids, id)
-		defer cleanupProfile(t, d, id)
+		t.Cleanup(func() { cleanupProfile(t, d, id) })
+		return id
+	}
+	for i := range 2 {
+		ids = append(ids, createProfile(i))
 	}
 	on := true
 	task, err := d.CreateTaskWithOptions("rotation", "test", TaskCreateOptions{LLMProfileIDs: ids, LLMRotate: &on})

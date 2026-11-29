@@ -8,14 +8,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
 )
 
 func TestChatMentionParsing(t *testing.T) {
@@ -44,7 +46,7 @@ func TestChatMentionPagination(t *testing.T) {
 	s, fid := newRetestServer(t)
 	pg := s.m.pg
 	query := fmt.Sprintf("mention-pages-%d", fid)
-	for i := 0; i < 43; i++ {
+	for range 43 {
 		id, err := pg.AddFinding(0, 0, "xss", query, "low", query, "proof", "test", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -96,11 +98,11 @@ func TestChatMentionPagination(t *testing.T) {
 	if len(seen) != 45 {
 		t.Fatalf("lost records: %d", len(seen))
 	}
-	page, err := pg.SearchChatMentionsPage(t.Context(), "finding", fmt.Sprint(fid), "")
+	page, err := pg.SearchChatMentionsPage(t.Context(), "finding", strconv.FormatInt(fid, 10), "")
 	if err != nil || len(page.Items) == 0 || page.Items[0].ID != fid {
 		t.Fatalf("exact id not first: %+v %v", page, err)
 	}
-	next, err := pg.SearchChatMentionsPage(t.Context(), "finding", fmt.Sprint(fid), page.NextCursor)
+	next, err := pg.SearchChatMentionsPage(t.Context(), "finding", strconv.FormatInt(fid, 10), page.NextCursor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +112,7 @@ func TestChatMentionPagination(t *testing.T) {
 		}
 	}
 	w := httptest.NewRecorder()
-	s.searchChatMentions(w, httptest.NewRequest("GET", "/api/chat/mentions?cursor=invalid", nil))
+	s.searchChatMentions(w, httptest.NewRequest(http.MethodGet, "/api/chat/mentions?cursor=invalid", http.NoBody))
 	if w.Code != 400 {
 		t.Fatalf("bad cursor: %d", w.Code)
 	}
@@ -154,10 +156,10 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 		return nil, worker
 	})
 	send := func(message string) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(map[string]string{"message": message, "request_id": "worker-mention-test"})
-		r := httptest.NewRequest("POST", "/", strings.NewReader(string(body)))
+		body := mustJSON(map[string]string{"message": message, "request_id": "worker-mention-test"})
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body)))
 		r.SetPathValue("id", task.ID)
-		r.SetPathValue("iid", fmt.Sprint(iid))
+		r.SetPathValue("iid", strconv.FormatInt(iid, 10))
 		w := httptest.NewRecorder()
 		s.sendWorkerMessage(w, r)
 		return w
@@ -176,7 +178,7 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 	}
 	select {
 	case req := <-requests:
-		blob, _ := json.Marshal(req.Messages)
+		blob := mustJSON(req.Messages)
 		if !strings.Contains(string(blob), "worker-hidden-proof") || !strings.Contains(string(blob), "Snapshot of user-referenced records") {
 			t.Fatalf("worker missing reference details: %s", blob)
 		}
@@ -250,7 +252,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 			}
 		}
 		fmt.Fprintf(&refs, "@[%s#%d item] ", label, id)
-		items, err := pg.SearchChatMentions(t.Context(), kind, fmt.Sprint(id))
+		items, err := pg.SearchChatMentions(t.Context(), kind, strconv.FormatInt(id, 10))
 		if err != nil || len(items) == 0 || items[0].ID != id || items[0].Kind != kind {
 			t.Fatalf("search %s: %+v %v", kind, items, err)
 		}
@@ -258,7 +260,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 			if _, err := composeChatMentionMessage(pg, fmt.Sprintf("@[app#%d]", id)); err == nil {
 				t.Fatal("accepted mismatched type")
 			}
-			if data, err := loadChatMention(pg, chatMentionRef{"asset", id, "asset"}); err != nil || data == nil {
+			if data, found, err := loadChatMention(pg, chatMentionRef{"asset", id, "asset"}); err != nil || !found || data == nil {
 				t.Fatalf("generic asset: %v", err)
 			}
 		}
@@ -279,7 +281,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 		t.Fatal("accepted missing record")
 	}
 	for _, kind := range []string{"finding", "company", "asset", ""} {
-		r := httptest.NewRequest("GET", "/api/chat/mentions?kind="+kind+"&q="+url.QueryEscape("mention"), nil)
+		r := httptest.NewRequest(http.MethodGet, "/api/chat/mentions?kind="+kind+"&q="+url.QueryEscape("mention"), http.NoBody)
 		w := httptest.NewRecorder()
 		s.searchChatMentions(w, r)
 		if w.Code != 200 {
@@ -288,7 +290,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 	}
 	for _, query := range []string{"kind=unsupported", "q=" + url.QueryEscape(strings.Repeat("x", 201))} {
 		w := httptest.NewRecorder()
-		s.searchChatMentions(w, httptest.NewRequest("GET", "/api/chat/mentions?"+query, nil))
+		s.searchChatMentions(w, httptest.NewRequest(http.MethodGet, "/api/chat/mentions?"+query, http.NoBody))
 		if w.Code != 400 {
 			t.Fatalf("invalid search: %d", w.Code)
 		}
@@ -303,7 +305,7 @@ func TestChatMentionCatalogAndContext(t *testing.T) {
 func TestChatMentionConversationReceivesServerDetails(t *testing.T) {
 	s, fid := newRetestServer(t)
 	setRetestProvider(s, retestProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-		blob, _ := json.Marshal(req.Messages)
+		blob := mustJSON(req.Messages)
 		if !strings.Contains(string(blob), "original proof") || !strings.Contains(string(blob), "Snapshot of user-referenced records") {
 			t.Errorf("model did not receive resolved evidence: %s", blob)
 		}
@@ -315,7 +317,7 @@ func TestChatMentionConversationReceivesServerDetails(t *testing.T) {
 	}
 	t.Cleanup(func() { waitRetestIdle(t, s); _, _ = s.m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, c.ID) })
 	message := fmt.Sprintf("Please review @[finding#%d example]", fid)
-	body, _ := json.Marshal(map[string]any{"message": message})
+	body := mustJSON(map[string]any{"message": message})
 	w := retestRequest(s.pgSendConversationMessage, http.MethodPost, c.ID, string(body))
 	if w.Code != 202 {
 		t.Fatalf("send: %d %s", w.Code, w.Body)

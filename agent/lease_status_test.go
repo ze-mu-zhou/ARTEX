@@ -24,6 +24,7 @@ func TestLeaseStatusAndWaitForLeaseTableDriven(t *testing.T) {
 			name:      "empty_leases_returns_empty_slice",
 			wantCount: 0,
 			wantCheck: func(t *testing.T, _ *ToolSet, _ context.Context, resp map[string]any, overview map[string]any) {
+				t.Helper()
 				if enabled, _ := resp["enabled"].(bool); !enabled {
 					t.Fatalf("expected enabled=true, got %v", resp["enabled"])
 				}
@@ -43,6 +44,7 @@ func TestLeaseStatusAndWaitForLeaseTableDriven(t *testing.T) {
 			},
 			wantCount: 2,
 			wantCheck: func(t *testing.T, _ *ToolSet, _ context.Context, resp map[string]any, overview map[string]any) {
+				t.Helper()
 				leases, _ := resp["leases"].([]any)
 				first, _ := leases[0].(map[string]any)
 				second, _ := leases[1].(map[string]any)
@@ -68,6 +70,7 @@ func TestLeaseStatusAndWaitForLeaseTableDriven(t *testing.T) {
 			},
 			wantCount: 1,
 			wantCheck: func(t *testing.T, ts *ToolSet, ctx context.Context, _ map[string]any, _ map[string]any) {
+				t.Helper()
 				res, err := ts.waitForLease().Call(ctx, json.RawMessage(`{"host":"api.lab.local","max_wait_s":2}`), nil)
 				if err != nil || res.IsError {
 					t.Fatalf("wait_for_lease failed: err=%v res=%s", err, res.Flatten())
@@ -93,6 +96,7 @@ func TestLeaseStatusAndWaitForLeaseTableDriven(t *testing.T) {
 			},
 			wantCount: 0,
 			wantCheck: func(t *testing.T, ts *ToolSet, ctx context.Context, resp map[string]any, overview map[string]any) {
+				t.Helper()
 				if enabled, ok := resp["enabled"].(bool); !ok || enabled {
 					t.Fatalf("expected enabled=false, got %v", resp["enabled"])
 				}

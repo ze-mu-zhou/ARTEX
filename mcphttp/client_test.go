@@ -83,7 +83,7 @@ type initRequest struct {
 func recordRequest(r *http.Request) (rpcRequest, initRequest) {
 	var req rpcRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	rec := initRequest{method: req.Method, header: r.Header.Get("MCP-Protocol-Version")}
+	rec := initRequest{method: req.Method, header: r.Header.Get("Mcp-Protocol-Version")}
 	if p, ok := req.Params.(map[string]any); ok {
 		rec.bodyVersion, _ = p["protocolVersion"].(string)
 	}

@@ -199,17 +199,20 @@ func skillTreeFailures(root string, execUID, execGID uint32) []string {
 	if root == "" {
 		return nil
 	}
-	if _, err := os.Stat(root); err != nil {
+	if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	var failures []string
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
 		fi, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // A dangling symlink has no target whose mode can be checked.
+		}
 		if err != nil {
-			return nil
+			return err
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
@@ -223,6 +226,9 @@ func skillTreeFailures(root string, execUID, execGID uint32) []string {
 		}
 		return nil
 	})
+	if walkErr != nil {
+		failures = append(failures, fmt.Sprintf("cannot inspect skill tree: %v", walkErr))
+	}
 	return failures
 }
 
@@ -239,9 +245,9 @@ func fileToolIsolationFailures(secrets []string) []string {
 		}
 		var openErr error
 		if err := agent.RunAsFileToolIdentity(func() {
-			f, err := os.Open(path)
+			f, err := os.Open(path) //nolint:gosec // The isolation test must attempt the configured secret path under the restricted identity.
 			if err == nil {
-				f.Close()
+				closeQuietly(f, "isolation probe file")
 			}
 			openErr = err
 		}); err != nil {
@@ -249,7 +255,7 @@ func fileToolIsolationFailures(secrets []string) []string {
 			break
 		}
 		if openErr == nil {
-			failures = append(failures, fmt.Sprintf("the file tools can read %s", path))
+			failures = append(failures, "the file tools can read "+path)
 		}
 	}
 	return failures
@@ -270,17 +276,17 @@ func runIsolationProbe(spec isolationProbeSpec) (isolationProbeReport, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), isolationProbeTimeout)
 	defer cancel()
-	c := exec.CommandContext(ctx, "bash", "-c", `exec "$0" `+isolationProbeArg, self)
+	c := exec.CommandContext(ctx, "bash", "-c", `exec "$0" `+isolationProbeArg, self) //nolint:gosec // Fixed probe command with the current executable passed as a distinct argument.
 	c.Dir = "/"
 	c.Stdin = bytes.NewReader(in)
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
 	out, err := c.Output()
 	if err != nil {
-		return rep, fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
+		return rep, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	if err := json.Unmarshal(out, &rep); err != nil {
-		return rep, fmt.Errorf("unreadable probe report %q: %v", out, err)
+		return rep, fmt.Errorf("unreadable probe report %q: %w", out, err)
 	}
 	return rep, nil
 }
@@ -295,7 +301,10 @@ func runIsolationProbeMain() {
 	} else {
 		rep.Failures = append(rep.Failures, checkIsolationAsExecutor(spec)...)
 	}
-	_ = json.NewEncoder(os.Stdout).Encode(rep)
+	if err := json.NewEncoder(os.Stdout).Encode(rep); err != nil {
+		logIgnoredErr("write isolation report", err)
+		os.Exit(1)
+	}
 	os.Exit(0)
 }
 
@@ -318,18 +327,18 @@ func checkIsolationAsExecutor(spec isolationProbeSpec) []string {
 		fail("Bash has the supplementary groups %v, want only the executor gid %d", groups, spec.GID)
 	}
 	for _, path := range spec.Unreadable {
-		if f, err := os.Open(path); err == nil {
-			f.Close()
+		if f, err := os.Open(path); err == nil { //nolint:gosec // The probe verifies the executor cannot open this server-designated secret.
+			closeQuietly(f, "isolation probe file")
 			fail("Bash can read %s", path)
 		}
 	}
 	if spec.ServerPID > 0 {
 		if _, err := os.Stat("/proc/self"); err == nil {
 			for _, name := range []string{"environ", "mem"} {
-				path := "/proc/" + strconv.Itoa(spec.ServerPID) + "/" + name
-				if f, err := os.Open(path); err == nil {
-					f.Close()
-					fail("Bash can read the server's %s", path)
+				path := filepath.Join(strconv.Itoa(spec.ServerPID), name)
+				if f, err := os.OpenInRoot("/proc", path); err == nil {
+					closeQuietly(f, "isolation probe file")
+					fail("Bash can read the server's /proc/%s", path)
 				}
 			}
 		}
@@ -337,8 +346,8 @@ func checkIsolationAsExecutor(spec isolationProbeSpec) []string {
 	for _, dir := range spec.Unwritable {
 		if f, err := os.CreateTemp(dir, ".artex-isolation-probe-*"); err == nil {
 			name := f.Name()
-			f.Close()
-			os.Remove(name)
+			closeQuietly(f, "isolation probe file")
+			logIgnoredErr("remove isolation probe file", os.Remove(name))
 			fail("Bash can create files in %s", dir)
 		}
 	}
@@ -376,6 +385,6 @@ func connectWithoutPassword(db *isolationProbeDB) error {
 	if err != nil {
 		return err
 	}
-	conn.Close(context.Background())
+	logIgnoredErr("close isolation probe connection", conn.Close(context.Background()))
 	return nil
 }

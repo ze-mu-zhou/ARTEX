@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -111,7 +113,7 @@ func (s *fakeStore) active(host string, port int) *db.TargetPin {
 func (s *fakeStore) outcomes() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []string
+	out := make([]string, 0, len(s.logged))
 	for _, r := range s.logged {
 		out = append(out, r.Status+"/"+r.Audit.Targets[0].Outcome)
 	}
@@ -418,14 +420,12 @@ func TestResolverCacheTTLAndCollapse(t *testing.T) {
 	// Concurrent lookups for one host collapse into one.
 	g.res.hold = make(chan struct{})
 	var wg sync.WaitGroup
-	for n := 0; n < 8; n++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			if res, err := cache.lookup(context.Background(), "app.example.com", false); err != nil || !slices.Equal(res.ips, []string{"203.0.113.7"}) {
 				t.Errorf("lookup = %+v, %v", res, err)
 			}
-		}()
+		})
 	}
 	eventually(t, "the shared lookup", func() bool { return g.res.lookups("app.example.com") == 1 })
 	time.Sleep(20 * time.Millisecond)
@@ -775,7 +775,7 @@ func TestStoredExemptionVoidOnPrivateOrLoopback(t *testing.T) {
 			g := newGate(t)
 			g.store.exempt = seeded
 			g.res.set(e.Host, ips...)
-			url := fmt.Sprintf("http://%s:%d/", e.Host, e.Port)
+			url := "http://" + net.JoinHostPort(e.Host, strconv.Itoa(e.Port)) + "/"
 			req := g.requests(name+" "+e.Host, g.fetch(url))
 			if !req.ExemptVoid || req.Reason != "no_pin" {
 				t.Errorf("%s %s: request = %+v, want a void exemption", name, e.Host, req)
@@ -1005,7 +1005,7 @@ func TestPinFirstUseLoggedOncePerVersion(t *testing.T) {
 	g := newGate(t)
 	g.res.set("app.example.com", "203.0.113.7")
 	g.store.approve(g.requests("first", g.fetch(appURL)))
-	for n := 0; n < 3; n++ {
+	for range 3 {
 		g.passes("pinned", g.fetch(appURL))
 	}
 	if got := g.store.outcomes(); !slices.Equal(got, []string{"allowed/pin_match"}) {

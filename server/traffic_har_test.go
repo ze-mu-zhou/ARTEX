@@ -125,7 +125,7 @@ func TestTrafficHAREndpointsRoundTripFilterAndErrors(t *testing.T) {
 	if ct := wExp.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("export Content-Type = %q, want application/json", ct)
 	}
-	if wExp.Header().Get("X-ARTEX-HAR-Truncated") != "false" || wExp.Header().Get("X-ARTEX-HAR-Exported") != "1" || wExp.Header().Get("X-ARTEX-HAR-Matched") != "1" {
+	if wExp.Header().Get("X-Artex-Har-Truncated") != "false" || wExp.Header().Get("X-Artex-Har-Exported") != "1" || wExp.Header().Get("X-Artex-Har-Matched") != "1" {
 		t.Fatalf("unexpected export headers: %+v", wExp.Header())
 	}
 	var exported traffic.HAR
@@ -174,7 +174,7 @@ func TestTrafficHAREndpointsRoundTripFilterAndErrors(t *testing.T) {
 		t.Fatalf("import with traffic off status=%d, want 503", wOffImp.Code)
 	}
 	wOffExp := httptest.NewRecorder()
-	sOff.exportTrafficHAR(wOffExp, httptest.NewRequest(http.MethodGet, "/api/traffic/export/har", nil))
+	sOff.exportTrafficHAR(wOffExp, httptest.NewRequest(http.MethodGet, "/api/traffic/export/har", http.NoBody))
 	if wOffExp.Code != http.StatusServiceUnavailable {
 		t.Fatalf("export with traffic off status=%d, want 503", wOffExp.Code)
 	}
@@ -190,7 +190,7 @@ func TestTrafficHAREndpointsRequireAuth(t *testing.T) {
 		t.Fatalf("unauthenticated HAR import status=%d, want 401", wImp.Code)
 	}
 
-	rExp := httptest.NewRequest(http.MethodGet, "/api/traffic/export/har", nil)
+	rExp := httptest.NewRequest(http.MethodGet, "/api/traffic/export/har", http.NoBody)
 	wExp := httptest.NewRecorder()
 	s.Handler().ServeHTTP(wExp, rExp)
 	if wExp.Code != http.StatusUnauthorized {
@@ -240,7 +240,7 @@ func TestTrafficHARExportNearCapReimportsThroughHTTPHandler(t *testing.T) {
 	if wExp.Code != http.StatusOK {
 		t.Fatalf("export status=%d", wExp.Code)
 	}
-	if wExp.Header().Get("X-ARTEX-HAR-Truncated") != "false" {
+	if wExp.Header().Get("X-Artex-Har-Truncated") != "false" {
 		t.Fatalf("expected non-truncated export, headers=%+v", wExp.Header())
 	}
 	if wExp.Body.Len() >= decodeMaxBytes {

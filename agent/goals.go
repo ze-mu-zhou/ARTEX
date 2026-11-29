@@ -6,14 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // goalsDefaultTmpl is the built-in EDITABLE body (section [A]) of the goals-decomposer
@@ -192,9 +194,9 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		NonStreaming: nonStreaming, // when this profile selects non-streaming, use Provider.Complete
 		MaxTokens:    maxTokens,    // 0 = send no cap, the server's default decides
 	})
-	defer session.Close()
+	defer closeAfterUse(session)
 
-	finalText, _, runErr := captureRunSession(ctx, session, userMsg, captureEmit)
+	_, _, runErr := captureRunSession(ctx, session, userMsg, captureEmit)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -212,7 +214,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// No valid structured set_goals call succeeded on the first pass: allow
 	// exactly one strict retry before failing explicitly.
 	log.Printf("[goals] task %d: goal decomposer produced no structured set_goals tool call; retrying once with stricter instruction", taskID)
-	finalText, _, runErr = captureRunSession(ctx, session, goalsStrictRetryPrompt, captureEmit)
+	finalText, _, runErr := captureRunSession(ctx, session, goalsStrictRetryPrompt, captureEmit)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -258,7 +260,9 @@ func readNewGoals(ts *db.ExplorationStore, before map[int64]struct{}) ([]GoalSpe
 			Text      string `json:"text"`
 			VulnClass string `json:"vulnclass"`
 		}
-		_ = json.Unmarshal(n.Payload, &p)
+		if err := json.Unmarshal(n.Payload, &p); err != nil {
+			slog.Debug("could not decode all goal fields", "node_id", n.ID, "err", err)
+		}
 		if text := strings.TrimSpace(p.Text); text != "" {
 			out = append(out, GoalSpec{Text: text, VulnClass: strings.TrimSpace(p.VulnClass)})
 		}

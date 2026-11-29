@@ -18,7 +18,7 @@ func TestCapTextCutsOnRuneBoundary(t *testing.T) {
 		cap  int
 	}{
 		{"cyrillic", strings.Repeat("уязвимость ", 80), 51},
-		{"cjk", strings.Repeat("数据泄露", 100), 401},
+		{"cjk", strings.Repeat("\u6570\u636e\u6cc4\u9732", 100), 401},
 		{"mixed", "SQLi: " + strings.Repeat("инъекция ", 90), 333},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,10 +44,10 @@ func TestCapTextCutsOnRuneBoundary(t *testing.T) {
 // the whole state must still parse as text.
 func TestBuildDuplicateStateCutsOnRuneBoundary(t *testing.T) {
 	existing := make([]TriageCandidate, 0, 40)
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		existing = append(existing, TriageCandidate{
 			FindingID: int64(i + 1),
-			Name:      "数据泄露",
+			Name:      "\u6570\u636e\u6cc4\u9732",
 			Summary:   strings.Repeat("утечка данных через параметр ", 20),
 		})
 	}

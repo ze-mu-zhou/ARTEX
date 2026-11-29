@@ -2,18 +2,24 @@ package agent
 
 import (
 	"database/sql"
+	"encoding/json"
 	"log"
 	"os"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
 // agent test suite so cross-package DELETE cleanup races with db/server
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
+	os.Exit(runTests(m))
+}
+
+func runTests(m *testing.M) int {
 	// Norma keeps background-task output in os.TempDir()/norma. The tests get a temp
 	// directory of their own, so a session they start never writes the host's
 	// <temp>/norma. It is world-writable and sticky like /tmp: MkdirTemp makes it
@@ -27,28 +33,35 @@ func TestMain(m *testing.M) {
 		log.Fatalf("test temp directory: %v", err)
 	}
 	os.Setenv("TMPDIR", tmp)
-	// run removes the temp directory on every exit path: os.Exit runs no defer.
-	run := func() int {
-		code := m.Run()
-		os.RemoveAll(tmp)
-		return code
-	}
+	defer os.RemoveAll(tmp)
 	// Own database per package (#80): with separate databases, packages stop
 	// contending on shared tables and the advisory lock below stops
 	// serializing go test ./... across packages.
 	db.SuffixTestDatabase("agent")
 	dsn, _, err := db.DSN()
 	if err != nil {
-		os.Exit(run())
+		return m.Run()
 	}
 	conn, err := sql.Open("pgx", dsn)
-	if err != nil || conn.Ping() != nil {
-		os.Exit(run())
+	if err != nil {
+		return m.Run()
 	}
 	defer conn.Close()
-	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(run())
+	if conn.Ping() != nil {
+		return m.Run()
 	}
-	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
-	os.Exit(run())
+	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+		return m.Run()
+	}
+	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`)
+	return m.Run()
+}
+
+func marshalTestJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("marshal test data: %v", err)
+	}
+	return raw
 }

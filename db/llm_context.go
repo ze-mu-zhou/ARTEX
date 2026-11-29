@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -151,7 +152,7 @@ func (d *DB) InsertLLMContext(c *LLMContext) error {
 	if status == "" {
 		status = "ok"
 	}
-	_, err := d.Exec(`
+	_, err := d.ExecContext(context.Background(), `
 INSERT INTO llm_context(
     task_id, worker, model, profile,
     tool_count, message_count,
@@ -200,6 +201,7 @@ const llmContextSharesSelect = `
 // top tasks by total input_tokens, with input percentiles (p50/p90/p99),
 // pro-rata section shares over real input_tokens, and cache_read/input ratio.
 func (d *DB) LLMContextSummary(q LLMContextQuery) (*LLMContextSummary, error) {
+	ctx := context.Background()
 	topLimit := q.TopTasks
 	if topLimit <= 0 {
 		topLimit = 20
@@ -230,51 +232,14 @@ func (d *DB) LLMContextSummary(q LLMContextQuery) (*LLMContextSummary, error) {
 		TopTasks:      []LLMContextTaskStat{},
 	}
 
-	groupSQL := `
-SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS w,
-       COALESCE(NULLIF(model,''),'(unknown)')  AS m,
-       COUNT(*),
-       COALESCE(SUM(input_tokens), 0),
-       COALESCE(SUM(output_tokens), 0),
-       COALESCE(SUM(cache_read), 0),
-       COALESCE(SUM(cache_write), 0),
-       COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
-       COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY input_tokens), 0),
-       COALESCE(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY input_tokens), 0),
-       COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY input_tokens), 0),
-       COALESCE(MAX(input_tokens), 0),
-       COALESCE(AVG(tool_count)::double precision, 0),
-       COALESCE(AVG(message_count)::double precision, 0),
-       COALESCE(AVG(last_message_bytes)::double precision, 0),` + llmContextSharesSelect + `
-FROM llm_context` + where + `
-GROUP BY w, m
-ORDER BY SUM(input_tokens) DESC, w ASC, m ASC`
-
-	rows, err := d.Query(groupSQL, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var g LLMContextGroupStat
-		if err := rows.Scan(
-			&g.Worker, &g.Model, &g.Calls,
-			&g.InputTokensTotal, &g.OutputTokensTotal, &g.CacheReadTotal, &g.CacheWriteTotal,
-			&g.CacheReadRatio,
-			&g.InputP50, &g.InputP90, &g.InputP99, &g.InputMax,
-			&g.AvgToolCount, &g.AvgMessageCount, &g.AvgLastMessageBytes,
-			&g.Shares.SystemStatic, &g.Shares.SystemDynamic, &g.Shares.Tools,
-			&g.Shares.MessagesUser, &g.Shares.MessagesAsst, &g.Shares.MessagesOther,
-			&g.Shares.ToolResultSubset,
-		); err != nil {
-			return nil, err
-		}
-		out.ByWorkerModel = append(out.ByWorkerModel, g)
-	}
-	if err := rows.Err(); err != nil {
+	if err := d.loadWorkerModelStats(ctx, where, args, out); err != nil {
 		return nil, err
 	}
 
+	return d.loadTopContextTasks(ctx, conds, args, topLimit, out)
+}
+
+func (d *DB) loadTopContextTasks(ctx context.Context, conds []string, args []any, topLimit int, out *LLMContextSummary) (*LLMContextSummary, error) {
 	taskConds := append([]string{}, conds...)
 	taskConds = append(taskConds, "COALESCE(task_id,'') <> ''")
 	taskArgs := append([]any{}, args...)
@@ -295,11 +260,11 @@ GROUP BY task_id
 ORDER BY SUM(input_tokens) DESC, task_id ASC
 LIMIT ` + limitPlaceholder
 
-	trows, err := d.Query(taskSQL, taskArgs...)
+	trows, err := d.QueryContext(ctx, taskSQL, taskArgs...)
 	if err != nil {
 		return nil, err
 	}
-	defer trows.Close()
+	defer func() { logCloseErr("query rows", trows.Close()) }()
 	for trows.Next() {
 		var ts LLMContextTaskStat
 		if err := trows.Scan(
@@ -314,4 +279,49 @@ LIMIT ` + limitPlaceholder
 		out.TopTasks = append(out.TopTasks, ts)
 	}
 	return out, trows.Err()
+}
+
+func (d *DB) loadWorkerModelStats(ctx context.Context, where string, args []any, out *LLMContextSummary) error {
+	groupSQL := `
+SELECT COALESCE(NULLIF(worker,''),'(unknown)') AS w,
+       COALESCE(NULLIF(model,''),'(unknown)')  AS m,
+       COUNT(*),
+       COALESCE(SUM(input_tokens), 0),
+       COALESCE(SUM(output_tokens), 0),
+       COALESCE(SUM(cache_read), 0),
+       COALESCE(SUM(cache_write), 0),
+       COALESCE(SUM(cache_read)::double precision / NULLIF(SUM(input_tokens)::double precision, 0), 0),
+       COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY input_tokens), 0),
+       COALESCE(PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY input_tokens), 0),
+       COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY input_tokens), 0),
+       COALESCE(MAX(input_tokens), 0),
+       COALESCE(AVG(tool_count)::double precision, 0),
+       COALESCE(AVG(message_count)::double precision, 0),
+       COALESCE(AVG(last_message_bytes)::double precision, 0),` + llmContextSharesSelect + `
+FROM llm_context` + where + `
+GROUP BY w, m
+ORDER BY SUM(input_tokens) DESC, w ASC, m ASC`
+
+	rows, err := d.QueryContext(ctx, groupSQL, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
+	for rows.Next() {
+		var g LLMContextGroupStat
+		if err := rows.Scan(
+			&g.Worker, &g.Model, &g.Calls,
+			&g.InputTokensTotal, &g.OutputTokensTotal, &g.CacheReadTotal, &g.CacheWriteTotal,
+			&g.CacheReadRatio,
+			&g.InputP50, &g.InputP90, &g.InputP99, &g.InputMax,
+			&g.AvgToolCount, &g.AvgMessageCount, &g.AvgLastMessageBytes,
+			&g.Shares.SystemStatic, &g.Shares.SystemDynamic, &g.Shares.Tools,
+			&g.Shares.MessagesUser, &g.Shares.MessagesAsst, &g.Shares.MessagesOther,
+			&g.Shares.ToolResultSubset,
+		); err != nil {
+			return err
+		}
+		out.ByWorkerModel = append(out.ByWorkerModel, g)
+	}
+	return rows.Err()
 }

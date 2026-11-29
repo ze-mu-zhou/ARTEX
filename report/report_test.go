@@ -40,8 +40,8 @@ func TestMarkdownCoverageGaps(t *testing.T) {
 
 // The report lists at most reportMaxGaps gaps, then a count line.
 func TestMarkdownCoverageGapsCap(t *testing.T) {
-	var entries []db.CoverageEntry
-	for i := 0; i < reportMaxGaps+30; i++ {
+	entries := make([]db.CoverageEntry, 0, reportMaxGaps+30)
+	for range reportMaxGaps + 30 {
 		entries = append(entries, db.CoverageEntry{Surface: "/p", RiskArea: "xss", Outcome: db.OutcomeNeedsFollowUp})
 	}
 	md := Markdown(Input{Title: "t", Coverage: db.BuildCoverageLedger(entries, nil, db.CoverageCompleteness{})})
@@ -210,25 +210,32 @@ func TestMarkdownDetailedReportFenceBalance(t *testing.T) {
 	}
 	// The truncated body must be closed before the note, and the next finding must
 	// still render as a heading rather than as text inside a code block.
-	block := md[strings.Index(md, "**Detailed report:**"):strings.Index(md, "### 2.")]
+	_, detail, found := strings.Cut(md, "**Detailed report:**")
+	if !found {
+		t.Fatal("missing detailed report heading")
+	}
+	block, second, found := strings.Cut(detail, "### 2. [LOW] second")
+	if !found {
+		t.Fatalf("second finding heading missing after detailed report\n%s", md)
+	}
 	if !strings.Contains(block, "_Detailed report truncated at 8 KiB") {
 		t.Fatalf("truncation note missing from the body block\n%s", block)
 	}
 	if strings.Index(block, "\n```\n") > strings.Index(block, "_Detailed report truncated") {
 		t.Errorf("the fence is closed after the note, so the note stays inside the block\n%s", block)
 	}
-	if !strings.Contains(md, "### 2. [LOW] second") || !strings.Contains(md[strings.Index(md, "### 2."):], "- **PoE level**: 1") {
+	if !strings.Contains(second, "- **PoE level**: 1") {
 		t.Errorf("the second finding did not survive the cut\n%s", md)
 	}
 
 	// A body with no fence at all must not gain one.
 	plain := strings.Repeat("word ", 3000)
-	if out := detailedReport(plain, "**Detailed report:**"); strings.Contains(out, "```") {
+	if out := detailedReport(plain); strings.Contains(out, "```") {
 		t.Errorf("a fence-free body gained a fence\n%s", out)
 	}
 	// A body that ends with a closed fence stays as it is.
 	closed := "## Overview\n\n```\nstill readable\n```\n" + strings.Repeat("trailer line\n", 700)
-	if out := detailedReport(closed, "**Detailed report:**"); strings.Count(out, "```")%2 != 0 {
+	if out := detailedReport(closed); strings.Count(out, "```")%2 != 0 {
 		t.Errorf("balanced body ended up unbalanced\n%s", out)
 	}
 }
@@ -238,7 +245,7 @@ func TestMarkdownDetailedReportFenceBalance(t *testing.T) {
 func TestDetailedReportTruncation(t *testing.T) {
 	// A multi-byte rune straddling the cap must be dropped whole, never split.
 	big := strings.Repeat("a", reportMaxReportBytes-2) + "€" + strings.Repeat("b", 100)
-	got := detailedReport(big, "**Detailed report:**")
+	got := detailedReport(big)
 	if !strings.Contains(got, "_Detailed report truncated at 8 KiB") {
 		t.Fatalf("missing truncation marker\n%s", got)
 	}
@@ -249,11 +256,11 @@ func TestDetailedReportTruncation(t *testing.T) {
 		t.Errorf("truncation kept text past the cap")
 	}
 	// A rune fully inside the cap stays intact.
-	kept := detailedReport("€"+strings.Repeat("a", 10), "**Detailed report:**")
+	kept := detailedReport("€" + strings.Repeat("a", 10))
 	if !strings.Contains(kept, "€") {
 		t.Errorf("truncation dropped a rune inside the cap")
 	}
-	if detailedReport("   ", "**Detailed report:**") != "" {
+	if detailedReport("   ") != "" {
 		t.Errorf("empty body must render nothing")
 	}
 	// The findings export is the canonical per-finding document: it must never

@@ -38,7 +38,7 @@ func (d *DB) SkillGaps(ctx context.Context, limit int) ([]SkillGap, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []SkillGap{}
 	for rows.Next() {
 		var g SkillGap

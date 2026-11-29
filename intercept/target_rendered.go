@@ -35,7 +35,10 @@ func GateRenderedURL(ctx context.Context, toolName, rawURL string) TargetResult 
 	if !on {
 		return TargetResult{}
 	}
-	input := renderedInput("url", rawURL)
+	input, err := renderedInput("url", rawURL)
+	if err != nil {
+		return undeterminedTarget(ctx, scope, toolName, nil, err.Error())
+	}
 	t, err := urlTarget(rawURL)
 	if err != nil {
 		return undeterminedTarget(ctx, scope, toolName, input, "the target of the rendered URL could not be read ("+err.Error()+")")
@@ -62,7 +65,11 @@ func GateRenderedCommand(ctx context.Context, toolName, command string, readings
 	for _, r := range readings {
 		l.scan(r)
 	}
-	return gateRendered(ctx, scope, toolName, renderedInput("command", command), l.targets, l.urls)
+	input, err := renderedInput("command", command)
+	if err != nil {
+		return undeterminedTarget(ctx, scope, toolName, nil, err.Error())
+	}
+	return gateRendered(ctx, scope, toolName, input, l.targets, l.urls)
 }
 
 func renderedScope(ctx context.Context) (TargetScope, bool) {
@@ -72,9 +79,8 @@ func renderedScope(ctx context.Context) (TargetScope, bool) {
 
 // renderedInput is the tool input recorded with a rendered target: what the
 // tool runs, which is what the human reads on the approval.
-func renderedInput(field, value string) []byte {
-	b, _ := json.Marshal(map[string]string{field: value})
-	return b
+func renderedInput(field, value string) ([]byte, error) {
+	return json.Marshal(map[string]string{field: value})
 }
 
 // gateRendered runs the gate decision on the targets of a rendered call, asks
@@ -96,8 +102,8 @@ func gateRendered(ctx context.Context, scope TargetScope, toolName string, input
 		if !scope.Enabled() {
 			return nil, TargetResult{}
 		}
-		c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, urls: urls}
-		return c.run(targets)
+		c := &targetCheck{i: i, scope: scope, tool: toolName, input: input, urls: urls}
+		return c.run(ctx, targets)
 	}
 	unpinned, res := check()
 	for pass := 0; res.Code == "" && len(unpinned) > 0; pass++ {
@@ -125,8 +131,8 @@ func undeterminedTarget(ctx context.Context, scope TargetScope, toolName string,
 	if err != nil {
 		return res
 	}
-	c := &targetCheck{i: scope.Interceptor, ctx: WithCall(ctx, toolName, input), scope: scope, ref: ref, tool: toolName, input: input}
-	_, res = c.block(TargetGateUnavailable, "gate_unavailable", &checkedTarget{}, reason)
+	c := &targetCheck{i: scope.Interceptor, scope: scope, ref: ref, tool: toolName, input: input}
+	res = c.deny(WithCall(ctx, toolName, input), TargetGateUnavailable, "gate_unavailable", &checkedTarget{}, reason)
 	return res
 }
 

@@ -10,8 +10,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // scriptedDecomposerProvider replays a sequence of scripted stream turns and
@@ -66,9 +67,9 @@ func plainTextTurn(text string) []llm.StreamEvent {
 	}
 }
 
-func toolCallTurn(id, name, inputJSON string) []llm.StreamEvent {
+func setGoalsTurn(id, inputJSON string) []llm.StreamEvent {
 	return []llm.StreamEvent{
-		{Type: llm.SEToolUseStart, ToolID: id, ToolName: name},
+		{Type: llm.SEToolUseStart, ToolID: id, ToolName: "set_goals"},
 		{Type: llm.SEToolInputJSON, Text: inputJSON},
 		{Type: llm.SEMessageDelta, StopReason: "tool_use"},
 	}
@@ -121,7 +122,7 @@ func TestDecomposeGoalsSingleRetrySucceeds(t *testing.T) {
 	prov := &scriptedDecomposerProvider{
 		turns: [][]llm.StreamEvent{
 			plainTextTurn(`set_goals({"goals":[{"text":"Identify SQLi on /login"}]})`),
-			toolCallTurn("tc_1", "set_goals", `{"goals":[{"text":"Identify SQLi on /login","vulnclass":"SQLi"}]}`),
+			setGoalsTurn("tc_1", `{"goals":[{"text":"Identify SQLi on /login","vulnclass":"SQLi"}]}`),
 			plainTextTurn("Goals submitted."),
 		},
 	}
@@ -150,7 +151,7 @@ func TestDecomposeGoalsValidStructuredToolCallAccepted(t *testing.T) {
 	ts := guardTaskStore(t)
 	prov := &scriptedDecomposerProvider{
 		turns: [][]llm.StreamEvent{
-			toolCallTurn("tc_1", "set_goals", `{"goals":[{"text":"Confirm auth bypass on admin panel","vulnclass":"AuthBypass"},{"text":"Verify IDOR on /api/users","vulnclass":"IDOR"}]}`),
+			setGoalsTurn("tc_1", `{"goals":[{"text":"Confirm auth bypass on admin panel","vulnclass":"AuthBypass"},{"text":"Verify IDOR on /api/users","vulnclass":"IDOR"}]}`),
 			plainTextTurn("Done."),
 		},
 	}
@@ -172,9 +173,9 @@ func TestDecomposeGoalsRejectsEmptyTaskGoalAndEmptyToolArgs(t *testing.T) {
 	ts := guardTaskStore(t)
 	prov := &scriptedDecomposerProvider{
 		turns: [][]llm.StreamEvent{
-			toolCallTurn("tc_1", "set_goals", `{"goals":[{"text":"   "}]}`),
+			setGoalsTurn("tc_1", `{"goals":[{"text":"   "}]}`),
 			plainTextTurn("ok"),
-			toolCallTurn("tc_2", "set_goals", `{"goals":[{"text":""}]}`),
+			setGoalsTurn("tc_2", `{"goals":[{"text":""}]}`),
 			plainTextTurn("ok"),
 		},
 	}

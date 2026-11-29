@@ -24,24 +24,24 @@ func (h *triageSlogCapture) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *triageSlogCapture) WithGroup(string) slog.Handler      { return h }
 
 func TestTriageRefusedBaseURLLogsSlogWarn(t *testing.T) {
-	cap := &triageSlogCapture{}
+	capture := &triageSlogCapture{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(cap))
+	slog.SetDefault(slog.New(capture))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	s := &Server{}
 	if c := s.triageHTTPClient("http://127.0.0.1:9999"); c != nil {
 		t.Fatalf("expected nil client for loopback base_url, got %v", c)
 	}
-	cap.mu.Lock()
-	defer cap.mu.Unlock()
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
 	var sawWarn bool
-	for _, r := range cap.recs {
+	for _, r := range capture.recs {
 		if r.Level == slog.LevelWarn && strings.Contains(r.Message, "[triage]") {
 			sawWarn = true
 		}
 	}
 	if !sawWarn {
-		t.Fatalf("expected slog.LevelWarn [triage] record; got %d records", len(cap.recs))
+		t.Fatalf("expected slog.LevelWarn [triage] record; got %d records", len(capture.recs))
 	}
 }

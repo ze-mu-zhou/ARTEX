@@ -19,8 +19,9 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
-func startUDPEchoServer(t *testing.T, addr string) (*net.UDPConn, *atomic.Int32) {
+func startUDPEchoServer(t *testing.T) (*net.UDPConn, *atomic.Int32) {
 	t.Helper()
+	const addr = "127.0.0.1:0"
 	uaddr, err := net.ResolveUDPAddr("udp4", addr)
 	if err != nil {
 		t.Fatalf("resolve udp %s: %v", addr, err)
@@ -51,7 +52,7 @@ func startUDPEchoServer(t *testing.T, addr string) (*net.UDPConn, *atomic.Int32)
 	return conn, &received
 }
 
-func socks5UDPAssociate(t *testing.T, proxyAddr string, useAuth bool, atyp byte, dstHost string, dstPort int) (net.Conn, *net.UDPAddr, byte) {
+func socks5UDPAssociate(t *testing.T, proxyAddr string, useAuth bool, atyp byte, dstHost string) (net.Conn, *net.UDPAddr, byte) {
 	t.Helper()
 	c, err := net.DialTimeout("tcp4", proxyAddr, 2*time.Second)
 	if err != nil {
@@ -67,7 +68,8 @@ func socks5UDPAssociate(t *testing.T, proxyAddr string, useAuth bool, atyp byte,
 			t.Fatalf("auth selection = %v err=%v", sel, err)
 		}
 		user := egress.PaceUser
-		authReq := []byte{socks5UserPassVer, byte(len(user))}
+		authReq := make([]byte, 0, 3+len(user))
+		authReq = append(authReq, socks5UserPassVer, byte(len(user)))
 		authReq = append(authReq, []byte(user)...)
 		authReq = append(authReq, 0)
 		if _, err := c.Write(authReq); err != nil {
@@ -105,9 +107,7 @@ func socks5UDPAssociate(t *testing.T, proxyAddr string, useAuth bool, atyp byte,
 		req = append(req, byte(len(dstHost)))
 		req = append(req, []byte(dstHost)...)
 	}
-	var p [2]byte
-	binary.BigEndian.PutUint16(p[:], uint16(dstPort))
-	req = append(req, p[:]...)
+	req = append(req, 0, 0) // Unspecified UDP port.
 	if _, err := c.Write(req); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func TestSOCKS5UDPFlagOffMeansNoListenerAndRefusesAssociate(t *testing.T) {
 	if trOff.SOCKS5UDPEnabled() {
 		t.Fatal("expected SOCKS5UDPEnabled=false")
 	}
-	c, _, rep := socks5UDPAssociate(t, addrOff, false, socks5AtypIPv4, "0.0.0.0", 0)
+	c, _, rep := socks5UDPAssociate(t, addrOff, false, socks5AtypIPv4, "0.0.0.0")
 	_ = c.Close()
 	if rep != socks5RepCmdNotSupported {
 		t.Fatalf("UDP ASSOCIATE with flag off rep = 0x%02x, want 0x%02x", rep, socks5RepCmdNotSupported)
@@ -299,7 +299,7 @@ func TestSOCKS5UDPFlagOffMeansNoListenerAndRefusesAssociate(t *testing.T) {
 	if !trOn.SOCKS5UDPEnabled() {
 		t.Fatal("expected SOCKS5UDPEnabled=true")
 	}
-	c6, _, rep6 := socks5UDPAssociate(t, addrOn, false, socks5AtypIPv6, "::", 0)
+	c6, _, rep6 := socks5UDPAssociate(t, addrOn, false, socks5AtypIPv6, "::")
 	_ = c6.Close()
 	if rep6 != socks5RepAtypNotSupported {
 		t.Fatalf("IPv6 UDP ASSOCIATE rep = 0x%02x, want 0x%02x", rep6, socks5RepAtypNotSupported)
@@ -311,7 +311,7 @@ func TestSOCKS5UDPAssociateRelayStoreAndControlConnClose(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echo, received := startUDPEchoServer(t, "127.0.0.1:0")
+	echo, received := startUDPEchoServer(t)
 	echoAddr := echo.LocalAddr().(*net.UDPAddr)
 
 	tr, err := Open(t.TempDir(), "127.0.0.1:0")
@@ -328,7 +328,7 @@ func TestSOCKS5UDPAssociateRelayStoreAndControlConnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, true, socks5AtypIPv4, "0.0.0.0", 0)
+	ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, true, socks5AtypIPv4, "0.0.0.0")
 	if rep != socks5RepSuccess {
 		t.Fatalf("UDP ASSOCIATE rep = 0x%02x, want 0x00", rep)
 	}
@@ -375,13 +375,13 @@ func TestSOCKS5UDPAssociateRelayStoreAndControlConnClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read udp reply 2: %v", err)
 	}
-	_, _, _, repPayload2, err := parseSOCKS5UDPHeader(buf[:n])
+	_, _, repPort2, repPayload2, err := parseSOCKS5UDPHeader(buf[:n])
 	if err != nil {
 		t.Fatalf("parse reply 2 header: %v", err)
 	}
 	want2 := append([]byte("UDP-ECHO:"), msg2...)
 	if !bytes.Equal(repPayload2, want2) {
-		t.Fatalf("reply 2 = %q, want %q", repPayload2, want2)
+		t.Fatalf("reply 2 from port %d = %q, want %q", repPort2, repPayload2, want2)
 	}
 
 	// Only the 2 valid datagrams reached upstream (fragmented datagram was dropped).
@@ -447,8 +447,8 @@ func TestSOCKS5UDPPolicyPerDestinationTargetGateAndGovernor(t *testing.T) {
 		t.Cleanup(func() { egress.SetProfile(prev) })
 		egress.SetProfile(egress.Profile{Name: "off"})
 
-		deniedEcho, deniedCount := startUDPEchoServer(t, "127.0.0.1:0")
-		allowedEcho, allowedCount := startUDPEchoServer(t, "127.0.0.1:0")
+		deniedEcho, deniedCount := startUDPEchoServer(t)
+		allowedEcho, allowedCount := startUDPEchoServer(t)
 		deniedAddr := deniedEcho.LocalAddr().(*net.UDPAddr)
 		allowedAddr := allowedEcho.LocalAddr().(*net.UDPAddr)
 
@@ -473,7 +473,7 @@ func TestSOCKS5UDPPolicyPerDestinationTargetGateAndGovernor(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0", 0)
+		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0")
 		if rep != socks5RepSuccess {
 			t.Fatalf("rep = 0x%02x", rep)
 		}
@@ -521,7 +521,7 @@ func TestSOCKS5UDPPolicyPerDestinationTargetGateAndGovernor(t *testing.T) {
 		t.Cleanup(func() { egress.SetProfile(prev) })
 		egress.SetProfile(egress.Profile{Name: "off"})
 
-		echo, count := startUDPEchoServer(t, "127.0.0.1:0")
+		echo, count := startUDPEchoServer(t)
 		echoAddr := echo.LocalAddr().(*net.UDPAddr)
 
 		tr, err := Open(t.TempDir(), "127.0.0.1:0")
@@ -545,7 +545,7 @@ func TestSOCKS5UDPPolicyPerDestinationTargetGateAndGovernor(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0", 0)
+		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0")
 		if rep != socks5RepSuccess {
 			t.Fatalf("rep = 0x%02x", rep)
 		}
@@ -573,7 +573,7 @@ func TestSOCKS5UDPPolicyPerDestinationTargetGateAndGovernor(t *testing.T) {
 		t.Cleanup(func() { egress.SetProfile(prev) })
 		egress.SetProfile(egress.Profile{Name: "tight", RPS: 0.01, Burst: 1, MaxPerHost: 1, MaxGlobal: 1})
 
-		echo, count := startUDPEchoServer(t, "127.0.0.1:0")
+		echo, count := startUDPEchoServer(t)
 		echoAddr := echo.LocalAddr().(*net.UDPAddr)
 
 		tr, err := Open(t.TempDir(), "127.0.0.1:0")
@@ -591,7 +591,7 @@ func TestSOCKS5UDPPolicyPerDestinationTargetGateAndGovernor(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, true, socks5AtypIPv4, "0.0.0.0", 0)
+		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, true, socks5AtypIPv4, "0.0.0.0")
 		if rep != socks5RepSuccess {
 			t.Fatalf("rep = 0x%02x", rep)
 		}
@@ -628,7 +628,7 @@ func TestSOCKS5UDPAssociationBoundsAndBlobSpill(t *testing.T) {
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
 
-	echo, _ := startUDPEchoServer(t, "127.0.0.1:0")
+	echo, _ := startUDPEchoServer(t)
 	echoAddr := echo.LocalAddr().(*net.UDPAddr)
 
 	t.Run("blob_spill_and_max_datagrams", func(t *testing.T) {
@@ -648,7 +648,7 @@ func TestSOCKS5UDPAssociationBoundsAndBlobSpill(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0", 0)
+		ctrl, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0")
 		if rep != socks5RepSuccess {
 			t.Fatalf("rep = 0x%02x", rep)
 		}
@@ -717,7 +717,7 @@ func TestSOCKS5UDPAssociationBoundsAndBlobSpill(t *testing.T) {
 		}
 
 		// Idle timeout closes association without any datagrams.
-		ctrlIdle, _, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0", 0)
+		ctrlIdle, _, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0")
 		if rep != socks5RepSuccess {
 			t.Fatalf("idle rep = 0x%02x", rep)
 		}
@@ -729,7 +729,7 @@ func TestSOCKS5UDPAssociationBoundsAndBlobSpill(t *testing.T) {
 		_ = ctrlIdle.Close()
 
 		// MaxBytes=16 rejects a 32-byte datagram and closes the association.
-		ctrlBytes, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0", 0)
+		ctrlBytes, relayAddr, rep := socks5UDPAssociate(t, proxyAddr, false, socks5AtypIPv4, "0.0.0.0")
 		if rep != socks5RepSuccess {
 			t.Fatalf("bytes rep = 0x%02x", rep)
 		}

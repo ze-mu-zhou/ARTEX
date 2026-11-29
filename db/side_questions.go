@@ -5,10 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
+
+	"github.com/google/uuid"
 
 	"github.com/Autumn-27/artex/sidequestion"
-	"github.com/google/uuid"
 )
 
 var ErrSideBusy = errors.New("the current session already has a side question being answered")
@@ -49,8 +49,8 @@ func (d *DB) SaveSideSnapshot(ctx context.Context, s sidequestion.Snapshot) erro
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if err = lockSideParent(ctx, tx, s.Parent); err != nil {
+	defer rollbackTx(tx)
+	if err := lockSideParent(ctx, tx, s.Parent); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO side_question_sessions(session_key,conversation_id,task_id,exploration_id,intent_id,run_id,version,snapshot)
@@ -66,11 +66,8 @@ WHERE (side_question_sessions.run_id,side_question_sessions.version)<(EXCLUDED.r
 func (d *DB) SideSnapshot(ctx context.Context, key string) (*sidequestion.Snapshot, error) {
 	var b []byte
 	err := d.QueryRowContext(ctx, `SELECT snapshot FROM side_question_sessions WHERE session_key=$1`, key).Scan(&b)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return optionalRow[sidequestion.Snapshot](nil, err)
 	}
 	var s sidequestion.Snapshot
 	err = json.Unmarshal(b, &s)
@@ -81,23 +78,20 @@ const sideCols = `id,ordinal,session_key,generation,client_id,question,answer,st
 
 func (d *DB) ExistingSideRequest(ctx context.Context, key, client string) (*sidequestion.Exchange, error) {
 	e, err := scanSide(d.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND client_id=$2 AND generation=(SELECT generation FROM side_question_sessions WHERE session_key=$1)`, key, client))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return &e, err
+	return optionalRow(&e, err)
 }
 
-func scanSide(row interface{ Scan(...any) error }) (sidequestion.Exchange, error) {
+func scanSide(row rowScanner) (sidequestion.Exchange, error) {
 	var e sidequestion.Exchange
 	var model, usage, info []byte
 	err := row.Scan(&e.ID, &e.Ordinal, &e.SessionKey, &e.Generation, &e.ClientID, &e.Question, &e.Answer, &e.Status, &e.Error, &model, &e.SnapshotAt, &e.CreatedAt, &e.Sequence, &usage, &info)
 	if err != nil {
 		return e, err
 	}
-	if err = json.Unmarshal(model, &e.Model); err != nil {
+	if err := json.Unmarshal(model, &e.Model); err != nil {
 		return e, err
 	}
-	if err = json.Unmarshal(info, &e.Context); err != nil {
+	if err := json.Unmarshal(info, &e.Context); err != nil {
 		return e, err
 	}
 	err = json.Unmarshal(usage, &e.Usage)
@@ -106,18 +100,12 @@ func scanSide(row interface{ Scan(...any) error }) (sidequestion.Exchange, error
 
 func (d *DB) SideRequest(ctx context.Context, id string) (*sidequestion.Exchange, error) {
 	e, err := scanSide(d.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE id=$1`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return &e, err
+	return optionalRow(&e, err)
 }
 
 func (d *DB) CurrentSideRequest(ctx context.Context, key string) (*sidequestion.Exchange, error) {
 	e, err := scanSide(d.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND status='running'`, key))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return &e, err
+	return optionalRow(&e, err)
 }
 
 func (d *DB) SideHistory(ctx context.Context, key string, before int64, limit int) ([]sidequestion.Exchange, error) {
@@ -125,7 +113,7 @@ func (d *DB) SideHistory(ctx context.Context, key string, before int64, limit in
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []sidequestion.Exchange{}
 	for rows.Next() {
 		e, err := scanSide(rows)
@@ -142,7 +130,7 @@ func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchang
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []sidequestion.Exchange{}
 	for rows.Next() {
 		e, err := scanSide(rows)
@@ -162,18 +150,18 @@ func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clie
 	if err != nil {
 		return nil, false, err
 	}
-	defer tx.Rollback()
-	if err = lockSideParent(ctx, tx, s.Parent); err != nil {
+	defer rollbackTx(tx)
+	if err := lockSideParent(ctx, tx, s.Parent); err != nil {
 		return nil, false, err
 	}
 	var generation int64
-	if err = tx.QueryRowContext(ctx, `SELECT generation FROM side_question_sessions WHERE session_key=$1 FOR UPDATE`, s.Parent.Key()).Scan(&generation); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT generation FROM side_question_sessions WHERE session_key=$1 FOR UPDATE`, s.Parent.Key()).Scan(&generation); err != nil {
 		return nil, false, err
 	}
 	e, err := scanSide(tx.QueryRowContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND generation=$2 AND client_id=$3`, s.Parent.Key(), generation, clientID))
 	if err == nil {
 		if e.Question != question {
-			return nil, false, fmt.Errorf("the same request ID cannot be used for different questions")
+			return nil, false, errors.New("the same request ID cannot be used for different questions")
 		}
 		return &e, false, tx.Commit()
 	}
@@ -181,7 +169,7 @@ func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clie
 		return nil, false, err
 	}
 	var busy bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM side_question_requests WHERE session_key=$1 AND status='running')`, s.Parent.Key()).Scan(&busy); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM side_question_requests WHERE session_key=$1 AND status='running')`, s.Parent.Key()).Scan(&busy); err != nil {
 		return nil, false, err
 	}
 	if busy {
@@ -198,8 +186,7 @@ func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clie
 	return &e, true, tx.Commit()
 }
 
-// Conditional updates cannot resurrect deleted history or overwrite a terminal
-// cancellation with a late provider callback.
+// UpdateSideRequest applies a provider update only while the request is active.
 func (d *DB) UpdateSideRequest(ctx context.Context, e sidequestion.Exchange) (bool, error) {
 	usage, err := json.Marshal(e.Usage)
 	if err != nil {
@@ -223,7 +210,7 @@ func (d *DB) ClearSideHistory(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 	if _, err = tx.ExecContext(ctx, `UPDATE side_question_sessions SET generation=generation+1,memory='{}' WHERE session_key=$1`, key); err != nil {
 		return err
 	}
@@ -245,7 +232,7 @@ WHERE r.id=$1 AND r.generation=s.generation AND s.generation=$2 AND r.status='ru
 	return memory, err
 }
 
-// Unlike SideReplay's UI-era 20-row window, this cursor visits all unsummarized
+// SideReplayPage visits all unsummarized
 // successful exchanges, in bounded pages and only before the admitted request.
 func (d *DB) SideReplayPage(ctx context.Context, e sidequestion.Exchange, after int64) ([]sidequestion.Exchange, error) {
 	rows, err := d.QueryContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND generation=$2
@@ -253,7 +240,7 @@ AND status='completed' AND ordinal>$3 AND ordinal<$4 ORDER BY ordinal LIMIT 20`,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []sidequestion.Exchange
 	for rows.Next() {
 		item, err := scanSide(rows)

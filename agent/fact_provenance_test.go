@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // normalizeFactSource: empty is inference, every enum value is kept, case and
@@ -324,7 +325,7 @@ func TestFactEvidenceLines(t *testing.T) {
 		}
 	}
 	var many strings.Builder
-	for i := 0; i < factEvidenceMaxLines+5; i++ {
+	for i := range factEvidenceMaxLines + 5 {
 		many.WriteString("recorded output line " + strconv.Itoa(i) + "\n")
 	}
 	if n := len(factEvidenceLines(many.String())); n != factEvidenceMaxLines {
@@ -333,7 +334,7 @@ func TestFactEvidenceLines(t *testing.T) {
 }
 
 // The server ties a fact to the intent's recorded activity (#124 row 1): a
-// a verbatim quote retains the activity ID. Unattributed shell output and a
+// verbatim quote retains the activity ID. Unattributed shell output and
 // paraphrase both leave the goal open.
 func TestFactProvenanceTiedToRecordedActivity(t *testing.T) {
 	s := guardTaskStore(t)

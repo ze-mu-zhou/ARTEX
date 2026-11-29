@@ -41,29 +41,29 @@ func hopServer(t *testing.T, location string) (srv *httptest.Server, hits *atomi
 
 // hop calls the redirect policy of tool on one hop, as the client does.
 func hop(ctx context.Context, to string, from ...string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, to, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, to, http.NoBody)
 	if err != nil {
 		panic(err)
 	}
 	via := make([]*http.Request, len(from))
 	for n, f := range from {
-		if via[n], err = http.NewRequestWithContext(ctx, http.MethodGet, f, nil); err != nil {
+		if via[n], err = http.NewRequestWithContext(ctx, http.MethodGet, f, http.NoBody); err != nil {
 			panic(err)
 		}
 	}
 	return RedirectCheck("WebFetch")(req, via)
 }
 
-func gatedFetch(ctx context.Context, rawURL string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+func gatedFetch(ctx context.Context, rawURL string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	resp, err := (&http.Client{CheckRedirect: RedirectCheck("WebFetch")}).Do(req)
-	if resp != nil {
-		resp.Body.Close()
+	if err != nil {
+		return 0, err
 	}
-	return resp, err
+	return resp.StatusCode, resp.Body.Close()
 }
 
 // With the gate off, or without a scope, the policy is net/http's default:
@@ -98,14 +98,19 @@ func TestRedirectGateOffKeepsDefaultPolicy(t *testing.T) {
 		// for, is followed.
 		final, finalHits, _ := hopServer(t, "")
 		start, _, _ := hopServer(t, final.URL+"/final")
-		if resp, err := gatedFetch(ctx, start.URL+"/start"); err != nil || resp.StatusCode != http.StatusOK || finalHits.Load() != 1 {
+		if status, err := gatedFetch(ctx, start.URL+"/start"); err != nil || status != http.StatusOK || finalHits.Load() != 1 {
 			t.Errorf("%s: chain not followed: %v, hits=%d", name, err, finalHits.Load())
 		}
 		loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, r.URL.Path+"x", http.StatusFound)
 		}))
 		_, gotErr := gatedFetch(ctx, loop.URL+"/l")
-		_, wantErr := (&http.Client{}).Get(loop.URL + "/l")
+		resp, wantErr := (&http.Client{}).Get(loop.URL + "/l")
+		if wantErr == nil {
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}
 		loop.Close()
 		if gotErr == nil || wantErr == nil || gotErr.Error() != wantErr.Error() {
 			t.Errorf("%s: redirect loop: %v, want the default policy's %v", name, gotErr, wantErr)
@@ -131,8 +136,8 @@ func TestRedirectToPinnedHostFollowed(t *testing.T) {
 	pin := &db.TargetPin{ID: 1, Host: host, Port: atoiPort(t, port), Version: 1, Status: db.TargetPinActive, PinnedIPs: []string{host}}
 	g.store.pins = []*db.TargetPin{pin}
 
-	resp, err := gatedFetch(g.ctx(), start.URL+"/start")
-	if err != nil || resp.StatusCode != http.StatusOK || startHits.Load() != 1 || finalHits.Load() != 1 {
+	status, err := gatedFetch(g.ctx(), start.URL+"/start")
+	if err != nil || status != http.StatusOK || startHits.Load() != 1 || finalHits.Load() != 1 {
 		t.Fatalf("pinned hop: %v, hits start=%d final=%d", err, startHits.Load(), finalHits.Load())
 	}
 	if got := g.store.outcomes(); len(got) != 1 || got[0] != "allowed/pin_match" {
@@ -203,9 +208,9 @@ func TestRedirectUnreadableHopBlocked(t *testing.T) {
 		{Scheme: "http", Path: "/no-host"},
 		{Scheme: "http", Host: "app.example.com:99999", Path: "/"},
 	} {
-		req, _ := http.NewRequestWithContext(g.ctx(), http.MethodGet, "http://placeholder.example/", nil)
+		req, _ := http.NewRequestWithContext(g.ctx(), http.MethodGet, "http://placeholder.example/", http.NoBody)
 		req.URL = to
-		via, _ := http.NewRequestWithContext(g.ctx(), http.MethodGet, "https://app.example.com/", nil)
+		via, _ := http.NewRequestWithContext(g.ctx(), http.MethodGet, "https://app.example.com/", http.NoBody)
 		err := RedirectCheck("WebFetch")(req, []*http.Request{via})
 		if err == nil || !strings.Contains(err.Error(), TargetGateUnavailable) {
 			t.Errorf("%s: %v, want TARGET_GATE_UNAVAILABLE", to, err)

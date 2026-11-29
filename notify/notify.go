@@ -97,9 +97,9 @@ func StatusLabel(status string) string {
 // AtLeast reports whether severity reaches the min threshold. An empty min means
 // no threshold, everything passes. Note that unknown severities have ordinal 0
 // and are rejected by any non-empty min (see the severityRank comment).
-func AtLeast(severity, min string) bool {
-	if min == "" {
+func AtLeast(severity, minimum string) bool {
+	if minimum == "" {
 		return true
 	}
-	return SeverityRank(severity) >= SeverityRank(min)
+	return SeverityRank(severity) >= SeverityRank(minimum)
 }

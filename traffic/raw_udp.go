@@ -1,7 +1,9 @@
 package traffic
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -42,8 +44,12 @@ func (t *Traffic) newRawUDPDatagramID(ts time.Time) string {
 // Payloads above previewBytes are spilled atomically via spillRawDir.
 // It never writes to the HTTP exchanges table.
 func (t *Traffic) RecordRawUDPDatagram(rec RawUDPCapture, previewBytes int) (string, error) {
+	return t.recordRawUDPDatagram(context.Background(), rec, previewBytes)
+}
+
+func (t *Traffic) recordRawUDPDatagram(ctx context.Context, rec RawUDPCapture, previewBytes int) (string, error) {
 	if t == nil || t.db == nil {
-		return "", fmt.Errorf("traffic store unavailable")
+		return "", errors.New("traffic store unavailable")
 	}
 	dir := strings.ToLower(strings.TrimSpace(rec.Direction))
 	if dir != "c2s" && dir != "s2c" {
@@ -61,13 +67,13 @@ func (t *Traffic) RecordRawUDPDatagram(rec RawUDPCapture, previewBytes int) (str
 
 	id := t.newRawUDPDatagramID(ts)
 
-	tx, err := t.db.Begin()
+	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", fmt.Errorf("begin raw udp tx: %w", err)
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer rollbackUnlessCommitted(tx)
 
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 INSERT INTO raw_udp_datagrams(
   id, association_id, protocol, host, port, direction, ts, size, preview, blob
 ) VALUES(?, ?, 'udp', ?, ?, ?, ?, ?, ?, ?)`,
@@ -80,7 +86,7 @@ INSERT INTO raw_udp_datagrams(
 	}
 
 	if blobHash != "" {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash, exchange_id) VALUES(?, ?)`, blobHash, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blob_refs(hash, exchange_id) VALUES(?, ?)`, blobHash, id); err != nil {
 			return "", fmt.Errorf("register raw udp blob ref: %w", err)
 		}
 	}
@@ -94,20 +100,25 @@ INSERT INTO raw_udp_datagrams(
 // GetRawUDPDatagram fetches one recorded UDP datagram by ID. Returns nil, nil
 // when not found.
 func (t *Traffic) GetRawUDPDatagram(id string) (*RawUDPDatagram, error) {
+	record, err := t.lookupRawUDPDatagram(context.Background(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return record, err
+}
+
+func (t *Traffic) lookupRawUDPDatagram(ctx context.Context, id string) (*RawUDPDatagram, error) {
 	if t == nil || t.db == nil {
-		return nil, fmt.Errorf("traffic store unavailable")
+		return nil, errors.New("traffic store unavailable")
 	}
 	var d RawUDPDatagram
 	var blob sql.NullString
-	err := t.db.QueryRow(`
+	err := t.db.QueryRowContext(ctx, `
 SELECT id, association_id, protocol, host, port, direction, ts, size, preview, blob
 FROM raw_udp_datagrams WHERE id = ?`, id).Scan(
 		&d.ID, &d.AssociationID, &d.Protocol, &d.Host, &d.Port,
 		&d.Direction, &d.Timestamp, &d.Size, &d.Preview, &blob,
 	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -118,8 +129,9 @@ FROM raw_udp_datagrams WHERE id = ?`, id).Scan(
 // ListRawUDPDatagrams returns recorded UDP datagrams newest-first along with
 // the total count matching the filter.
 func (t *Traffic) ListRawUDPDatagrams(f RawUDPFilter) ([]RawUDPDatagram, int, error) {
+	ctx := context.Background()
 	if t == nil || t.db == nil {
-		return nil, 0, fmt.Errorf("traffic store unavailable")
+		return nil, 0, errors.New("traffic store unavailable")
 	}
 	var conds []string
 	var args []any
@@ -145,24 +157,12 @@ func (t *Traffic) ListRawUDPDatagrams(f RawUDPFilter) ([]RawUDPDatagram, int, er
 	}
 
 	var total int
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_udp_datagrams`+where, args...).Scan(&total); err != nil {
+	if err := t.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_udp_datagrams`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 500 {
-		limit = 500
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
-
-	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := t.db.Query(`
+	qArgs := rawTrafficPageArgs(args, f.Limit, f.Offset)
+	rows, err := t.db.QueryContext(ctx, `
 SELECT id, association_id, protocol, host, port, direction, ts, size, preview, blob
 FROM raw_udp_datagrams`+where+`
 ORDER BY ts DESC, id DESC
@@ -170,7 +170,7 @@ LIMIT ? OFFSET ?`, qArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr(rows.Close()) }()
 
 	out := []RawUDPDatagram{}
 	for rows.Next() {
@@ -191,8 +191,9 @@ LIMIT ? OFFSET ?`, qArgs...)
 // CountRawUDPDatagrams returns the number of recorded raw UDP datagrams
 // optionally filtered by association_id and/or exact host.
 func (t *Traffic) CountRawUDPDatagrams(assocID, host string) (int, error) {
+	ctx := context.Background()
 	if t == nil || t.db == nil {
-		return 0, fmt.Errorf("traffic store unavailable")
+		return 0, errors.New("traffic store unavailable")
 	}
 	var conds []string
 	var args []any
@@ -209,6 +210,6 @@ func (t *Traffic) CountRawUDPDatagrams(assocID, host string) (int, error) {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
 	var n int
-	err := t.db.QueryRow(q, args...).Scan(&n)
+	err := t.db.QueryRowContext(ctx, q, args...).Scan(&n)
 	return n, err
 }

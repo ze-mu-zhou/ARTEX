@@ -50,7 +50,7 @@ func WithStopTracker(ctx context.Context) context.Context {
 // LastStopReason returns the stop reason of the latest model call made under ctx
 // by the run that owns it, or "" when none was observed.
 func LastStopReason(ctx context.Context) string {
-	if t, _ := ctx.Value(stopTrackerKey{}).(*stopTracker); t != nil {
+	if t, ok := ctx.Value(stopTrackerKey{}).(*stopTracker); ok && t != nil {
 		return t.get()
 	}
 	return ""

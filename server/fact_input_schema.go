@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"log"
+	"slices"
 
 	"github.com/Autumn-27/artex/agent"
 )
@@ -25,7 +27,7 @@ import (
 // The flag is written only once the outcome is known: the UPDATE succeeded
 // (also when it changed no row) or the row is not the built-in one. A failed
 // read, decode or UPDATE leaves it unset, so the next start retries.
-func (s *Server) refreshRecordFactContract() {
+func (s *Server) refreshRecordFactContract(ctx context.Context) {
 	const flag = "tool_schema_refresh_record_fact_facts_only"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
@@ -65,13 +67,23 @@ func (s *Server) refreshRecordFactContract() {
 		return
 	}
 	repaired := agent.RepairRecordFactSchema(schema)
-	facts := repaired["properties"].(map[string]any)["facts"].(map[string]any)
-	canonFacts := seed.Schema["properties"].(map[string]any)["facts"].(map[string]any)
+	repairedProps, _ := repaired["properties"].(map[string]any)
+	facts, _ := repairedProps["facts"].(map[string]any)
+	seedProps, _ := seed.Schema["properties"].(map[string]any)
+	canonFacts, _ := seedProps["facts"].(map[string]any)
+	if facts == nil || canonFacts == nil {
+		return
+	}
 	if d, ok := facts["description"].(string); ok && sliceHas(legacyFacts, d) {
 		facts["description"] = canonFacts["description"]
 	}
-	items := facts["items"].(map[string]any)["properties"].(map[string]any)
-	canonItems := canonFacts["items"].(map[string]any)["properties"].(map[string]any)
+	factItems, _ := facts["items"].(map[string]any)
+	items, _ := factItems["properties"].(map[string]any)
+	canonFactItems, _ := canonFacts["items"].(map[string]any)
+	canonItems, _ := canonFactItems["properties"].(map[string]any)
+	if items == nil || canonItems == nil {
+		return
+	}
 	for name, old := range legacyItems {
 		prop, _ := items[name].(map[string]any)
 		want, _ := canonItems[name].(map[string]any)
@@ -83,7 +95,7 @@ func (s *Server) refreshRecordFactContract() {
 	if err != nil {
 		return
 	}
-	if _, err := s.m.pg.Exec(`UPDATE tools SET description=$1, schema=$2::jsonb, updated_at=now()
+	if _, err := s.m.pg.ExecContext(ctx, `UPDATE tools SET description=$1, schema=$2::jsonb, updated_at=now()
 WHERE key='record_fact' AND system AND kind='builtin'
   AND (description IS DISTINCT FROM $1 OR schema IS DISTINCT FROM $2::jsonb)`, desc, string(raw)); err != nil {
 		log.Printf("[facts] refresh record_fact contract: %v", err)
@@ -94,15 +106,10 @@ WHERE key='record_fact' AND system AND kind='builtin'
 }
 
 func sliceHas(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }
 
-func (s *Server) seedFactInputSchema() {
+func (s *Server) seedFactInputSchema(ctx context.Context) {
 	row, err := s.m.pg.GetTool("record_fact")
 	if err != nil {
 		log.Printf("[facts] read record_fact schema: %v", err)
@@ -123,7 +130,7 @@ func (s *Server) seedFactInputSchema() {
 	}
 	// Compare-and-swap preserves concurrent operator edits; JSONB equality
 	// avoids changing updated_at again on every startup.
-	if _, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb, updated_at=now()
+	if _, err := s.m.pg.ExecContext(ctx, `UPDATE tools SET schema=$2::jsonb, updated_at=now()
 WHERE key='record_fact' AND system AND kind='builtin'
   AND schema=$1::jsonb AND schema IS DISTINCT FROM $2::jsonb`, string(row.Schema), string(raw)); err != nil {
 		log.Printf("[facts] repair record_fact schema: %v", err)

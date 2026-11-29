@@ -24,13 +24,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+
+	"github.com/Autumn-27/artex/llmrec"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -236,15 +237,9 @@ func FromEnv() (Config, bool) {
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
 
+	prov = envProviderName(prov, anthKey, oaiKey)
 	if prov == "" {
-		switch {
-		case anthKey != "":
-			prov = "anthropic"
-		case oaiKey != "":
-			prov = "openai"
-		default:
-			return Config{}, false
-		}
+		return Config{}, false
 	}
 
 	c := Config{
@@ -297,6 +292,19 @@ func FromEnv() (Config, bool) {
 		return Config{}, false
 	}
 	return c, true
+}
+
+func envProviderName(provider, anthropicKey, openAIKey string) string {
+	switch {
+	case provider != "":
+		return provider
+	case anthropicKey != "":
+		return "anthropic"
+	case openAIKey != "":
+		return "openai"
+	default:
+		return ""
+	}
 }
 
 // ConfigFrom builds a Config from UI-provided strings (provider defaults to
@@ -373,6 +381,8 @@ func (c Config) Provider() string {
 		return "ollama"
 	case FormatBedrockGateway:
 		return "bedrock-gateway"
+	case llm.FormatAnthropic:
+		// Use the default provider name below.
 	}
 	return "anthropic"
 }
@@ -408,7 +418,10 @@ func (c Config) NewProvider() (llm.Provider, error) {
 			return nil, err
 		}
 		wireFormat = llm.FormatAnthropic
-		qt := client.Transport.(quotaAwareTransport)
+		qt, ok := client.Transport.(quotaAwareTransport)
+		if !ok {
+			return nil, fmt.Errorf("llm: unexpected client transport %T", client.Transport)
+		}
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -531,13 +544,10 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return resp, nil
 	}
 	body, readErr := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	closeAfterUse(resp.Body)
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
-	if readErr != nil {
-		return resp, nil
-	}
-	if IsQuotaExhaustedMessage(string(body)) {
+	if readErr == nil && IsQuotaExhaustedMessage(string(body)) {
 		resp.StatusCode = http.StatusPaymentRequired
 		resp.Status = "402 Payment Required"
 	}
@@ -555,7 +565,7 @@ func requestBodySnapshot(req *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	defer rc.Close()
+	defer closeAfterUse(rc)
 	b, err := io.ReadAll(rc)
 	if err != nil {
 		return ""
@@ -564,7 +574,11 @@ func requestBodySnapshot(req *http.Request) string {
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		return nil, fmt.Errorf("llm: expected a non-nil *http.Transport as default, got %T", http.DefaultTransport)
+	}
+	transport := base.Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
@@ -603,7 +617,7 @@ func ValidateUserAgent(raw string) (string, error) {
 	}
 	for _, r := range ua {
 		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("user agent contains a control character")
+			return "", errors.New("user agent contains a control character")
 		}
 	}
 	return ua, nil
@@ -650,9 +664,9 @@ func clipBody(s string) string {
 	if s == "" {
 		return "(empty)"
 	}
-	const max = 4096
-	if len(s) > max {
-		return s[:max] + fmt.Sprintf("…(truncated, %d bytes total)", len(s))
+	const limit = 4096
+	if len(s) > limit {
+		return s[:limit] + fmt.Sprintf("…(truncated, %d bytes total)", len(s))
 	}
 	return s
 }
@@ -709,15 +723,14 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 		if c.Format == FormatBedrockGateway {
 			attempts := capt.Attempts()
 			if len(attempts) > 0 && attempts[len(attempts)-1].Status >= 400 {
-				return lat, "", fmt.Errorf("Bedrock gateway returned HTTP %d", attempts[len(attempts)-1].Status)
+				return lat, "", &bedrockGatewayError{fmt.Sprintf("Bedrock gateway returned HTTP %d", attempts[len(attempts)-1].Status)}
 			}
 			// Only adapter-generated errors are shown; transport errors may carry
 			// gateway-supplied text.
-			var gwErr *bedrockGatewayError
-			if errors.As(err, &gwErr) {
+			if gwErr, ok := errors.AsType[*bedrockGatewayError](err); ok {
 				return lat, "", gwErr
 			}
-			return lat, "", fmt.Errorf("Bedrock gateway connection failed")
+			return lat, "", &bedrockGatewayError{"Bedrock gateway connection failed"}
 		}
 		return lat, "", err
 	}
@@ -749,7 +762,7 @@ func emptyReplyError(p *connTestProvider) error {
 		case "max_tokens", "length":
 			return fmt.Errorf("the model returned reasoning and no visible content (finish_reason=%q); the token budget was consumed before it wrote a reply", reason)
 		case "":
-			return fmt.Errorf("the model returned reasoning and no visible content")
+			return errors.New("the model returned reasoning and no visible content")
 		default:
 			return fmt.Errorf("the model returned reasoning and no visible content (finish_reason=%q)", reason)
 		}
@@ -757,7 +770,7 @@ func emptyReplyError(p *connTestProvider) error {
 	if reason != "" {
 		return fmt.Errorf("the model returned no content (finish_reason=%q)", reason)
 	}
-	return fmt.Errorf("the model returned no content (the request went through, but no text was returned)")
+	return errors.New("the model returned no content (the request went through, but no text was returned)")
 }
 
 // connTestProvider observes the raw provider response during TestConnection so

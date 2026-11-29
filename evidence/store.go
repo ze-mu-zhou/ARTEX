@@ -3,6 +3,7 @@ package evidence
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -31,45 +32,73 @@ func New(pg *db.DB, tr *traffic.Traffic, dir string) *Store {
 	return &Store{DB: pg, Traffic: tr, Dir: dir}
 }
 
-func hashPath(dir, hash string) (string, error) {
+func hashPath(hash string) (string, error) {
 	if len(hash) != 64 {
 		return "", errors.New("invalid evidence hash")
 	}
 	if _, err := hex.DecodeString(hash); err != nil || strings.ToLower(hash) != hash {
 		return "", errors.New("invalid evidence hash")
 	}
-	return filepath.Join(dir, "blobs", hash[:2], hash+".bin"), nil
+	return filepath.Join("blobs", hash[:2], hash+".bin"), nil
 }
 
-func verifyFile(path, hash string, length int64) error {
-	f, err := os.Open(path)
+// openVerified returns the same descriptor that was hashed, rewound for reading.
+func openVerified(root *os.Root, path, hash string, length int64) (*os.File, error) {
+	f, err := root.Open(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer f.Close()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
+	if err == nil && (n != length || hex.EncodeToString(h.Sum(nil)) != hash) {
+		err = fmt.Errorf("evidence body verification failed: %s", hash)
+	}
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
 	if err != nil {
-		return err
+		return nil, errors.Join(err, f.Close())
 	}
-	if n != length || hex.EncodeToString(h.Sum(nil)) != hash {
-		return fmt.Errorf("evidence body verification failed: %s", hash)
+	return f, nil
+}
+
+func closeReader(c io.Closer) {
+	if err := c.Close(); err != nil {
+		slog.Debug("close evidence reader", "err", err)
 	}
-	return nil
+}
+
+func createRoot(dir string) (*os.Root, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil { //nolint:gosec // The caller supplies the storage or export root. All body paths are confined beneath it.
+		return nil, err
+	}
+	return os.OpenRoot(dir)
 }
 
 // A new body becomes visible only after a durable write. Failed SQL commits may
 // leave unreferenced files; GC reaps those after a full day's grace period.
 func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string) (hash string, err error) {
-	stage := filepath.Join(s.Dir, ".staging")
-	if err = os.MkdirAll(stage, 0o700); err != nil {
-		return
-	}
-	f, err := os.CreateTemp(stage, "body-")
+	root, err := createRoot(s.Dir)
 	if err != nil {
 		return "", err
 	}
-	defer func() { f.Close(); os.Remove(f.Name()) }()
+	defer closeReader(root)
+	if err := root.MkdirAll(".staging", 0o700); err != nil {
+		return "", err
+	}
+	stage := filepath.Join(".staging", "body-"+rand.Text())
+	f, err := root.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if f != nil {
+			err = errors.Join(err, f.Close())
+		}
+		if removeErr := root.Remove(stage); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+	}()
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), r)
 	if err != nil {
@@ -82,38 +111,47 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	if expectedHash != "" && expectedHash != hash {
 		return "", errors.New("original traffic body hash mismatch")
 	}
-	if err = f.Sync(); err != nil {
+	if err := f.Sync(); err != nil {
 		return "", err
 	}
-	if err = f.Close(); err != nil {
-		return "", err
-	}
-	path, err := hashPath(s.Dir, hash)
+	err = f.Close()
+	f = nil
 	if err != nil {
 		return "", err
 	}
-	if _, err = os.Stat(path); err == nil {
-		if err = verifyFile(path, hash, n); err != nil {
+	return publishStagedBody(root, stage, hash, n)
+}
+
+func publishStagedBody(root *os.Root, stage, hash string, n int64) (string, error) {
+	path, err := hashPath(hash)
+	if err != nil {
+		return "", err
+	}
+	if _, err = root.Stat(path); err == nil {
+		existing, err := openVerified(root, path, hash, n)
+		if err != nil {
+			return "", err
+		}
+		if err := existing.Close(); err != nil {
 			return "", err
 		}
 		// Refresh the grace period for a restored but not-yet-committed body.
 		now := time.Now()
-		return hash, os.Chtimes(path, now, now)
+		return hash, root.Chtimes(path, now, now)
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
-	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	if err = os.Rename(f.Name(), path); err != nil {
+	if err := root.Rename(stage, path); err != nil {
 		return "", err
 	}
-	d, err := os.Open(filepath.Dir(path))
+	d, err := root.Open(filepath.Dir(path))
 	if err != nil {
 		return "", err
 	}
-	defer d.Close()
-	return hash, d.Sync()
+	return hash, errors.Join(d.Sync(), d.Close())
 }
 
 // StageFindingsExport freezes bindings/report versions and makes private body
@@ -130,7 +168,7 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 			f.TrafficCount = len(list.Bindings)
 			f.EvidenceVersion = list.Version
 			f.ReportEvidenceVersion = list.ReportVersion
-			if err = tx.QueryRow(`SELECT report FROM findings WHERE id=$1`, f.ID).Scan(&f.Report); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT report FROM findings WHERE id=$1`, f.ID).Scan(&f.Report); err != nil {
 				return err
 			}
 			for _, b := range list.Bindings {
@@ -234,7 +272,7 @@ func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef)
 		if err != nil {
 			return err
 		}
-		if err = db.AddFindingTrafficTx(tx, findingID, prepared); err != nil {
+		if err := db.AddFindingTrafficTx(tx, findingID, prepared); err != nil {
 			return err
 		}
 		out, err = db.FindingTrafficTx(tx, findingID)
@@ -260,7 +298,7 @@ func (s *Store) WithBinding(ctx context.Context, findingID, bindingID int64, fn 
 
 // Binding resolves one binding's metadata under the evidence lock and releases
 // the lock before returning. Callers that then stream a body to a client must
-// use this instead of WithBinding: verifyFile+io.Copy is O(body size), so a
+// use this instead of WithBinding: verification and copying is O(body size), so a
 // large download (or a slow client) holding WithEvidenceTx would block every
 // evidence write process-wide. Reading the blob afterwards is safe — blobs are
 // content-addressed and GC only reaps unreferenced files after a 24h grace
@@ -282,15 +320,20 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 	} else if side != "request" {
 		return nil, 0, errors.New("side must be request or response")
 	}
-	path, err := hashPath(s.Dir, hash)
+	path, err := hashPath(hash)
 	if err != nil {
 		return nil, 0, err
 	}
-	if err = verifyFile(path, hash, length); err != nil {
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(path)
-	return f, length, err
+	defer closeReader(root)
+	f, err := openVerified(root, path, hash, length)
+	if err != nil {
+		return nil, 0, err
+	}
+	return f, length, nil
 }
 
 // CopySnapshots is used by both report downloads and portable task archives.
@@ -300,42 +343,56 @@ func (s *Store) CopySnapshots(ctx context.Context, snapshots []db.TrafficEvidenc
 }
 
 func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest string) error {
+	if len(snapshots) == 0 {
+		return nil
+	}
+	root, err := createRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer closeReader(root)
 	for _, v := range snapshots {
 		for _, side := range []string{"request", "response"} {
-			if err := func() error {
-				f, length, err := s.OpenBody(v, side)
-				if err != nil {
-					return err
-				}
-				defer f.Close()
-				hash := v.ReqHash
-				if side == "response" {
-					hash = v.RespHash
-				}
-				target, err := hashPath(dest, hash)
-				if err != nil {
-					return err
-				}
-				if err = os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-					return err
-				}
-				out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-				if os.IsExist(err) {
-					return verifyFile(target, hash, length)
-				}
-				if err != nil {
-					return err
-				}
-				_, copyErr := io.Copy(out, f)
-				syncErr := out.Sync()
-				closeErr := out.Close()
-				return errors.Join(copyErr, syncErr, closeErr)
-			}(); err != nil {
+			if err := s.copySnapshotBody(root, v, side); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (s *Store) copySnapshotBody(root *os.Root, v db.TrafficEvidenceSnapshot, side string) error {
+	f, length, err := s.OpenBody(v, side)
+	if err != nil {
+		return err
+	}
+	defer closeReader(f)
+	hash := v.ReqHash
+	if side == "response" {
+		hash = v.RespHash
+	}
+	target, err := hashPath(hash)
+	if err != nil {
+		return err
+	}
+	if err := root.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	out, err := root.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if os.IsExist(err) {
+		existing, err := openVerified(root, target, hash, length)
+		if err != nil {
+			return err
+		}
+		return existing.Close()
+	}
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, f)
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	return errors.Join(copyErr, syncErr, closeErr)
 }
 
 func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string) error {
@@ -355,15 +412,15 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 				length int64
 			}{{v.ReqHash, v.ReqLen}, {v.RespHash, v.RespLen}} {
 				if err := func() error {
-					path, err := hashPath(source, body.hash)
+					path, err := hashPath(body.hash)
 					if err != nil {
 						return err
 					}
-					f, err := os.Open(path)
+					f, err := os.OpenInRoot(source, path)
 					if err != nil {
 						return err
 					}
-					defer f.Close()
+					defer closeReader(f)
 					_, err = s.writeBody(f, body.length, body.hash)
 					return err
 				}(); err != nil {
@@ -375,63 +432,82 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 	})
 }
 
+func readBodyReferences(rows *sql.Rows) (refs map[string]bool, err error) {
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	refs = make(map[string]bool)
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		refs[hash] = true
+	}
+	return refs, rows.Err()
+}
+
 func (s *Store) Collect(ctx context.Context, now time.Time) error {
 	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
+		if _, err := tx.ExecContext(ctx, `UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
 WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM traffic_evidence_snapshots s WHERE unreferenced_at<$1
+		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_evidence_snapshots s WHERE unreferenced_at<$1
 AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now.Add(-24*time.Hour)); err != nil {
 			return err
 		}
-		rows, err := tx.Query(`SELECT req_hash FROM traffic_evidence_snapshots UNION SELECT resp_hash FROM traffic_evidence_snapshots`)
+		rows, err := tx.QueryContext(ctx, `SELECT req_hash FROM traffic_evidence_snapshots UNION SELECT resp_hash FROM traffic_evidence_snapshots`)
 		if err != nil {
 			return err
 		}
-		refs := map[string]bool{}
-		for rows.Next() {
-			var hash string
-			if err := rows.Scan(&hash); err != nil {
-				rows.Close()
-				return err
+		refs, err := readBodyReferences(rows)
+		if err != nil {
+			return err
+		}
+		return s.collectBodyFiles(now, refs)
+	})
+}
+
+func (s *Store) collectBodyFiles(now time.Time, refs map[string]bool) error {
+	root, err := os.OpenRoot(s.Dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer closeReader(root)
+	for _, tree := range []string{"blobs", ".staging"} {
+		err := fs.WalkDir(root.FS(), tree, func(path string, entry fs.DirEntry, err error) error {
+			if os.IsNotExist(err) {
+				return nil
 			}
-			refs[hash] = true
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, root := range []string{filepath.Join(s.Dir, "blobs"), filepath.Join(s.Dir, ".staging")} {
-			err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-				if os.IsNotExist(err) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if entry.IsDir() {
-					return nil
-				}
-				if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
-					return nil
-				}
-				info, err := entry.Info()
-				if err != nil {
-					return err
-				}
-				if now.Sub(info.ModTime()) < 24*time.Hour {
-					return nil
-				}
-				return os.Remove(path)
-			})
 			if err != nil {
 				return err
 			}
+			if entry.IsDir() {
+				return nil
+			}
+			if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
+				return nil
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if now.Sub(info.ModTime()) < 24*time.Hour {
+				return nil
+			}
+			return root.Remove(filepath.FromSlash(path))
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s *Store) RunGC(ctx context.Context) {

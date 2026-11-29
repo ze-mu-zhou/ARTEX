@@ -2,23 +2,24 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"log"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 type taskAgentBundle struct {
@@ -99,6 +100,7 @@ const llmFailStreakThreshold = 3
 
 var llmFailStreaks = struct {
 	sync.Mutex
+
 	m map[string]int
 }{m: map[string]int{}}
 
@@ -231,11 +233,8 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
 		if pin, ok := llmProfilePinFrom(ctx); ok && pin != sel.profileID {
-			for _, id := range pt.ReadyLLMProfileIDs {
-				if id == pin {
-					sel.profileID = pin
-					break
-				}
+			if slices.Contains(pt.ReadyLLMProfileIDs, pin) {
+				sel.profileID = pin
 			}
 		}
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
@@ -277,7 +276,7 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 			return cfg, true
 		}
 	}
-	if _, cfg, ok := r.s.globalProvider(); ok {
+	if cfg, ok := r.s.globalProviderConfig(); ok {
 		return cfg, true
 	}
 	return agent.Config{}, false
@@ -400,7 +399,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 				cause := fmt.Errorf("profile #%d failed %d consecutive calls (last: %w)", selection.profileID, llmFailStreakThreshold, callErr)
 				transition, markErr := hooks.exhaust(selection, cause)
 				if markErr != nil {
-					return llm.Message{}, "", total, fmt.Errorf("mark profile exhausted after %v: %w", callErr, markErr)
+					return llm.Message{}, "", total, fmt.Errorf("mark profile exhausted after %w: %w", callErr, markErr)
 				}
 				if transition.Advanced && !transition.Stale && hooks.transition != nil {
 					hooks.transition(selection, transition, callErr)
@@ -418,7 +417,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		}
 		transition, markErr := hooks.exhaust(selection, callErr)
 		if markErr != nil {
-			return llm.Message{}, "", total, fmt.Errorf("mark profile quota exhausted after %v: %w", callErr, markErr)
+			return llm.Message{}, "", total, fmt.Errorf("mark profile quota exhausted after %w: %w", callErr, markErr)
 		}
 		if transition.Advanced && !transition.Stale && hooks.transition != nil {
 			hooks.transition(selection, transition, callErr)
@@ -467,6 +466,8 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 						return false
 					}
 					event.Usage = llm.Usage{}
+				case llm.SETextDelta, llm.SEThinkingDelta, llm.SEThinkingSignature, llm.SEToolUseStart, llm.SEToolInputJSON, llm.SEToolUseSignature, llm.SEMessageStop, llm.SERedactedThinking:
+					// These events carry no usage delta.
 				}
 				return yield(event, nil)
 			}
@@ -544,7 +545,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					cause := fmt.Errorf("profile #%d failed %d consecutive calls (last: %w)", selection.profileID, llmFailStreakThreshold, streamErr)
 					transition, markErr := hooks.exhaust(selection, cause)
 					if markErr != nil {
-						yield(llm.StreamEvent{}, fmt.Errorf("mark profile exhausted after %v: %w", streamErr, markErr))
+						yield(llm.StreamEvent{}, fmt.Errorf("mark profile exhausted after %w: %w", streamErr, markErr))
 						return
 					}
 					if transition.Advanced && !transition.Stale && hooks.transition != nil {
@@ -566,7 +567,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			}
 			transition, markErr := hooks.exhaust(selection, streamErr)
 			if markErr != nil {
-				cause := fmt.Errorf("mark profile quota exhausted after %v: %w", streamErr, markErr)
+				cause := fmt.Errorf("mark profile quota exhausted after %w: %w", streamErr, markErr)
 				if committed {
 					// Output may already have driven tool execution. Report the persistence
 					// failure, but classify it as router-handled so the worker does not
@@ -612,9 +613,9 @@ func streamEventCommitsOutput(event llm.StreamEvent) bool {
 		return event.Text != ""
 	case llm.SEToolUseStart, llm.SEMessageDelta, llm.SEMessageStop:
 		return true
-	default:
-		return false
+	case llm.SEMessageStart:
 	}
+	return false
 }
 
 // The [default] retry count against the same provider within the pre-commit safe
@@ -689,7 +690,7 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 		return (agent.Config{}).CompactionWindow()
 	}
 	if len(chain) == 0 {
-		if _, cfg, ok := r.s.globalProvider(); ok {
+		if cfg, ok := r.s.globalProviderConfig(); ok {
 			return cfg.CompactionWindow()
 		}
 		return (agent.Config{}).CompactionWindow()
@@ -728,19 +729,13 @@ func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Conf
 	return s.poolForBinding(*id, prov, cfg), cfg, *id, true
 }
 
-// globalProvider returns the process-wide provider (persisted active profile or
-// environment config) — the last resort once a role has neither a binding nor a
-// task chain.
-func (s *Server) globalProvider() (llm.Provider, agent.Config, bool) {
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-	if !s.llmOn || s.llmProv == nil {
-		return nil, agent.Config{}, false
-	}
-	return s.llmProv, s.llmCfg, true
+// globalProviderConfig reads the active process-wide configuration.
+func (s *Server) globalProviderConfig() (agent.Config, bool) {
+	_, cfg, _, ok := s.globalProviderWithProfile()
+	return cfg, ok
 }
 
-// globalProviderWithProfile is globalProvider plus the llm_profiles row the
+// globalProviderWithProfile returns the global provider and the llm_profiles row the
 // provider was built from (0 for an environment-only configuration). The id is
 // read under the same lock as the provider so the pair cannot be mixed across
 // an applyLLM rebuild.
@@ -768,7 +763,7 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 			_, _, unboundReady = s.providerForProfile(*state.ActiveID)
 		}
 	} else {
-		_, _, unboundReady = s.globalProvider()
+		_, unboundReady = s.globalProviderConfig()
 	}
 	for _, key := range agentKeys {
 		if _, _, _, ok := s.agentBindingProvider(key); ok {
@@ -854,7 +849,7 @@ func (s *Server) syncTaskLLMState(pt *db.Task) {
 	if pt == nil {
 		return
 	}
-	id := fmt.Sprintf("%d", pt.ID)
+	id := strconv.FormatInt(pt.ID, 10)
 	s.m.mu.Lock()
 	if task := s.m.tasks[id]; task != nil {
 		task.setLLMState(pt.LLMProfileID, pt.ActiveLLMProfileID, pt.LLMProfileIDs, pt.LLMChainRevision, pt.LLMFailoverState, pt.LLMFailoverReason, pt.LLMRotate)
@@ -879,13 +874,13 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 	}
 	summary := fmt.Sprintf("%s %s", llmAuditProfileLabel(previous), reasonLabel)
 	if transition.NextProfileID != nil {
-		summary += fmt.Sprintf(", subsequent calls switched to %s", llmAuditProfileLabel(next))
+		summary += ", subsequent calls switched to " + llmAuditProfileLabel(next)
 	} else {
 		mode = "exhausted"
 		kind = "llm_failover"
 		summary += ", profile chain exhausted"
 	}
-	metadata, _ := json.Marshal(llmActivityMetadata{LLMTransition: llmTransitionAudit{
+	metadata := encodeJSON(llmActivityMetadata{LLMTransition: llmTransitionAudit{
 		Mode: mode, Reason: cause.Error(), Previous: previous, Next: next,
 	}})
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: kind, IsError: transition.ChainExhausted, Summary: summary, Detail: cause.Error(), Metadata: metadata})
@@ -941,7 +936,7 @@ func (s *Server) emitManualTaskLLMSwitch(t *Task, previousID, nextID *int64) db.
 		next = s.llmAuditProfile(*nextID)
 	}
 	summary := fmt.Sprintf("user manually switched the task LLM from %s to %s", llmAuditProfileLabel(previous), llmAuditProfileLabel(next))
-	metadata, _ := json.Marshal(llmActivityMetadata{LLMTransition: llmTransitionAudit{
+	metadata := encodeJSON(llmActivityMetadata{LLMTransition: llmTransitionAudit{
 		Mode: "manual", Reason: "user manually switched the task LLM", Previous: previous, Next: next,
 	}})
 	return s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "llm_switch", Summary: summary, Detail: summary, Metadata: metadata})

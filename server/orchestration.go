@@ -11,12 +11,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
+
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
 )
+
+// toolFailure returns a protocol-level rejection. The Go error is reserved for handler failures.
+func toolFailure(msg string) (actool.Result, error) {
+	return actool.Errorf(msg), nil
+}
 
 // jsonResult marshals v to a JSON tool result.
 func jsonResult(v any) (actool.Result, error) {
@@ -38,8 +44,6 @@ func jsonResult(v any) (actool.Result, error) {
 // The second return is the names of custom tools flagged `deferred` (schema
 // withheld, routed via SearchExtraTools/ExecuteExtraTool). Per-agent binding still
 // decides who actually sees any of them.
-//
-//nolint:unused // used as the hostTools provider in wireAgentAugment
 func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
@@ -164,7 +168,10 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	var m map[string]json.RawMessage
 	_ = json.Unmarshal(in, &m)
 	delete(m, "task_id")
-	inner, _ := json.Marshal(m)
+	inner, err := json.Marshal(m)
+	if err != nil {
+		return actool.Result{}, fmt.Errorf("invalid task tool input: %w", err)
+	}
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
@@ -212,8 +219,9 @@ func (s *Server) toolListTasks() actool.CoreTool {
 					profName[p.ID] = p.Name
 				}
 			}
-			out := make([]map[string]any, 0)
-			for _, t := range s.m.List() {
+			tasks := s.m.List()
+			out := make([]map[string]any, 0, len(tasks))
+			for _, t := range tasks {
 				status := s.deriveTaskStatus(t)
 				end := lastAct[t.ExpID]
 				if live := s.engine.LastActivity(t.ID); live > end {
@@ -309,7 +317,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			for _, raw := range a.SourceTaskIDs {
 				id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 				if err != nil || id <= 0 || seenSources[id] {
-					return actool.Errorf("invalid or duplicate source task id"), nil
+					return toolFailure("invalid or duplicate source task id")
 				}
 				if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
 					return actool.Errorf(fmt.Sprintf("source task #%d not found", id)), nil
@@ -319,7 +327,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			}
 			companyIDs, err := db.NormalizeTaskCompanyIDs(a.CompanyIDs)
 			if err != nil {
-				return actool.Errorf(fmt.Sprintf("invalid linked companies: at most %d valid companies may be selected", db.MaxTaskCompanyCount)), nil
+				return toolFailure(fmt.Sprintf("invalid linked companies: at most %d valid companies may be selected", db.MaxTaskCompanyCount))
 			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
@@ -349,7 +357,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				if callerID, err := strconv.ParseInt(scope.TaskID, 10, 64); err == nil && callerID > 0 {
 					block, _, err := s.m.Assets().TaskInterceptRulesSplit(callerID)
 					if err != nil {
-						return actool.Errorf("read the block rules of the calling task: " + err.Error()), nil
+						return toolFailure("read the block rules of the calling task: " + err.Error())
 					}
 					for _, r := range block {
 						blockRules = append(blockRules, db.TaskInterceptRuleInput{Enabled: r.Enabled, Action: r.Action, Kind: r.Kind, Pattern: r.Pattern, Note: r.Note})
@@ -378,7 +386,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			// seed + a visibly-in-background goal decomposition (round 0 / LLM steps / per-goal) + engine.Run.
 			// seed_first_intent defaults to false (the standard plan-then-execute flow); simple tasks may enable it to issue one work test directly.
 			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
-			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
+			return actool.Text("task created: " + t.ID), nil
 		})
 }
 
@@ -394,7 +402,7 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 			if !ok {
 				return actool.Errorf("task not found: " + a.TaskID), nil
 			}
-			if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortPausedByOrchestrator); err != nil {
+			if _, err := s.applyTaskControlWithCause(t, "pause", agent.ErrAbortPausedByOrchestrator); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text("task paused: " + a.TaskID), nil
@@ -526,7 +534,7 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			// downgrade is recorded and reported, never used to drop the report.
 			status, note := s.assessFindingVerification(ctx, findingID, poe, a.EvidenceQuotes)
 			if err := s.m.pg.SetFindingVerification(findingID, status, poe, note); err != nil {
-				return actool.Errorf("report saved, but verification not recorded: " + err.Error()), nil
+				return toolFailure("report saved, but verification not recorded: " + err.Error())
 			}
 			msg := fmt.Sprintf("finding %d report updated (%d chars)\nverification: %s", nodeID, len(a.Report), status)
 			if status == db.VerificationVerified {
@@ -555,12 +563,16 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
 // are bindable per-agent (default: bound to nobody — opt-in for orchestration
 // agents). First-insert only, like the traffic seeds.
-func (s *Server) seedOrchestrationTools() {
+func (s *Server) seedOrchestrationTools(ctx context.Context) {
 	// task-op + platform tools default-bind to the built-in Auto agent (it exists to
 	// operate the platform). SeedTool takes effect on first insert; rows already seeded in old DBs get the binding backfilled by seedAutoDefaultBindings.
-	autoAgents, _ := json.Marshal([]string{"auto"})
+	autoAgents := json.RawMessage(`["auto"]`)
 	for _, t := range s.orchestrationTools() {
-		schema, _ := json.Marshal(t.InputSchema())
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", t.Name(), err)
+			continue
+		}
 		bindings := autoAgents
 		if t.Name() == "bind_finding_traffic" {
 			bindings = json.RawMessage(`["reporter"]`)
@@ -568,7 +580,11 @@ func (s *Server) seedOrchestrationTools() {
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
 	for _, t := range s.platformTools() {
-		schema, _ := json.Marshal(t.InputSchema())
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", t.Name(), err)
+			continue
+		}
 		bindings := autoAgents
 		if t.Name() == "mcp_status" {
 			// health visibility is for the executors too, not just the platform agent
@@ -589,7 +605,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
 	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
 	s.seedTaskCredentialBindings() // save/list_task_credential onto worker + pentest (one-time, #3)
-	s.healListTaskCredentialsSchema()
+	s.healListTaskCredentialsSchema(ctx)
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operation constraints" step → old DBs append a new default version (one-time)
@@ -599,14 +615,14 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedWorkerPrompt()            // worker prompt: adds the evidence bar for negative conclusions (one-time)
 	s.seedReporterAgent()             // seeds the "report writer" agent + tool bindings + finding trigger (one-time)
 	s.upgradeReporterTriggerMessage() // backfill migration for old DBs: makes the reporter send evidence_version back (one-time)
-	s.seedFindingTrafficTools()       // adds optional evidence params and read-only evidence tools, preserving user config
-	s.seedFindingWorkflowTools()
-	s.seedFindingVerificationSchema() // S1: poe_level / evidence_quotes on update_finding_report, added once per DB
-	s.seedFindingEvidenceSchema()     // optional counterevidence / confidence_rationale on report_finding, added once per DB
-	s.seedFactInputSchema()           // restore record_fact single/batch contracts
-	s.seedFactSourceSchema()          // source enum on record_fact, added once per DB
-	s.refreshRecordFactContract()     // record_fact publishes the facts-only contract (one-time)
-	s.seedTaskScopeDescription()      // add_task_scope: "coverage scope, not enforced" replaces the authorization-boundary text
+	s.seedFindingTrafficTools(ctx)    // adds optional evidence params and read-only evidence tools, preserving user config
+	s.seedFindingWorkflowTools(ctx)
+	s.seedFindingVerificationSchema(ctx) // S1: poe_level / evidence_quotes on update_finding_report, added once per DB
+	s.seedFindingEvidenceSchema(ctx)     // optional counterevidence / confidence_rationale on report_finding, added once per DB
+	s.seedFactInputSchema(ctx)           // restore record_fact single/batch contracts
+	s.seedFactSourceSchema(ctx)          // source enum on record_fact, added once per DB
+	s.refreshRecordFactContract(ctx)     // record_fact publishes the facts-only contract (one-time)
+	s.seedTaskScopeDescription(ctx)      // add_task_scope: "coverage scope, not enforced" replaces the authorization-boundary text
 	// Note: pentest's default tool bindings need no migration — BuiltinToolSeeds already seeds
 	// list_assets/insert_assets/report_finding/list_findings/list_companies together with
 	// pentest at fresh initialization (no old DBs exist in this project, so no migration).
@@ -617,7 +633,7 @@ func (s *Server) seedOrchestrationTools() {
 // serves the stored schema, so without this the model would never see the enum).
 // Idempotent: the property is added only when the stored schema lacks it, and user
 // edits are preserved.
-func (s *Server) seedFactSourceSchema() {
+func (s *Server) seedFactSourceSchema(ctx context.Context) {
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if seed.Key != "record_fact" {
 			continue
@@ -649,7 +665,7 @@ func (s *Server) seedFactSourceSchema() {
 		if err := json.Unmarshal(items["properties"], &itemProps); err != nil || len(itemProps["source"]) == 0 {
 			return
 		}
-		_, err = s.m.pg.Exec(`UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties','facts','items','properties','source'],$1::jsonb,true),updated_at=now()
+		_, err = s.m.pg.ExecContext(ctx, `UPDATE tools SET schema=jsonb_set(schema,ARRAY['properties','facts','items','properties','source'],$1::jsonb,true),updated_at=now()
 WHERE key='record_fact' AND system AND (schema->'properties'->'facts'->'items') ? 'properties'
   AND NOT(COALESCE(schema->'properties'->'facts'->'items'->'properties','{}'::jsonb) ? 'source')`, string(itemProps["source"]))
 		if err != nil {
@@ -673,12 +689,12 @@ const oldTaskScopeDescription = "Add test scope to [this task] — this is the t
 // the stored description, so without this the model would keep reading
 // "authorization boundary"). Idempotent: only a system row still holding the old
 // seeded text is replaced; an absent row or an operator-edited text is left alone.
-func (s *Server) seedTaskScopeDescription() {
+func (s *Server) seedTaskScopeDescription(ctx context.Context) {
 	for _, seed := range agent.BuiltinToolSeeds() {
 		if seed.Key != "add_task_scope" {
 			continue
 		}
-		_, err := s.m.pg.Exec(`UPDATE tools SET description=$1,updated_at=now()
+		_, err := s.m.pg.ExecContext(ctx, `UPDATE tools SET description=$1,updated_at=now()
 WHERE key='add_task_scope' AND system AND description=$2`, seed.Desc, oldTaskScopeDescription)
 		if err != nil {
 			log.Printf("[tools] upgrade add_task_scope description: %v", err)
@@ -699,7 +715,11 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	tools := append(s.orchestrationTools(), s.platformTools()...)
 	for _, t := range tools {
-		schema, _ := json.Marshal(t.InputSchema())
+		schema, err := json.Marshal(t.InputSchema())
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", t.Name(), err)
+			continue
+		}
 		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
 		}
@@ -716,7 +736,11 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		if !refreshBuiltin[sd.Key] {
 			continue
 		}
-		schema, _ := json.Marshal(sd.Schema)
+		schema, err := json.Marshal(sd.Schema)
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", sd.Key, err)
+			continue
+		}
 		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
 			log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
 		}
@@ -748,28 +772,8 @@ func (s *Server) unbindGoalMetDefault() {
 // old versions stay in history, and users who customized can recover from the version record. settings flag guard → done only once;
 // bump this flag whenever the default changes again. Fresh DBs need nothing (SeedPromptIfEmpty already seeds the latest default).
 func (s *Server) reseedGoalsPrompt() {
-	const flag = "goals_prompt_constraint_step_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("goals")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["goals"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh goals prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] goals prompt: appended a new default version (adds the extract-constraints step, one-time)")
+	s.reseedPromptOnce("goals", "goals_prompt_constraint_step_v1",
+		"adds the extract-constraints step")
 }
 
 // reseedMainAgentPrompt refreshes the mainagent prompt to [the current code default] — the default body gained the guidance "after all goals are
@@ -778,54 +782,15 @@ func (s *Server) reseedGoalsPrompt() {
 // in history, and users who customized can recover from the version record. settings flag guard → done only once. Fresh DBs need nothing
 // (SeedPromptIfEmpty already seeds the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedMainAgentPrompt() {
-	const flag = "mainagent_prompt_orchestrator_v2"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("mainagent")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["mainagent"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh mainagent prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] mainagent prompt: appended a new default version (orchestration-only rules, one-time)")
+	s.reseedPromptOnce("mainagent", "mainagent_prompt_orchestrator_v2",
+		"orchestration-only rules")
 }
 
 // reseedAutoPrompt refreshes the Auto agent prompt to the hardened orchestration
 // default on existing DBs (once per flag; old versions remain in prompt history).
 func (s *Server) reseedAutoPrompt() {
-	const flag = "auto_prompt_orchestrator_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-	a, err := s.m.pg.GetAgentByKey("auto")
-	if err != nil || a == nil {
-		return
-	}
-	tmpl := agent.BuiltinPromptSeeds()["auto"]
-	if tmpl == "" {
-		return
-	}
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh auto prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] auto prompt: appended a new default version (explicit dispatch rules, one-time)")
+	s.reseedPromptOnce("auto", "auto_prompt_orchestrator_v1",
+		"explicit dispatch rules")
 }
 
 // reseedPlannerPrompt refreshes the planner prompt to [the current code default] — the default body was slimmed down and "restraint" demoted to
@@ -835,28 +800,8 @@ func (s *Server) reseedAutoPrompt() {
 // settings flag guard → done only once. Fresh DBs need nothing (SeedPromptIfEmpty already seeds the latest default). Structurally identical to
 // reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("planner")
-	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
-	}
-	tmpl := agent.BuiltinPromptSeeds()["planner"]
-	if tmpl == "" {
-		return
-	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh planner prompt to the new default: %v", err)
-		return
-	}
-	log.Printf("[prompts] planner prompt: appended a new default version (slimmed rework + restraint demoted to dedup + depth-first + bounded negative re-checks, one-time)")
+	s.reseedPromptOnce("planner", "planner_prompt_compact_realistic_v2",
+		"slimmed rework + restraint demoted to dedup + depth-first + bounded negative re-checks")
 }
 
 // reseedWorkerPrompt refreshes the worker prompt to [the current code default] — the record_fact section of the default body dropped the whole "for negative conclusions,
@@ -865,28 +810,32 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty is first-insert-only; versions already in old DBs never got it, so version management [appends a new version] and switches to it; old versions stay in history and can be recovered.
 // settings flag guard → done only once. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
+	s.reseedPromptOnce("worker", "worker_prompt_compact_v4",
+		"context-lookup section narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors")
+}
+
+func (s *Server) reseedPromptOnce(agentKey, flag, change string) {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt only once regardless of outcome
-	a, err := s.m.pg.GetAgentByKey("worker")
+	// Each migration is attempted once, including when the agent is absent.
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	a, err := s.m.pg.GetAgentByKey(agentKey)
 	if err != nil || a == nil {
-		return // fresh DB without agent rows yet: seedPrompts seeds the latest default directly, this migration is unnecessary
+		return
 	}
-	tmpl := agent.BuiltinPromptSeeds()["worker"]
+	tmpl := agent.BuiltinPromptSeeds()[agentKey]
 	if tmpl == "" {
 		return
 	}
-	// Fresh DB: seedPrompts already seeded the latest default → the current version equals the code default, no duplicate version needed.
 	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
 		return
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] failed to refresh worker prompt to the new default: %v", err)
+		log.Printf("[prompts] failed to refresh %s prompt to the new default: %v", agentKey, err)
 		return
 	}
-	log.Printf("[prompts] worker prompt: appended a new default version (context-lookup section narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors, one-time)")
+	log.Printf("[prompts] %s prompt: appended a new default version (%s, one-time)", agentKey, change)
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
@@ -1112,8 +1061,8 @@ func (s *Server) seedTaskCredentialBindings() {
 // that one key matches, and only the "required" key is dropped: the rest of the
 // schema, the description, bindings and enabled flag are untouched. A healed row
 // no longer matches, so this needs no settings flag and is a no-op afterwards.
-func (s *Server) healListTaskCredentialsSchema() {
-	if _, err := s.m.pg.Exec(`UPDATE tools SET schema = schema - 'required', updated_at=now() WHERE key='list_task_credentials' AND schema->'required' = '[""]'::jsonb`); err != nil {
+func (s *Server) healListTaskCredentialsSchema(ctx context.Context) {
+	if _, err := s.m.pg.ExecContext(ctx, `UPDATE tools SET schema = schema - 'required', updated_at=now() WHERE key='list_task_credentials' AND schema->'required' = '[""]'::jsonb`); err != nil {
 		log.Printf("[tools] heal list_task_credentials schema failed: %v", err)
 	}
 }
@@ -1173,7 +1122,11 @@ func (s *Server) seedAutoGoalConstraintBindings() {
 		if !refresh[sd.Key] {
 			continue
 		}
-		schema, _ := json.Marshal(sd.Schema)
+		schema, err := json.Marshal(sd.Schema)
+		if err != nil {
+			log.Printf("[tools] encode schema for %s: %v", sd.Key, err)
+			continue
+		}
 		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
 			log.Printf("[tools] refresh %s schema failed: %v", sd.Key, err)
 			return

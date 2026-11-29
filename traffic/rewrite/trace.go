@@ -44,25 +44,25 @@ const (
 // TraceLine is one row of an exchange's rewrite trace, in order. An exchange is
 // rewritten when it has at least one applied line.
 type TraceLine struct {
-	Phase       Phase
-	SourceKind  string // "rule" (default when empty) | "hook"
-	RuleID      int64  // 0 on a global or hook line
-	HookID      int64  // 0 on a rule or global line
-	HookVersion int    // 0 on a rule or global line
+	Phase       Phase  `json:"Phase"`
+	SourceKind  string `json:"SourceKind"`  // "rule" (default when empty) | "hook"
+	RuleID      int64  `json:"RuleID"`      // 0 on a global or hook line
+	HookID      int64  `json:"HookID"`      // 0 on a rule or global line
+	HookVersion int    `json:"HookVersion"` // 0 on a rule or global line
 	// RuleSnapshot is the rule or hook metadata as JSON, on its first line in the exchange only.
-	RuleSnapshot string
-	Action       string
-	Field        string // "method", "url", "header:<Name>", "body" or "status"
-	Outcome      string
-	Reason       string
+	RuleSnapshot string `json:"RuleSnapshot"`
+	Action       string `json:"Action"`
+	Field        string `json:"Field"` // "method", "url", "header:<Name>", "body" or "status"
+	Outcome      string `json:"Outcome"`
+	Reason       string `json:"Reason"`
 	// BeforeHash and AfterHash are SHA-256 in hex. Once a sensitive action wrote
 	// the field they are the keyed fingerprint instead, or empty without a key.
-	BeforeHash string
-	AfterHash  string
+	BeforeHash string `json:"BeforeHash"`
+	AfterHash  string `json:"AfterHash"`
 	// After is the new value. It is nil for a sensitive action, for a field a
 	// sensitive action wrote earlier in the phase, and for every body line but
 	// the last one of the phase.
-	After []byte
+	After []byte `json:"After"`
 }
 
 func sha256Hex(b []byte) string {
@@ -91,7 +91,7 @@ type snapshotAction struct {
 	ValueSHA256 string  `json:"value_sha256,omitempty"`
 }
 
-func ruleSnapshot(r Rule) string {
+func ruleSnapshot(r Rule) (string, error) {
 	actions := make([]snapshotAction, 0, len(r.Actions))
 	for _, a := range r.Actions {
 		sa := snapshotAction{Type: a.Type, Name: a.Name, Regex: a.Regex, Sensitive: a.Sensitive}
@@ -105,7 +105,7 @@ func ruleSnapshot(r Rule) string {
 		}
 		actions = append(actions, sa)
 	}
-	out, _ := json.Marshal(struct {
+	out, err := json.Marshal(struct {
 		ID       int64            `json:"id"`
 		Name     string           `json:"name"`
 		Phase    Phase            `json:"phase"`
@@ -113,5 +113,8 @@ func ruleSnapshot(r Rule) string {
 		Matchers Matchers         `json:"matchers"`
 		Actions  []snapshotAction `json:"actions"`
 	}{r.ID, r.Name, r.Phase, r.Priority, r.Matchers, actions})
-	return string(out)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }

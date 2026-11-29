@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 const bbotConfinedSecret = "TOPSECRET-bbot-ingest"
@@ -149,7 +150,7 @@ func TestIngestBbotToolConfined(t *testing.T) {
 	tool := tsx.ingestBbot()
 	call := func(tc *actool.ToolContext, path string) actool.Result {
 		t.Helper()
-		in, _ := json.Marshal(map[string]string{"path": path})
+		in := marshalTestJSON(t, map[string]string{"path": path})
 		res, err := tool.Call(context.Background(), in, tc)
 		if err != nil {
 			t.Fatalf("ingest_bbot(%q): %v", path, err)
@@ -178,7 +179,7 @@ func TestIngestBbotToolConfined(t *testing.T) {
 	}
 	noBase := NewToolSet(&db.ExplorationStore{}, "worker-1")
 	noBase.SetAssetStore(&db.AssetStore{}, nil)
-	in, _ := json.Marshal(map[string]string{"path": inside})
+	in := marshalTestJSON(t, map[string]string{"path": inside})
 	if res, err := noBase.ingestBbot().Call(context.Background(), in, tc); err != nil || !res.IsError || !strings.HasPrefix(res.Flatten(), "open: ") {
 		t.Errorf("without a base: %q %v, want an open error", res.Flatten(), err)
 	}

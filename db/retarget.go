@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -44,14 +45,14 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 	oldH := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(oldHost), "."))
 	newH := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	if oldH == "" {
-		return nil, fmt.Errorf("old_host is required")
+		return nil, errors.New("old_host is required")
 	}
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer rollbackTx(tx)
 
 	var expID int64
 	var curGoal string
@@ -83,6 +84,7 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 	if err != nil {
 		return nil, err
 	}
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	type goalUpd struct {
 		id      int64
 		payload string
@@ -92,21 +94,26 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 		var id int64
 		var raw []byte
 		if err := rows.Scan(&id, &raw); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		var p map[string]any
 		if json.Unmarshal(raw, &p) == nil {
-			if txt, _ := p["text"].(string); txt != "" {
+			if txt, ok := p["text"].(string); ok && txt != "" {
 				if updated, ok := replaceHostCaseInsensitive(txt, oldH, newH); ok {
 					p["text"] = updated
-					b, _ := json.Marshal(p)
+					b, err := json.Marshal(p)
+					if err != nil {
+						return nil, err
+					}
 					goalUpds = append(goalUpds, goalUpd{id: id, payload: string(b)})
 				}
 			}
 		}
 	}
-	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	for _, gu := range goalUpds {
 		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET payload=$1 WHERE id=$2`, gu.payload, gu.id); err != nil {
 			return nil, err
@@ -119,6 +126,7 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 	if err != nil {
 		return nil, err
 	}
+	defer func() { logCloseErr("query rows", cRows.Close()) }()
 	type cUpd struct {
 		id   int64
 		text string
@@ -128,14 +136,16 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 		var id int64
 		var txt string
 		if err := cRows.Scan(&id, &txt); err != nil {
-			cRows.Close()
 			return nil, err
 		}
 		if updated, ok := replaceHostCaseInsensitive(txt, oldH, newH); ok {
 			cUpds = append(cUpds, cUpd{id: id, text: updated})
 		}
 	}
-	cRows.Close()
+
+	if err := cRows.Err(); err != nil {
+		return nil, err
+	}
 	for _, cu := range cUpds {
 		if _, err := tx.ExecContext(ctx, `UPDATE task_constraints SET text=$1 WHERE id=$2`, cu.text, cu.id); err != nil {
 			return nil, err
@@ -150,7 +160,11 @@ func (d *DB) RetargetTask(ctx context.Context, taskID int64, oldHost, newBaseURL
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := delRes.RowsAffected(); n > 0 {
+	n, err := delRes.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n > 0 {
 		res.ScopesUpdated += int(n)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO task_scope(task_id, kind, domain, source, reason) VALUES ($1, 'subdomain', $2, 'manual', 'retargeted to new instance') ON CONFLICT DO NOTHING`, taskID, newH); err != nil {

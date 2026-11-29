@@ -25,6 +25,7 @@ const maxLedgerSkillName = 128
 // matter — a miss tells you which procedure the agents wished existed.
 type meteredSkill struct {
 	actool.CoreTool
+
 	pg       *db.DB
 	reg      *skill.Registry
 	agentKey string

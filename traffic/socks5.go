@@ -231,45 +231,39 @@ func (c SOCKS5Config) withDefaults() SOCKS5Config {
 }
 
 type socks5Server struct {
-	t    *Traffic
-	cfg  SOCKS5Config
-	ln   net.Listener
-	sem  chan struct{}
-	stop chan struct{}
-	once sync.Once
-	wg   sync.WaitGroup
+	*trackedListener
 
-	mu     sync.Mutex
-	active map[io.Closer]struct{}
+	t   *Traffic
+	cfg SOCKS5Config
+	sem chan struct{}
 }
 
 // StartSOCKS5 binds and starts the opt-in RFC 1928 SOCKS5 listener on t.
 // Returns the actual bound address (useful when cfg.Addr uses port 0).
 func (t *Traffic) StartSOCKS5(cfg SOCKS5Config) (string, error) {
 	cfg = cfg.withDefaults()
-	ln, err := net.Listen("tcp", cfg.Addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
 	if err != nil {
 		return "", fmt.Errorf("socks5 listen %s: %w", cfg.Addr, err)
 	}
 	srv := &socks5Server{
-		t:      t,
-		cfg:    cfg,
-		ln:     ln,
-		sem:    make(chan struct{}, cfg.MaxConcurrent),
-		stop:   make(chan struct{}),
-		active: map[io.Closer]struct{}{},
+		trackedListener: newTrackedListener(ln),
+		t:               t,
+		cfg:             cfg,
+		sem:             make(chan struct{}, cfg.MaxConcurrent),
 	}
 	t.socksMu.Lock()
 	if t.socks != nil {
 		t.socksMu.Unlock()
-		_ = ln.Close()
+		closeAfterUse(ln)
 		return "", errors.New("socks5 listener already running")
 	}
 	t.socks = srv
 	t.socksMu.Unlock()
 
 	srv.wg.Add(1)
-	go srv.serve()
+	go srv.serve("[traffic/socks5] socks5 accept error", srv.handleConn)
 	return ln.Addr().String(), nil
 }
 
@@ -291,91 +285,13 @@ func (t *Traffic) SOCKS5UDPEnabled() bool {
 	return t.socks != nil && t.socks.cfg.EnableUDP
 }
 
-func (s *socks5Server) Close() error {
-	var closeErr error
-	s.once.Do(func() {
-		close(s.stop)
-		closeErr = s.ln.Close()
-		s.mu.Lock()
-		for c := range s.active {
-			_ = c.Close()
-		}
-		s.mu.Unlock()
-	})
-	s.wg.Wait()
-	return closeErr
-}
-
-func (s *socks5Server) stopping() bool {
-	select {
-	case <-s.stop:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *socks5Server) trackConn(c io.Closer) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stopping() {
-		return false
-	}
-	s.active[c] = struct{}{}
-	return true
-}
-
-func (s *socks5Server) untrackConn(c io.Closer) {
-	s.mu.Lock()
-	delete(s.active, c)
-	s.mu.Unlock()
-}
-
-func (s *socks5Server) serve() {
-	defer s.wg.Done()
-	for {
-		conn, err := s.ln.Accept()
-		if err != nil {
-			if s.stopping() || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
-			}
-			slog.Error("[traffic/socks5] socks5 accept error", "err", err)
-			return
-		}
-		if !s.trackConn(conn) {
-			_ = conn.Close()
-			return
-		}
-		s.wg.Add(1)
-		go func(c net.Conn) {
-			defer s.wg.Done()
-			defer s.untrackConn(c)
-			defer c.Close()
-			s.handleConn(c)
-		}(conn)
-	}
-}
-
 func (s *socks5Server) handleConn(client net.Conn) {
-	// 1. Handshake (greeting + optional RFC 1929 auth + CONNECT request) under HandshakeTimeout.
-	_ = client.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
-
-	paced, ok := s.negotiateAuth(client)
+	request, ok := s.readAuthenticatedRequest(client)
 	if !ok {
 		return
 	}
-
-	cmd, atyp, host, port, rep := readSOCKS5Request(client, s.cfg.EnableUDP)
-	if rep != socks5RepSuccess {
-		_ = writeSOCKS5Reply(client, rep, nil)
-		return
-	}
-	if cmd == socks5CmdUDPAssociate {
-		s.handleUDPAssociate(client, atyp, host, port)
+	if request.cmd == socks5CmdUDPAssociate {
+		s.handleUDPAssociate(client, request.atyp, request.host, request.port)
 		return
 	}
 
@@ -384,64 +300,74 @@ func (s *socks5Server) handleConn(client net.Conn) {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	default:
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 
 	// 3. Apply the egress governor and target gate before dialing.
-	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
-	upstream, rep := s.dialTarget(host, port, targetAddr)
+	targetAddr := net.JoinHostPort(request.host, strconv.Itoa(request.port))
+	upstream, rep := s.dialTarget(targetAddr)
 	if rep != socks5RepSuccess {
-		_ = writeSOCKS5Reply(client, rep, nil)
+		rejectSOCKS5(client, rep)
 		return
 	}
 	if !s.trackConn(upstream) {
-		_ = upstream.Close()
-		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		closeAfterUse(upstream)
+		rejectSOCKS5(client, socks5RepGeneralFailure)
 		return
 	}
 	defer s.untrackConn(upstream)
-	defer upstream.Close()
+	defer closeAfterUse(upstream)
 
 	// Clear handshake deadline before replying and starting the relay.
-	_ = client.SetDeadline(time.Time{})
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		return
+	}
 	if err := writeSOCKS5Reply(client, socks5RepSuccess, upstream.LocalAddr()); err != nil {
 		return
 	}
 
 	// 4. Bidirectional half-close-aware relay with idle timeout and bounded capture.
-	startedAt := time.Now().UTC()
-	c2sCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
-	s2cCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
-
+	capture := newTCPStreamCapture(s.cfg.MaxBytesPerDir)
 	var relayWG sync.WaitGroup
 	relayWG.Add(2)
 	go func() {
 		defer relayWG.Done()
-		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout)
+		relayHalf(upstream, client, &capture.c2s, s.cfg.IdleTimeout)
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer relayWG.Done()
-		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout)
+		relayHalf(client, upstream, &capture.s2c, s.cfg.IdleTimeout)
 		closeWrite(client)
 	}()
 	relayWG.Wait()
-	endedAt := time.Now().UTC()
-
-	rec := RawTCPCapture{
-		Host:      host,
-		Port:      port,
-		StartedAt: startedAt,
-		EndedAt:   endedAt,
-		C2SBytes:  c2sCap.total,
-		S2CBytes:  s2cCap.total,
-		C2SData:   c2sCap.buf,
-		S2CData:   s2cCap.buf,
-		Truncated: c2sCap.truncated || s2cCap.truncated,
-		Paced:     paced,
-	}
+	rec := capture.finish(request.host, request.port)
+	rec.Paced = request.paced
 	s.recordCapture(rec)
+}
+
+type socks5Request struct {
+	cmd, atyp byte
+	host      string
+	port      int
+	paced     bool
+}
+
+func (s *socks5Server) readAuthenticatedRequest(client net.Conn) (socks5Request, bool) {
+	if err := client.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout)); err != nil {
+		return socks5Request{}, false
+	}
+	paced, ok := s.negotiateAuth(client)
+	if !ok {
+		return socks5Request{}, false
+	}
+	cmd, atyp, host, port, rep := readSOCKS5Request(client, s.cfg.EnableUDP)
+	if rep != socks5RepSuccess {
+		rejectSOCKS5(client, rep)
+		return socks5Request{}, false
+	}
+	return socks5Request{cmd: cmd, atyp: atyp, host: host, port: port, paced: paced}, true
 }
 
 func (s *socks5Server) recordCapture(rec RawTCPCapture) {
@@ -455,7 +381,7 @@ func (s *socks5Server) recordCapture(rec RawTCPCapture) {
 	}
 }
 
-func (s *socks5Server) negotiateAuth(conn net.Conn) (paced bool, ok bool) {
+func (s *socks5Server) negotiateAuth(conn net.Conn) (paced, ok bool) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		return false, false
@@ -483,7 +409,7 @@ func (s *socks5Server) negotiateAuth(conn net.Conn) (paced bool, ok bool) {
 	// from loopback clients only. A non-loopback client is refused whichever
 	// method it offers, so a non-loopback bind is not an open proxy.
 	if !isLoopbackRemote(conn.RemoteAddr()) {
-		_, _ = conn.Write([]byte{socks5Version, socks5AuthNoAccept})
+		rejectSOCKS5Auth(conn, socks5Version, socks5AuthNoAccept)
 		return false, false
 	}
 	// Prefer username/password when offered so clients carrying the pace marker
@@ -500,7 +426,7 @@ func (s *socks5Server) negotiateAuth(conn net.Conn) (paced bool, ok bool) {
 		}
 		return false, true
 	}
-	_, _ = conn.Write([]byte{socks5Version, socks5AuthNoAccept})
+	rejectSOCKS5Auth(conn, socks5Version, socks5AuthNoAccept)
 	return false, false
 }
 
@@ -508,13 +434,13 @@ func (s *socks5Server) negotiateAuth(conn net.Conn) (paced bool, ok bool) {
 // Credentials are never verified (any username/password succeeds, which is why
 // negotiateAuth only offers this method to loopback clients); a username equal
 // to egress.PaceUser marks the connection as paced.
-func readSOCKS5UserPass(conn net.Conn) (paced bool, ok bool) {
+func readSOCKS5UserPass(conn net.Conn) (paced, ok bool) {
 	var head [2]byte
 	if _, err := io.ReadFull(conn, head[:]); err != nil {
 		return false, false
 	}
 	if head[0] != socks5UserPassVer {
-		_, _ = conn.Write([]byte{socks5UserPassVer, 0x01})
+		rejectSOCKS5Auth(conn, socks5UserPassVer, 0x01)
 		return false, false
 	}
 	uname := make([]byte, int(head[1]))
@@ -537,7 +463,7 @@ func readSOCKS5UserPass(conn net.Conn) (paced bool, ok bool) {
 	return string(uname) == egress.PaceUser, true
 }
 
-func readSOCKS5Request(conn net.Conn, enableUDP bool) (cmd byte, atyp byte, host string, port int, rep byte) {
+func readSOCKS5Request(conn net.Conn, enableUDP bool) (cmd, atyp byte, host string, port int, rep byte) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		return 0, 0, "", 0, socks5RepGeneralFailure
@@ -550,39 +476,10 @@ func readSOCKS5Request(conn net.Conn, enableUDP bool) (cmd byte, atyp byte, host
 
 	// Read the address + port before rejecting unsupported commands so the stream
 	// stays cleanly framed if the peer reads our reply.
-	switch atyp {
-	case socks5AtypIPv4:
-		var ip [4]byte
-		if _, err := io.ReadFull(conn, ip[:]); err != nil {
-			return cmd, atyp, "", 0, socks5RepGeneralFailure
-		}
-		host = net.IP(ip[:]).String()
-	case socks5AtypDomain:
-		var l [1]byte
-		if _, err := io.ReadFull(conn, l[:]); err != nil {
-			return cmd, atyp, "", 0, socks5RepGeneralFailure
-		}
-		if l[0] == 0 {
-			return cmd, atyp, "", 0, socks5RepGeneralFailure
-		}
-		dom := make([]byte, int(l[0]))
-		if _, err := io.ReadFull(conn, dom); err != nil {
-			return cmd, atyp, "", 0, socks5RepGeneralFailure
-		}
-		host = strings.TrimSpace(string(dom))
-		if host == "" {
-			return cmd, atyp, "", 0, socks5RepGeneralFailure
-		}
-	case socks5AtypIPv6:
-		var ip [16]byte
-		if _, err := io.ReadFull(conn, ip[:]); err != nil {
-			return cmd, atyp, "", 0, socks5RepGeneralFailure
-		}
-		host = net.IP(ip[:]).String()
-	default:
-		return cmd, atyp, "", 0, socks5RepAtypNotSupported
+	host, rep = readSOCKS5Host(conn, atyp)
+	if rep != socks5RepSuccess {
+		return cmd, atyp, "", 0, rep
 	}
-
 	var pbuf [2]byte
 	if _, err := io.ReadFull(conn, pbuf[:]); err != nil {
 		return cmd, atyp, "", 0, socks5RepGeneralFailure
@@ -606,6 +503,54 @@ func readSOCKS5Request(conn net.Conn, enableUDP bool) (cmd byte, atyp byte, host
 		return cmd, atyp, host, port, socks5RepSuccess
 	default:
 		return cmd, atyp, "", 0, socks5RepCmdNotSupported
+	}
+}
+
+func readSOCKS5Host(conn net.Conn, atyp byte) (string, byte) {
+	switch atyp {
+	case socks5AtypIPv4:
+		var ip [4]byte
+		if _, err := io.ReadFull(conn, ip[:]); err != nil {
+			return "", socks5RepGeneralFailure
+		}
+		return net.IP(ip[:]).String(), socks5RepSuccess
+	case socks5AtypDomain:
+		var l [1]byte
+		if _, err := io.ReadFull(conn, l[:]); err != nil {
+			return "", socks5RepGeneralFailure
+		}
+		if l[0] == 0 {
+			return "", socks5RepGeneralFailure
+		}
+		dom := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(conn, dom); err != nil {
+			return "", socks5RepGeneralFailure
+		}
+		host := strings.TrimSpace(string(dom))
+		if host == "" {
+			return "", socks5RepGeneralFailure
+		}
+		return host, socks5RepSuccess
+	case socks5AtypIPv6:
+		var ip [16]byte
+		if _, err := io.ReadFull(conn, ip[:]); err != nil {
+			return "", socks5RepGeneralFailure
+		}
+		return net.IP(ip[:]).String(), socks5RepSuccess
+	default:
+		return "", socks5RepAtypNotSupported
+	}
+}
+
+func rejectSOCKS5(conn net.Conn, code byte) {
+	if err := writeSOCKS5Reply(conn, code, nil); err != nil {
+		slog.Debug("[traffic/socks5] send rejection", "err", err)
+	}
+}
+
+func rejectSOCKS5Auth(conn net.Conn, version, code byte) {
+	if _, err := conn.Write([]byte{version, code}); err != nil {
+		slog.Debug("[traffic/socks5] send authentication rejection", "err", err)
 	}
 }
 
@@ -644,7 +589,7 @@ func writeSOCKS5Reply(conn net.Conn, rep byte, bindAddr net.Addr) error {
 	return err
 }
 
-func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net.Conn, byte) {
+func (s *socks5Server) dialTarget(targetAddr string) (net.Conn, byte) {
 	baseCtx := context.Background()
 	if s.cfg.BaseContext != nil {
 		if ctx := s.cfg.BaseContext(); ctx != nil {
@@ -688,8 +633,7 @@ func mapDialErrorToSOCKS5Reply(err error) byte {
 	if _, blocked := intercept.IsTargetBlocked(err); blocked {
 		return socks5RepNotAllowed
 	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return socks5RepHostUnreachable
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {
@@ -733,6 +677,28 @@ func isLoopbackRemote(addr net.Addr) bool {
 	}
 }
 
+// tcpStreamCapture keeps the bounded sample and the full byte count for each
+// direction of a recorded connection.
+type tcpStreamCapture struct {
+	started  time.Time
+	c2s, s2c limitedCapture
+}
+
+func newTCPStreamCapture(limit int64) *tcpStreamCapture {
+	return &tcpStreamCapture{
+		started: time.Now().UTC(), c2s: limitedCapture{max: limit}, s2c: limitedCapture{max: limit},
+	}
+}
+
+func (c *tcpStreamCapture) finish(host string, port int) RawTCPCapture {
+	return RawTCPCapture{
+		Host: host, Port: port, StartedAt: c.started, EndedAt: time.Now().UTC(),
+		C2SBytes: c.c2s.total, S2CBytes: c.s2c.total,
+		C2SData: c.c2s.buf, S2CData: c.s2c.buf,
+		Truncated: c.c2s.truncated || c.s2c.truncated,
+	}
+}
+
 type limitedCapture struct {
 	max       int64
 	total     int64
@@ -758,18 +724,22 @@ func (c *limitedCapture) record(p []byte) {
 	c.buf = append(c.buf, p...)
 }
 
-func relayHalf(dst, src net.Conn, cap *limitedCapture, idle time.Duration) {
+func relayHalf(dst, src net.Conn, capture *limitedCapture, idle time.Duration) {
 	buf := make([]byte, 32*1024)
 	for {
 		if idle > 0 {
-			_ = src.SetReadDeadline(time.Now().Add(idle))
+			if err := src.SetReadDeadline(time.Now().Add(idle)); err != nil {
+				return
+			}
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
-			cap.record(chunk)
+			capture.record(chunk)
 			if idle > 0 {
-				_ = dst.SetWriteDeadline(time.Now().Add(idle))
+				if err := dst.SetWriteDeadline(time.Now().Add(idle)); err != nil {
+					return
+				}
 			}
 			if _, werr := dst.Write(chunk); werr != nil {
 				return
@@ -786,6 +756,8 @@ func closeWrite(c net.Conn) {
 		CloseWrite() error
 	}
 	if hc, ok := c.(halfCloser); ok {
-		_ = hc.CloseWrite()
+		if err := hc.CloseWrite(); err != nil {
+			slog.Debug("[traffic] close write side", "err", err)
+		}
 	}
 }

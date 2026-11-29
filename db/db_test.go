@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ func TestApplySchemaRetriesOnlyDeadlocks(t *testing.T) {
 		if deadlockAttempts < 3 {
 			return nil, &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
 		}
-		return nil, nil
+		return driver.RowsAffected(0), nil
 	}), func(delay time.Duration) {
 		delays = append(delays, delay)
 	})

@@ -1,6 +1,9 @@
 package db
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // LLM failover health: one row per profile tracking its circuit-breaker state.
 // The authoritative copy lives in memory (llmpool.Registry); this table only
@@ -21,12 +24,12 @@ type LLMHealth struct {
 // finished cooling should be treated as healthy again and re-probed on its next
 // call, not resurrected as broken.
 func (d *DB) LoadLLMHealth() ([]LLMHealth, error) {
-	rows, err := d.Query(`SELECT profile_id,fails,trips,open_until,COALESCE(last_error,''),last_at
+	rows, err := d.QueryContext(context.Background(), `SELECT profile_id,fails,trips,open_until,COALESCE(last_error,''),last_at
 FROM llm_profile_health WHERE open_until IS NOT NULL AND open_until > now()`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []LLMHealth
 	for rows.Next() {
 		var h LLMHealth
@@ -40,7 +43,7 @@ FROM llm_profile_health WHERE open_until IS NOT NULL AND open_until > now()`)
 
 // SaveLLMHealth upserts one profile's circuit-breaker state.
 func (d *DB) SaveLLMHealth(h LLMHealth) error {
-	_, err := d.Exec(`
+	_, err := d.ExecContext(context.Background(), `
 INSERT INTO llm_profile_health(profile_id,fails,trips,open_until,last_error,last_at)
 VALUES ($1,$2,$3,$4,$5,now())
 ON CONFLICT (profile_id) DO UPDATE SET
@@ -52,6 +55,6 @@ ON CONFLICT (profile_id) DO UPDATE SET
 
 // ClearLLMHealth drops one profile's state (manual "recover now" from the UI).
 func (d *DB) ClearLLMHealth(profileID int64) error {
-	_, err := d.Exec(`DELETE FROM llm_profile_health WHERE profile_id=$1`, profileID)
+	_, err := d.ExecContext(context.Background(), `DELETE FROM llm_profile_health WHERE profile_id=$1`, profileID)
 	return err
 }

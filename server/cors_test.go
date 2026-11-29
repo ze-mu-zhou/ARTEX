@@ -15,7 +15,7 @@ func TestCorsOnlyAllowsSameOrigin(t *testing.T) {
 	reached := false
 	h := cors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		reached = true
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 	}))
 
 	cases := []struct {
@@ -34,7 +34,7 @@ func TestCorsOnlyAllowsSameOrigin(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reached = false
-			r := httptest.NewRequest(http.MethodOptions, "/api/tasks", nil)
+			r := httptest.NewRequest(http.MethodOptions, "/api/tasks", http.NoBody)
 			if tc.origin != "" {
 				r.Header.Set("Origin", tc.origin)
 			}
@@ -71,9 +71,9 @@ func TestCorsOnlyAllowsSameOrigin(t *testing.T) {
 
 func TestCorsGetForwardsWithoutWildcard(t *testing.T) {
 	h := cors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 	}))
-	r := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/tasks", http.NoBody)
 	r.Header.Set("Origin", "https://evil.example")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -91,7 +91,7 @@ func TestCorsGetForwardsWithoutWildcard(t *testing.T) {
 // remote API host, must stay refused.
 func TestCorsAllowsLoopbackDevOrigin(t *testing.T) {
 	h := cors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 	}))
 	cases := []struct {
 		name    string
@@ -108,7 +108,7 @@ func TestCorsAllowsLoopbackDevOrigin(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(http.MethodOptions, tc.target, nil)
+			r := httptest.NewRequest(http.MethodOptions, tc.target, http.NoBody)
 			r.Header.Set("Origin", tc.origin)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)

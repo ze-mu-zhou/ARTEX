@@ -3,6 +3,7 @@ package notify
 import (
 	"bufio"
 	"context"
+	"maps"
 
 	"net"
 	"net/mail"
@@ -151,9 +152,7 @@ func emailCfg(t *testing.T, f *fakeSMTP, extra map[string]any) map[string]any {
 		"from": "artex@example.com",
 		"to":   []any{"a@example.com", "b@example.com"},
 	}
-	for k, v := range extra {
-		cfg[k] = v
-	}
+	maps.Copy(cfg, extra)
 	return cfg
 }
 
@@ -341,7 +340,7 @@ func TestEmailConfigTolerance(t *testing.T) {
 	if !cfgBool(cfg, "tls") {
 		t.Error("cfgBool did not parse the string \"true\"")
 	}
-	if to := cfgStrings(cfg, "to"); len(to) != 1 || to[0] != "d@e.f" {
+	if to := emailRecipients(cfg); len(to) != 1 || to[0] != "d@e.f" {
 		t.Errorf("cfgStrings did not accept a single string, got %v", to)
 	}
 }

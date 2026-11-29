@@ -37,10 +37,10 @@ func TestMgmtAPI(t *testing.T) {
 	do := func(method, path string, body any) (int, map[string]any) {
 		var r *http.Request
 		if body != nil {
-			b, _ := json.Marshal(body)
+			b := mustJSON(body)
 			r = httptest.NewRequest(method, path, bytes.NewReader(b))
 		} else {
-			r = httptest.NewRequest(method, path, nil)
+			r = httptest.NewRequest(method, path, http.NoBody)
 		}
 		r.Header.Set("Authorization", "Bearer "+tok)
 		rec := httptest.NewRecorder()

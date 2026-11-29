@@ -29,9 +29,9 @@ func redirectingServer(t *testing.T, location string) (srv *httptest.Server, hit
 	return srv, hits, srv.Listener.Addr().String()
 }
 
-func decide(t *testing.T, g *gateServer, id int64, decision string) {
+func allowPending(t *testing.T, g *gateServer, id int64) {
 	t.Helper()
-	if code, body := g.do(t, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", id), `{"decision":"`+decision+`"}`); code != 200 {
+	if code, body := g.do(t, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", id), `{"decision":"allowed"}`); code != 200 {
 		t.Fatalf("decide %d: %d %v", id, code, body)
 	}
 }
@@ -58,7 +58,7 @@ func TestCustomHTTPRedirectTargetGated(t *testing.T) {
 	if !ok {
 		t.Fatal("no request for the rendered URL")
 	}
-	decide(t, g, id, "allowed")
+	allowPending(t, g, id)
 
 	// The wait bound is long: the hop must not use it.
 	began := time.Now()
@@ -81,7 +81,7 @@ func TestCustomHTTPRedirectTargetGated(t *testing.T) {
 		t.Fatalf("%d requests, %v; want the origin's and the hop's", requests, err)
 	}
 
-	decide(t, g, hopID, "allowed")
+	allowPending(t, g, hopID)
 	if out, isErr := callTool(t, tool, gatedCtx(task, 0), `{}`, nil); isErr || !strings.Contains(out, "probe-reached") || finalHits.Load() != 1 {
 		t.Fatalf("after the approval: error=%v out=%q target hits=%d", isErr, out, finalHits.Load())
 	}
@@ -133,7 +133,7 @@ func TestRedirectRequestSurvivesAndRetryPasses(t *testing.T) {
 		id, _, _, ok = openTargetRequest(t, pg, task.ID, startKey)
 		return ok
 	})
-	decide(t, g, id, "allowed")
+	allowPending(t, g, id)
 	if r := p.next(t); !strings.Contains(r, "TARGET_APPROVAL_PENDING") || !strings.Contains(r, "redirects to "+finalKey) {
 		t.Fatalf("first call: %q", r)
 	}
@@ -149,7 +149,7 @@ func TestRedirectRequestSurvivesAndRetryPasses(t *testing.T) {
 		t.Fatalf("hop request detail = %+v, %v", detail, err)
 	}
 
-	decide(t, g, hopID, "allowed")
+	allowPending(t, g, hopID)
 	close(p.hold[2])
 	if r := p.next(t); !strings.Contains(r, "probe-reached") || finalHits.Load() != 1 {
 		t.Fatalf("the same call after the approval: %q target hits=%d", r, finalHits.Load())

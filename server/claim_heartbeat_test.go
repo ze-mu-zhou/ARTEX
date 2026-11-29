@@ -93,8 +93,8 @@ func TestClaimHeartbeatRenewsThenCancelsOnTakeover(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("stale run was not cancelled after the takeover")
 	}
-	if cause := context.Cause(ctx); !errors.Is(cause, agent.AbortWorkClaimLost) {
-		t.Fatalf("cancel cause=%v, want AbortWorkClaimLost", cause)
+	if cause := context.Cause(ctx); !errors.Is(cause, agent.ErrAbortWorkClaimLost) {
+		t.Fatalf("cancel cause=%v, want ErrAbortWorkClaimLost", cause)
 	}
 	if err := store.HeartbeatIntentClaim(id, other); err != nil {
 		t.Fatalf("new claimer lost its claim: %v", err)

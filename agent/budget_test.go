@@ -42,7 +42,8 @@ func TestEffectiveBudgetNeverExceedsParent(t *testing.T) {
 	if got := (&Worker{maxTurns: 40}).turnCap(WithIntentMeter(context.Background(), m)); got != 5 {
 		t.Fatalf("worker MaxTurns = %d, want the intent's 5", got)
 	}
-	if m.Record(llm.Usage{InputTokens: 10_000}); !m.Exhausted() {
+	m.Record(llm.Usage{InputTokens: 10_000})
+	if !m.Exhausted() {
 		t.Fatal("intent not exhausted once the task's remaining above the reserve is spent")
 	}
 }
@@ -63,7 +64,7 @@ func TestWrapupMarginTriggersOnceAndStopsDispatch(t *testing.T) {
 		t.Fatalf("at the reserve: %+v, want AtMargin and no dispatch", st)
 	}
 	running, wrapups := l.StartIntent(), 0
-	for i := 0; i < 3; i++ { // several planner wake-ups at the reserve
+	for range 3 { // several planner wake-ups at the reserve
 		if l.BeginWrapup() {
 			wrapups++
 		}
@@ -87,7 +88,8 @@ func TestDispatchStopsUnderOneWorkerEstimate(t *testing.T) {
 	if st := l.State(); !st.Dispatch {
 		t.Fatalf("remaining == default estimate: %+v, want dispatch", st)
 	}
-	if spend(l, 1); l.State().Dispatch || l.State().AtMargin {
+	spend(l, 1)
+	if l.State().Dispatch || l.State().AtMargin {
 		t.Fatalf("below the default estimate, above the reserve: %+v, want no dispatch", l.State())
 	}
 	// Finished workers: their average spend is the estimate (90k, 30k → 60k).
@@ -98,7 +100,8 @@ func TestDispatchStopsUnderOneWorkerEstimate(t *testing.T) {
 	if st := l.State(); st.Estimate.Tokens != 60_000 || !st.Dispatch {
 		t.Fatalf("average estimate: %+v, want 60000 and dispatch", st)
 	}
-	if spend(l, 1); l.State().Dispatch || l.State().AtMargin {
+	spend(l, 1)
+	if l.State().Dispatch || l.State().AtMargin {
 		t.Fatalf("below the 60000 estimate, above the reserve: %+v, want no dispatch", l.State())
 	}
 }

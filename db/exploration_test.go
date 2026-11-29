@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 )
 
@@ -283,12 +284,12 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 		}
 	}
 
-	onlyTarget("bare id", fmt.Sprint(target))
-	onlyTarget("hash id", "#"+fmt.Sprint(target))
+	onlyTarget("bare id", strconv.FormatInt(target, 10))
+	onlyTarget("hash id", "#"+strconv.FormatInt(target, 10))
 	onlyTarget("payload still works", "needle-alpha")
 
 	// A non-matching numeric id returns nothing (and does not accidentally match other).
-	if nodes, total, err := es.NodesPage(NodeFilter{Query: fmt.Sprint(target + other + 1000)}, 1, 50); err != nil {
+	if nodes, total, err := es.NodesPage(NodeFilter{Query: strconv.FormatInt(target+other+1000, 10)}, 1, 50); err != nil {
 		t.Fatal(err)
 	} else if total != 0 || len(nodes) != 0 {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)

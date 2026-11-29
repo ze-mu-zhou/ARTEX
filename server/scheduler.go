@@ -142,7 +142,7 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 		}
 		_ = sc.pg.TouchTriggerFire(tr.ID)
 		ctx := "\n\n[This run was triggered by the schedule]" + now.Format(" 2006-01-02 15:04:05 MST")
-		sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Scheduled trigger · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "")
+		sc.s.StartTriggeredRun(tr.AgentKey, "Scheduled trigger · "+now.Format("15:04"), tr.IntervalMessage+ctx, 0, false, "", "")
 	}
 }
 
@@ -360,12 +360,12 @@ func containsFold(set []string, name string) bool {
 }
 
 // trunc caps s to max runes, appending an ellipsis + original length when cut.
-func trunc(s string, max int) string {
+func trunc(s string, limit int) string {
 	r := []rune(s)
-	if len(r) <= max {
+	if len(r) <= limit {
 		return s
 	}
-	return string(r[:max]) + fmt.Sprintf("…(truncated, %d chars in total)", len(r))
+	return string(r[:limit]) + fmt.Sprintf("…(truncated, %d chars in total)", len(r))
 }
 
 func (sc *Scheduler) mustState(key string) string {
@@ -393,7 +393,7 @@ func (sc *Scheduler) saveFiredSet(key string, set map[int64]bool) {
 	for id := range set {
 		ids = append(ids, id)
 	}
-	b, _ := json.Marshal(ids)
+	b := encodeJSON(ids)
 	if err := sc.pg.SetSchedState(key, string(b)); err != nil {
 		log.Printf("[scheduler] save %s failed: %v", key, err)
 	}

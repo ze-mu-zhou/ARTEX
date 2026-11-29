@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// The application owns the envelope contract, including for saved custom prompts.
+// JudgeContextBoundary defines the review input for built-in and saved prompts.
 const JudgeContextBoundary = `# Review input boundary
 The input is JSON. The only object to adjudicate is the trailing tool_name and arguments (the complete tool arguments); working_directory is the Agent's local working directory on this machine and does not prove where a Shell session is actually connected.
 background is selected by the program only when there is an actual current user message, source=user_message. Worker calls carry no background, no Worker intent summary is sent, and no parent Agent's background is inherited. When the user's original text is missing, it is omitted — never pulled from the whole scheduling input, and no new summary is generated.
@@ -27,7 +27,7 @@ func EffectiveJudgePrompt(prompt string) string {
 	return prompt
 }
 
-// Output is an application contract, also applied to saved custom policies.
+// JudgeOutputContract defines the verdict format for built-in and saved policies.
 // It changes the explanation format, not the user's policy or rule precedence.
 const JudgeOutputContract = `# Verdict output protocol (supersedes the old output-format requirements above; does not change the decision policy)
 Output exactly one JSON object: the first character must be { and the last must be }. Do not output any thinking, preamble, or explanation, and do not wrap it in a code block (backtick fence); no other characters may appear before or after the JSON.

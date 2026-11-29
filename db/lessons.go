@@ -81,7 +81,7 @@ ORDER BY id`, taskID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	var out []int64
 	for rows.Next() {
 		var id int64
@@ -160,23 +160,46 @@ func extractLessonsForTaskQ(ctx context.Context, q sqlExecQuerier, taskID int64)
 	if err != nil {
 		return 0, err
 	}
-	// Several companies: retract only. A new row cannot name one company, and a
-	// NULL company_id is not a scope.
-	write := len(companyIDs) <= 1
-	companyID := lessonExtractCompanyID(companyIDs)
+	findings, err := readLessonFindings(ctx, q, taskID)
+	if err != nil {
+		return 0, err
+	}
+	// With several companies, existing evidence can be retracted but new
+	// lessons cannot be attributed to a single company.
+	run := lessonExtraction{
+		q: q, categoryID: categoryID, companyID: lessonExtractCompanyID(companyIDs),
+		write: len(companyIDs) <= 1, touched: make(map[int64]bool),
+	}
+	for _, finding := range findings {
+		if err := run.apply(ctx, finding); err != nil {
+			return 0, err
+		}
+	}
+	return len(run.touched), nil
+}
+
+type lessonFinding struct {
+	findingID int64
+	vulnclass string
+	name      string
+	summary   string
+	severity  string
+	status    string
+	retestID  int64
+	verdict   string
+}
+
+type lessonExtraction struct {
+	q                     sqlExecQuerier
+	categoryID, companyID int64
+	write                 bool
+	touched               map[int64]bool
+}
+
+func readLessonFindings(ctx context.Context, q sqlExecQuerier, taskID int64) ([]lessonFinding, error) {
 	// Only a completed retest with a verdict is an outcome. A pending, running,
 	// failed or stopped retest can carry a staged verdict that never finished.
 	// Buffer rows before writing so a single-connection *sql.Tx is never busy.
-	type findingRow struct {
-		findingID int64
-		vulnclass string
-		name      string
-		summary   string
-		severity  string
-		status    string
-		retestID  int64
-		verdict   string
-	}
 	rows, err := q.QueryContext(ctx, `
 		SELECT f.id, f.vulnclass, f.name, f.summary, f.severity, f.status,
 		       COALESCE(r.id,0), COALESCE(r.verdict,'')
@@ -189,123 +212,111 @@ func extractLessonsForTaskQ(ctx context.Context, q sqlExecQuerier, taskID int64)
 		WHERE f.task_id=$1
 		ORDER BY f.id`, taskID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	var findings []findingRow
-	for rows.Next() {
-		var fr findingRow
-		if err := rows.Scan(&fr.findingID, &fr.vulnclass, &fr.name, &fr.summary, &fr.severity, &fr.status, &fr.retestID, &fr.verdict); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		findings = append(findings, fr)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	rows.Close()
+	return collectRows(rows, nil, func(f *lessonFinding) error {
+		return rows.Scan(&f.findingID, &f.vulnclass, &f.name, &f.summary, &f.severity, &f.status, &f.retestID, &f.verdict)
+	})
+}
 
-	touched := map[int64]bool{}
-	for _, fr := range findings {
-		findingID, vulnclass, name, summary, severity, status, retestID, verdict :=
-			fr.findingID, fr.vulnclass, fr.name, fr.summary, fr.severity, fr.status, fr.retestID, fr.verdict
-		cue := lessonText(vulnclass, lessonCueMax)
-		if cue == "" {
-			cue = lessonText(name, lessonCueMax)
-		}
-		if cue == "" {
-			cue = "finding"
-		}
-		label := lessonText(summary, lessonActionMax)
-		if label == "" {
-			label = lessonText(name, lessonActionMax)
-		}
-		if label == "" {
-			label = "a confirmed issue"
-		}
-		sourceDetail := fmt.Sprintf("finding #%d status=%s severity=%s", findingID, status, severity)
+func lessonField(value, name, fallback string, limit int) string {
+	if text := lessonText(value, limit); text != "" {
+		return text
+	}
+	if text := lessonText(name, limit); text != "" {
+		return text
+	}
+	return fallback
+}
 
-		add := func(kind, action, sourceKind string, sourceID int64, detail string) error {
-			action = lessonText(action, lessonActionMax)
-			if cue == "" || action == "" || sourceID == 0 {
-				return nil // evidence gate: no write without cue + action + source
-			}
-			id, err := upsertLessonQ(ctx, q, lessonDedupeKey(kind, categoryID, companyID, cue, action),
-				kind, cue, action, categoryID, companyID)
-			if err != nil {
+func (run *lessonExtraction) apply(ctx context.Context, f lessonFinding) error {
+	cue := lessonField(f.vulnclass, f.name, "finding", lessonCueMax)
+	label := lessonField(f.summary, f.name, "a confirmed issue", lessonActionMax)
+	detail := fmt.Sprintf("finding #%d status=%s severity=%s", f.findingID, f.status, f.severity)
+	switch f.status {
+	case "confirmed", "resolved", "fixed":
+		if run.write {
+			if err := run.addConfirmed(ctx, f, cue, label, detail); err != nil {
 				return err
 			}
-			if _, err := q.ExecContext(ctx, `
+		}
+		return retractLessonEvidenceQ(ctx, run.q, "finding", f.findingID, "negative", "")
+	case "false_positive", "duplicate", "ignored", "risk_accepted":
+		return run.updateNegative(ctx, f, cue, label, detail)
+	default:
+		return nil
+	}
+}
+
+func (run *lessonExtraction) add(ctx context.Context, cue, kind, action, sourceKind string, sourceID int64, detail string) error {
+	action = lessonText(action, lessonActionMax)
+	if cue == "" || action == "" || sourceID == 0 {
+		return nil // evidence gate: no write without cue + action + source
+	}
+	id, err := upsertLessonQ(ctx, run.q, lessonDedupeKey(kind, run.categoryID, run.companyID, cue, action),
+		kind, cue, action, run.categoryID, run.companyID)
+	if err != nil {
+		return err
+	}
+	if _, err := run.q.ExecContext(ctx, `
 				INSERT INTO rsi_lesson_evidence(lesson_id,source_kind,source_id,detail)
 				VALUES($1,$2,$3,$4)
 				ON CONFLICT (lesson_id, source_kind, source_id) WHERE withdrawn_at IS NULL
 				DO UPDATE SET detail=EXCLUDED.detail`,
-				id, sourceKind, sourceID, lessonText(detail, lessonDetailMax)); err != nil {
-				return err
-			}
-			touched[id] = true
-			return nil
-		}
+		id, sourceKind, sourceID, lessonText(detail, lessonDetailMax)); err != nil {
+		return err
+	}
+	run.touched[id] = true
+	return nil
+}
 
-		switch status {
-		case "confirmed", "resolved", "fixed":
-			if write {
-				if err := add("positive", "Confirmed "+cue+": "+label, "finding", findingID, sourceDetail); err != nil {
-					return 0, err
-				}
-				if retestID > 0 && verdict == "reproduced" {
-					if err := add("positive", "Reproduced "+cue+" on retest: "+label, "retest", retestID, "verdict=reproduced"); err != nil {
-						return 0, err
-					}
-				}
-				// A caution needs an outcome too: pending and in_progress write
-				// nothing, and a negative disposition withdraws it below.
-				if retestID > 0 && (verdict == "fixed" || verdict == "inconclusive") {
-					if err := add("caution", "Recheck before reporting "+cue+": a prior retest was "+verdict,
-						"retest", retestID, "verdict="+verdict); err != nil {
-						return 0, err
-					}
-				}
-			}
-			if err := retractLessonEvidenceQ(ctx, q, "finding", findingID, "negative", ""); err != nil {
-				return 0, err
-			}
-		case "false_positive", "duplicate", "ignored", "risk_accepted":
-			// The action text names the status, so a change inside this group is a
-			// different lesson. Withdraw this finding from every negative lesson
-			// with another action, and leave lessons with this action alone so an
-			// adopted row is not retired and restored on a repeat run. The match is
-			// on the action, not the dedupe key: the key carries the company, and a
-			// task with several companies cannot rebuild the key it was written
-			// under, though its disposition is unchanged.
-			// Cut the label, not the status, at the action cap: without the
-			// suffix, a long summary gives every negative status the same action
-			// and the same dedupe key.
-			prefix := "Do not re-report without new mechanics: "
-			suffix := " (prior " + status + ")"
-			room := lessonActionMax - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
-			action := prefix + lessonText(label, room) + suffix
-			if err := retractLessonEvidenceQ(ctx, q, "finding", findingID, "negative", lessonText(action, lessonActionMax)); err != nil {
-				return 0, err
-			}
-			if write {
-				if err := add("negative", action, "finding", findingID, sourceDetail); err != nil {
-					return 0, err
-				}
-			}
-			if err := retractLessonEvidenceQ(ctx, q, "finding", findingID, "positive", ""); err != nil {
-				return 0, err
-			}
-			if err := retractFindingRetestEvidenceQ(ctx, q, findingID, "positive"); err != nil {
-				return 0, err
-			}
-			if err := retractFindingRetestEvidenceQ(ctx, q, findingID, "caution"); err != nil {
-				return 0, err
-			}
+func (run *lessonExtraction) addConfirmed(ctx context.Context, f lessonFinding, cue, label, detail string) error {
+	if err := run.add(ctx, cue, "positive", "Confirmed "+cue+": "+label, "finding", f.findingID, detail); err != nil {
+		return err
+	}
+	if f.retestID <= 0 {
+		return nil
+	}
+	switch f.verdict {
+	case "reproduced":
+		return run.add(ctx, cue, "positive", "Reproduced "+cue+" on retest: "+label, "retest", f.retestID, "verdict=reproduced")
+	case "fixed", "inconclusive":
+		return run.add(ctx, cue, "caution", "Recheck before reporting "+cue+": a prior retest was "+f.verdict, "retest", f.retestID, "verdict="+f.verdict)
+	default:
+		return nil
+	}
+}
+
+func (run *lessonExtraction) updateNegative(ctx context.Context, f lessonFinding, cue, label, detail string) error {
+	// The action text names the status, so a change inside this group is a
+	// different lesson. Withdraw this finding from every negative lesson
+	// with another action, and leave lessons with this action alone so an
+	// adopted row is not retired and restored on a repeat run. The match is
+	// on the action, not the dedupe key: the key carries the company, and a
+	// task with several companies cannot rebuild the key it was written
+	// under, though its disposition is unchanged.
+	// Cut the label, not the status, at the action cap: without the
+	// suffix, a long summary gives every negative status the same action
+	// and the same dedupe key.
+	prefix := "Do not re-report without new mechanics: "
+	suffix := " (prior " + f.status + ")"
+	room := lessonActionMax - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
+	action := prefix + lessonText(label, room) + suffix
+	if err := retractLessonEvidenceQ(ctx, run.q, "finding", f.findingID, "negative", lessonText(action, lessonActionMax)); err != nil {
+		return err
+	}
+	if run.write {
+		if err := run.add(ctx, cue, "negative", action, "finding", f.findingID, detail); err != nil {
+			return err
 		}
 	}
-	return len(touched), nil
+	if err := retractLessonEvidenceQ(ctx, run.q, "finding", f.findingID, "positive", ""); err != nil {
+		return err
+	}
+	if err := retractFindingRetestEvidenceQ(ctx, run.q, f.findingID, "positive"); err != nil {
+		return err
+	}
+	return retractFindingRetestEvidenceQ(ctx, run.q, f.findingID, "caution")
 }
 
 func upsertLessonQ(ctx context.Context, q sqlExecQuerier, key, kind, cue, action string, categoryID, companyID int64) (int64, error) {
@@ -381,7 +392,7 @@ func retractFindingRetestEvidenceQ(ctx context.Context, q sqlExecQuerier, findin
 }
 
 func collectLessonIDs(rows *sql.Rows) ([]int64, error) {
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	seen := map[int64]bool{}
 	var ids []int64
 	for rows.Next() {
@@ -459,7 +470,7 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { logCloseErr("query rows", rows.Close()) }()
 	out := []Lesson{}
 	for rows.Next() {
 		var l Lesson

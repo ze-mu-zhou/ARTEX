@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -38,7 +39,7 @@ func TestInterceptAlwaysAllowPG(t *testing.T) {
 	})
 	pending := func(tool, cmd string) int64 {
 		t.Helper()
-		input, _ := json.Marshal(map[string]string{"command": cmd})
+		input := mustJSON(map[string]string{"command": cmd})
 		id, err := d.CreateInterceptPending(0, 0, scope, "test", tool, input, "ask")
 		if err != nil {
 			t.Fatal(err)
@@ -46,7 +47,7 @@ func TestInterceptAlwaysAllowPG(t *testing.T) {
 		return id
 	}
 	post := func(id int64, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", fmt.Sprintf("/api/intercept/pending/%d/always-allow", id), strings.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/always-allow", id), strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -133,7 +134,7 @@ func TestInterceptAlwaysAllowPG(t *testing.T) {
 	}
 
 	// The detail carries the prefix for the button label.
-	req := httptest.NewRequest("GET", fmt.Sprintf("/api/intercept/history/%d", id), nil)
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d", id), http.NoBody)
 	req.Header.Set("Authorization", "Bearer "+token)
 	drec := httptest.NewRecorder()
 	h.ServeHTTP(drec, req)
