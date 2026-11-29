@@ -182,6 +182,14 @@ func (s *Server) bridgeApprovalPress(ctx context.Context, req chatbridge.Request
 // request itself and the rule's or judge's reason are free-form, so they go
 // out only with share_text, filtered.
 func (s *Server) approvalMessage(p db.ChatBridgePush, share bool) string {
+	var secrets []string
+	if share {
+		var err error
+		secrets, err = s.bridgeTaskSecrets(p.TaskID)
+		if err != nil {
+			return "Approval needed. Review the request in ARTEX."
+		}
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Approval needed · task #%s\nTool: %s", p.TaskID, oneLine(p.ToolName))
 	if p.AgentName != "" {
@@ -193,7 +201,6 @@ func (s *Server) approvalMessage(p db.ChatBridgePush, share bool) string {
 	risk := intercept.ScoreRisk(p.ToolName, p.ToolInput)
 	fmt.Fprintf(&b, "\nRisk: %s (%d)", risk.Level, risk.Score)
 	if share {
-		secrets := s.bridgeTaskSecrets(p.TaskID)
 		if input := chatbridge.SafeText(oneLine(string(p.ToolInput)), secrets, chatBridgeApprovalExcerpt); input != "" && input != "{}" {
 			fmt.Fprintf(&b, "\nRequest: %s", input)
 		}

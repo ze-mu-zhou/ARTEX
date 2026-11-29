@@ -3,6 +3,7 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,14 +16,29 @@ import (
 // A named pipe or a socket left in the task workspace by a command must not
 // make the archive unrestorable, nor stop the task from being archived.
 func TestTaskArchiveSkipsSpecialFiles(t *testing.T) {
-	// A short root: a socket path is limited to about 100 bytes.
-	dataDir, err := os.MkdirTemp("/tmp", "arch") //nolint:usetesting // The Unix socket needs a short absolute path.
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dataDir) })
+	t.Run("backpipe", func(t *testing.T) {
+		testArchiveSkipsSpecialFile(t, "backpipe", func(path string) error {
+			return syscall.Mkfifo(path, 0o600)
+		})
+	})
+	t.Run("ctl.sock", func(t *testing.T) {
+		testArchiveSkipsSpecialFile(t, "ctl.sock", func(path string) error {
+			ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+			if err != nil {
+				return err
+			}
+			ln.SetUnlinkOnClose(false)
+			return ln.Close()
+		})
+	})
+}
+
+func testArchiveSkipsSpecialFile(t *testing.T, name string, create func(string) error) {
+	t.Helper()
+	dataDir := t.TempDir()
 	taskID := "42"
-	runDir := filepath.Join(dataDir, "tasks", taskID, "main")
+	relativeRunDir := filepath.Join("tasks", taskID, "main")
+	runDir := filepath.Join(dataDir, relativeRunDir)
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -30,15 +46,13 @@ func TestTaskArchiveSkipsSpecialFiles(t *testing.T) {
 	if err := os.WriteFile(evidence, []byte("task evidence"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(runDir, "backpipe"), 0o600); err != nil {
-		t.Skipf("mkfifo: %v", err)
+	t.Chdir(dataDir) // A relative socket path fits macOS sun_path.
+	if err := create(filepath.Join(relativeRunDir, name)); err != nil {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EOPNOTSUPP) {
+			t.Skipf("create %s: %v", name, err)
+		}
+		t.Fatal(err)
 	}
-	ln, err := net.Listen("unix", filepath.Join(runDir, "ctl.sock"))
-	if err != nil {
-		t.Skipf("unix socket: %v", err)
-	}
-	ln.(*net.UnixListener).SetUnlinkOnClose(false)
-	ln.Close()
 
 	stage, err := stageTaskArchiveFiles(dataDir, 1, taskID, 7)
 	if err != nil {
@@ -66,5 +80,8 @@ func TestTaskArchiveSkipsSpecialFiles(t *testing.T) {
 	}
 	if got, err := os.ReadFile(evidence); err != nil || string(got) != "task evidence" {
 		t.Fatalf("restored %s = %q, %v", evidence, got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be absent after restore, got %v", name, err)
 	}
 }

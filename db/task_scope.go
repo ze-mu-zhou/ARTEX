@@ -386,15 +386,16 @@ type CoverageByType struct {
 // auto row under a declared domain or IP root (declaredScopeFilter); Tested = those anchored to at
 // least one fact node in the exploration.
 type Coverage struct {
+	// Coverage ledger (entries, gaps, unexamined, findings_by_class, completeness),
+	// flattened into the same document; nil when the feature is off.
+	*CoverageLedger
+
 	Enabled     bool             `json:"enabled"`     // whether the asset coverage feature is on; when false the other fields are zero
 	ScopeRows   int              `json:"scope_rows"`  // 0 → scope not anchored
 	Denominator int              `json:"denominator"` // number of assets in scope
 	Tested      int              `json:"tested"`      // tested (approximate)
 	Pct         *float64         `json:"pct"`         // coverage; null when the denominator is 0
 	ByType      []CoverageByType `json:"by_type"`     // total/tested per asset type
-	// Coverage ledger (entries, gaps, unexamined, findings_by_class, completeness),
-	// flattened into the same document; nil when the feature is off.
-	*CoverageLedger //nolint:embeddedstructfieldcheck // Preserve the public field order.
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on

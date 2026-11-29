@@ -10,9 +10,27 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+func TestLegacySessionJWT(t *testing.T) {
+	// Issued by the original signer at the synctest epoch with pwd first:
+	// {"pwd":7,"sub":"ARTEX","exp":947289600,"iat":946684800}
+	const token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." +
+		"eyJwd2QiOjcsInN1YiI6IkFSVEVYIiwiZXhwIjo5NDcyODk2MDAsImlhdCI6OTQ2Njg0ODAwfQ." +
+		"dQ_I6gizPL-BUiMkYRZEQNtrZm2X8u_ilTBDNalDJoY"
+	synctest.Test(t, func(t *testing.T) {
+		key := []byte("legacy-session-fixture-signing-key")
+		if !verifyJWT(token, key, 7) || verifyJWT(token, key, 8) {
+			t.Fatal("legacy token must verify only at its matching nonzero password version")
+		}
+		if got := jwtSubject(token, key); got != "ARTEX" {
+			t.Fatalf("legacy subject = %q, want ARTEX", got)
+		}
+	})
+}
 
 // jwtKeyDirs returns fresh key, data and legacy base dirs and points
 // jwtLegacyBaseDir at the latter for the duration of the test. keyDir does not

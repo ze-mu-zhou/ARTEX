@@ -10,6 +10,7 @@ backups
 .env
 config.json
 jwt.key
+secret.key
 *.db
 transcripts
 bench/kv

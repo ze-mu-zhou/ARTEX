@@ -227,15 +227,51 @@ func TestExtractDoesNotTreatFileNamesAsHosts(t *testing.T) {
 	}
 }
 
-// The tests below document what the gate does NOT see. A subprocess path is
-// advisory: the gate detects a declared target and cannot prevent an undeclared
-// connection. Each asserts that no target is extracted, which is the gap. They
-// change only if that decision changes.
+// Opaque subprocess calls are advisory. Recognizing more targets is safe as
+// long as an unrelated pin cannot authorize them or an undisclosed destination.
+func assertNoScopeApproval(t *testing.T, tool string, input any, destination string) {
+	t.Helper()
+	const pinned = "approved.example"
+	g := newGate(t)
+	g.res.set(pinned, "192.0.2.1")
+	g.pin(pinned, 0, "192.0.2.1")
+	raw := mustMarshal(input)
+	targets := ExtractTargets(tool, raw)
+	for _, target := range targets {
+		if target.Host == pinned {
+			t.Fatalf("%s %s fabricated pinned target %v", tool, raw, target)
+		}
+		g.res.set(target.Host, "192.0.2.2")
+	}
+	v := g.check(tool, string(raw))
+	if v.res.Code == "" {
+		for _, target := range targets {
+			if !slices.ContainsFunc(v.reqs, func(r TargetRequest) bool {
+				return r.Host == target.Host && r.Port == target.Port
+			}) {
+				t.Fatalf("%s %s passed %v without requesting approval", tool, raw, target)
+			}
+		}
+	}
+	for _, decision := range g.store.logged {
+		if decision.Status == "allowed" {
+			t.Fatalf("%s %s recorded approval for an unapproved target: %+v", tool, raw, decision)
+		}
+	}
+	// An opaque call may pass without a declared target. When the actual
+	// destination becomes visible, it must still require its own approval.
+	g.res.set(destination, "192.0.2.2")
+	req := g.requests("subsequent explicit destination", g.fetch("https://"+destination))
+	if req.Host != destination || req.Port != 443 {
+		t.Fatalf("approval request = %+v, want %s:443", req, destination)
+	}
+}
 
 func TestBypass_BareHostnameNotExtracted(t *testing.T) {
-	for _, cmd := range []string{"nmap app.example.com", "ping -c1 app.example.com", "curl app.example.com/login", "ssh root@app.example.com", "nc db 5432"} {
-		wantTargets(t, cmd, targetsOf("Bash", command(cmd)))
+	for _, cmd := range []string{"nmap app.example.com", "ping -c1 app.example.com", "curl app.example.com/login", "ssh root@app.example.com"} {
+		assertNoScopeApproval(t, "Bash", command(cmd), "app.example.com")
 	}
+	assertNoScopeApproval(t, "Bash", command("nc db 5432"), "db")
 }
 
 func TestBypass_EncodedCommandHidesTarget(t *testing.T) {
@@ -246,26 +282,26 @@ func TestBypass_EncodedCommandHidesTarget(t *testing.T) {
 		"curl http://$TARGET/login https://${HOST}:8443/",
 		"curl 'http://{app.example.com}/'",
 	} {
-		wantTargets(t, cmd, targetsOf("Bash", command(cmd)))
+		assertNoScopeApproval(t, "Bash", command(cmd), "app.example.com")
 	}
 }
 
 func TestBypass_ScriptFileHidesTarget(t *testing.T) {
 	// The target is in the file, or in a list the tool reads.
 	for _, cmd := range []string{"python3 exploit.py", "bash scan.sh", "nmap -iL targets.txt", "nuclei -l hosts.txt"} {
-		wantTargets(t, cmd, targetsOf("Bash", command(cmd)))
+		assertNoScopeApproval(t, "Bash", command(cmd), "app.example.com")
 	}
 }
 
 func TestBypass_SplitKeystrokesHideTarget(t *testing.T) {
 	// One address typed into an interactive shell in pieces: no call names it.
 	for _, text := range []string{"nc 203.0.", "113.7 44", "44\n"} {
-		wantTargets(t, text, targetsOf("shell_send", map[string]string{"text": text}))
+		assertNoScopeApproval(t, "shell_send", map[string]string{"text": text}, "203.0.113.7")
 	}
 }
 
 func TestBypass_CustomScriptCodeNotScanned(t *testing.T) {
 	// A custom script tool is called with its parameters only; the target is in
 	// the stored code, which the hook never sees.
-	wantTargets(t, "custom script tool", targetsOf("my_script_tool", map[string]any{"path": "/login", "retries": 3}))
+	assertNoScopeApproval(t, "my_script_tool", map[string]any{"path": "/login", "retries": 3}, "app.example.com")
 }

@@ -235,12 +235,8 @@ func (e *Engine) doDNS(id int64, host string) {
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func (e *Engine) doHTTP(ctx context.Context, id int64, rawURL string) {
-	host := hostOf(rawURL)
-	if host == "" {
-		return
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
-	if err != nil {
+	if err != nil || req.URL.Hostname() == "" {
 		return
 	}
 	intercept.ApplyAssessmentUserAgent(req)
@@ -276,14 +272,6 @@ func extractTitle(body []byte) string {
 		return ""
 	}
 	return strings.TrimSpace(html.UnescapeString(string(m[1])))
-}
-
-func hostOf(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return u.Hostname()
 }
 
 func uniq(in []string) []string {

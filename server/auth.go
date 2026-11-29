@@ -181,8 +181,9 @@ func samePath(a, b string) bool {
 // Two changes in the same second get different versions, so a cutoff based on
 // the issued-at second cannot leave the older token valid.
 type sessionClaims struct {
-	Pwd                  int64 `json:"pwd"`
-	jwt.RegisteredClaims       //nolint:embeddedstructfieldcheck // Preserve signed claim ordering.
+	jwt.RegisteredClaims
+
+	Pwd int64 `json:"pwd"`
 }
 
 // signJWT issues a 7-day HS256 token for user ARTEX at password version 0.

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 )
 
 // A child process spawned after startup must not see the startup secrets, while
@@ -72,7 +73,7 @@ func TestNewAppliesSecretScrubOption(t *testing.T) {
 
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
-		t.Skipf("no manager: %v", err)
+		db.SkipPGUnavailable(t, err)
 	}
 	t.Cleanup(func() { m.Close() })
 

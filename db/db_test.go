@@ -70,8 +70,7 @@ func TestCreateDatabaseSQLQuotesName(t *testing.T) {
 	}
 }
 
-// testDSN returns the configured DSN, skipping the test when neither the env var
-// nor a config file supplies one (DSN no longer has a built-in default).
+// testDSN requires the explicitly configured, package-isolated PostgreSQL URL.
 func testDSN(t *testing.T) string {
 	t.Helper()
 	dsn, _, err := DSN()

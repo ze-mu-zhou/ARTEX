@@ -53,7 +53,7 @@ func TestExtractTitle(t *testing.T) {
 	}
 }
 
-func TestHostOf(t *testing.T) {
+func TestDoHTTPRequestURL(t *testing.T) {
 	tests := []struct {
 		rawURL string
 		want   string
@@ -63,6 +63,8 @@ func TestHostOf(t *testing.T) {
 		{"https://[::1]:443/", "::1"},
 		{"https://192.168.1.1/", "192.168.1.1"},
 		{"://bad", ""},
+		{"https://example.test/%zz", ""},
+		{"/relative", ""},
 		{"", ""},
 		{"https://user:pass@host.com/", "host.com"},
 		{"ftp://files.example.com/pub", "files.example.com"},
@@ -70,9 +72,19 @@ func TestHostOf(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.rawURL, func(t *testing.T) {
-			got := hostOf(tt.rawURL)
+			var got string
+			e := &Engine{client: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if tt.want == "" {
+						t.Error("invalid or hostless URL reached transport")
+					}
+					got = req.URL.Hostname()
+					return nil, errors.New("simulated network error")
+				}),
+			}}
+			e.doHTTP(t.Context(), 1, tt.rawURL)
 			if got != tt.want {
-				t.Errorf("hostOf(%q) = %q, want %q", tt.rawURL, got, tt.want)
+				t.Errorf("request host = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -291,21 +303,6 @@ func TestDoDNSNilResolver(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// doHTTP: bad URL (empty host -> early return)
-// ---------------------------------------------------------------------------
-
-func TestDoHTTPBadURL(t *testing.T) {
-	e := &Engine{client: &http.Client{}}
-	e.doHTTP(context.Background(), 1, "://") // must not panic
-}
-
-func TestDoHTTPRequestError(t *testing.T) {
-	e := &Engine{client: &http.Client{}}
-	// A nil context makes NewRequestWithContext return an error.
-	e.doHTTP(nil, 1, "https://example.com") //nolint:staticcheck // intentional nil ctx
-}
-
-// ---------------------------------------------------------------------------
 // doHTTP: integration with httptest (needs PG)
 // ---------------------------------------------------------------------------
 
@@ -377,7 +374,7 @@ func TestDoHTTPClientError(t *testing.T) {
 			}),
 		},
 	}
-	e.doHTTP(context.Background(), 1, "https://unreachable.test")
+	e.doHTTP(t.Context(), 1, "https://unreachable.test")
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

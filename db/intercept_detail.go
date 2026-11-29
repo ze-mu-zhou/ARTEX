@@ -151,7 +151,7 @@ func (d *DB) ResolveInterceptBy(id int64, status, action, reason, decidedBy, app
 		return false, err
 	}
 	r, err := d.ExecContext(context.Background(), `UPDATE intercept_pending SET status=$2, decided_at=NOW(), decided_by=$5,
-		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
+		audit=audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END WHERE id=$1 AND status='pending'`, id, status, patch, action, decidedBy)
 	if err != nil {

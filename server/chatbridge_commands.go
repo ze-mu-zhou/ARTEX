@@ -193,10 +193,13 @@ func (s *Server) bridgeFindings(ctx context.Context, req chatbridge.Request) str
 		return reply
 	}
 	list, err := s.m.PG().ListFindingsFiltered(db.FindingFilter{TaskID: t.ID, Sort: "severity"}, chatBridgeListLimit)
-	secrets := s.bridgeTaskSecrets(t.ID)
 	if err != nil {
 		log.Printf("%s findings of task %s: %v", chatBridgeLogTag(req.Kind), t.ID, err)
 		return "Could not read the findings. Try again."
+	}
+	secrets, err := s.bridgeTaskSecrets(t.ID)
+	if err != nil {
+		return "Read the findings in ARTEX."
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Findings of task #%s", t.ID)
@@ -249,7 +252,11 @@ func (s *Server) bridgeText(ctx context.Context, req chatbridge.Request) string 
 	if mode == "rule" {
 		// The rule handler answers with counts it wrote itself; it is still
 		// filtered like any reply, with the task's credentials masked.
-		return chatbridge.SafeText(ruleReply, s.bridgeTaskSecrets(t.ID), chatBridgeAnswerRunes)
+		secrets, err := s.bridgeTaskSecrets(t.ID)
+		if err != nil {
+			return "Read the reply in ARTEX."
+		}
+		return chatbridge.SafeText(ruleReply, secrets, chatBridgeAnswerRunes)
 	}
 	return "Sent to the main agent of task #" + t.ID + ". Its answer will follow here."
 }
@@ -263,11 +270,8 @@ func (s *Server) bridgeRelayAnswer(req chatbridge.Request, taskID, answer string
 		fmt.Fprintf(&b, "The main agent of task #%s stopped without an answer: %s.", taskID, bridgeTurnEndReason(turnErr))
 	case strings.TrimSpace(answer) == "":
 		fmt.Fprintf(&b, "The main agent of task #%s finished without a text answer.", taskID)
-	case !s.bridgeShareText(s.ctx, req.Kind):
-		// Excerpts are off: say that there is an answer, not what it says.
-		fmt.Fprintf(&b, "The main agent of task #%s answered. Read it in ARTEX.", taskID)
 	default:
-		fmt.Fprintf(&b, "Task #%s, main agent:\n\n%s", taskID, chatbridge.SafeText(answer, s.bridgeTaskSecrets(taskID), chatBridgeAnswerRunes))
+		b.WriteString(bridgeAnswerText(taskID, answer, s.bridgeShareText(s.ctx, req.Kind), s.bridgeTaskSecrets))
 	}
 	if link := s.bridgeTaskLink(taskID); link != "" {
 		b.WriteString("\n\nFull conversation: " + link)
@@ -277,6 +281,15 @@ func (s *Server) bridgeRelayAnswer(req chatbridge.Request, taskID, answer string
 	if err := s.chatBridges.Deliver(ctx, req, b.String()); err != nil && s.ctx.Err() == nil {
 		log.Printf("%s answer of task %s to chat %s not delivered: %v", chatBridgeLogTag(req.Kind), taskID, req.ChatID, err)
 	}
+}
+
+func bridgeAnswerText(taskID, answer string, share bool, readSecrets func(string) ([]string, error)) string {
+	if share {
+		if secrets, err := readSecrets(taskID); err == nil {
+			return fmt.Sprintf("Task #%s, main agent:\n\n%s", taskID, chatbridge.SafeText(answer, secrets, chatBridgeAnswerRunes))
+		}
+	}
+	return fmt.Sprintf("The main agent of task #%s answered. Read it in ARTEX.", taskID)
 }
 
 // bridgeTurnEndReason names why a turn ended without an answer. Only fixed
@@ -297,15 +310,15 @@ func bridgeTurnEndReason(err error) string {
 
 // bridgeTaskSecrets are the stored credentials of a task, masked in what the
 // bridge relays.
-func (s *Server) bridgeTaskSecrets(taskID string) []string {
+func (s *Server) bridgeTaskSecrets(taskID string) ([]string, error) {
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	creds, err := s.m.PG().TaskCredentials(id)
 	if err != nil {
 		log.Printf("[chatbridge] read credentials of task %s to mask them: %v", taskID, err)
-		return nil
+		return nil, err
 	}
 	out := make([]string, 0, len(creds))
 	for _, c := range creds {
@@ -313,7 +326,7 @@ func (s *Server) bridgeTaskSecrets(taskID string) []string {
 			out = append(out, c.Password)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // bridgeTaskLink and bridgeFindingLink point at the web UI through the
@@ -347,7 +360,11 @@ func (s *Server) bridgeTaskTitle(t *Task, share bool) string {
 			title = t.Goal
 		}
 	}
-	title = chatbridge.SafeText(oneLine(title), s.bridgeTaskSecrets(t.ID), chatBridgeTitleRunes)
+	secrets, err := s.bridgeTaskSecrets(t.ID)
+	if err != nil {
+		return "(title unavailable)"
+	}
+	title = chatbridge.SafeText(oneLine(title), secrets, chatBridgeTitleRunes)
 	if title == "" {
 		return "(unnamed)"
 	}

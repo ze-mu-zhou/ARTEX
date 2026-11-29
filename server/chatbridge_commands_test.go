@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -192,6 +193,16 @@ func setBridgeShareText(t *testing.T, s *Server, on bool) {
 	}
 }
 
+func TestBridgeAnswerTextOnCredentialError(t *testing.T) {
+	readSecrets := func(string) ([]string, error) {
+		return []string{"partial"}, errors.New("credential decryption failed")
+	}
+	got := bridgeAnswerText("42", "partial OUTBOUND-BODY-SENTINEL", true, readSecrets)
+	if got != "The main agent of task #42 answered. Read it in ARTEX." {
+		t.Fatalf("outbound text after credential error = %q", got)
+	}
+}
+
 func TestChatBridgeRelayAnswer(t *testing.T) {
 	s, task, fake := bridgeCommandServer(t)
 	// The relay runs on the service context; give it a live one.
@@ -227,6 +238,16 @@ func TestChatBridgeRelayAnswer(t *testing.T) {
 		if strings.Contains(msg, leak) {
 			t.Fatalf("relay leaked %q: %q", leak, msg)
 		}
+	}
+
+	// A damaged ciphertext must suppress the entire answer, even with sharing on.
+	if _, err := s.m.PG().Exec("UPDATE task_credentials SET password='enc:v1:invalid!' WHERE task_id=$1", tid); err != nil {
+		t.Fatal(err)
+	}
+	fake.sent = nil
+	s.bridgeRelayAnswer(req, task.ID, "unfiltered-answer-sentinel", nil)
+	if got := fake.sent["100"]; len(got) != 1 || !strings.Contains(got[0], "answered. Read it in ARTEX") || strings.Contains(got[0], "unfiltered-answer-sentinel") {
+		t.Fatalf("relay with unreadable credentials = %q", got)
 	}
 
 	// A turn that ended without an answer gets a fixed reason, not the error.

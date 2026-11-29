@@ -114,29 +114,60 @@ func coordinateWithSchemaMigration(tx *sql.Tx) error {
 // file (config.json). There is no built-in default — it errors if no source
 // is configured.
 func DSN() (dsn, source string, err error) {
+	if isolatedTestMode {
+		dsn := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
+		if dsn == "" {
+			return "", "", errors.New("set ARTEX_PG_DSN to run PostgreSQL tests")
+		}
+		return dsn, "environment variable ARTEX_PG_DSN", nil
+	}
 	return config.PostgresDSN()
 }
 
-// SuffixTestDatabase rewrites the ARTEX_PG_DSN environment variable so its
-// database name carries the given suffix (artex -> artex_agent). Called from
-// package TestMain functions so every go test package runs against its own
-// database: parallel package processes then cannot contend on the same tables
-// (the under-load deadlock family, #80). No-op when ARTEX_PG_DSN is unset —
-// config-file and production paths are untouched. Open creates the suffixed
-// database automatically (ensureDatabase).
+// Set by package TestMain before it starts any tests.
+var isolatedTestMode bool
+
+// SuffixTestDatabase selects a per-package database for PostgreSQL tests.
+// An absent explicit DSN disables DB tests, including config-file fallback.
 func SuffixTestDatabase(suffix string) {
+	isolatedTestMode = true
 	v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
 	if v == "" {
 		return
 	}
-	u, err := url.Parse(v)
-	if err != nil || u.Path == "" || u.Path == "/" {
-		return
+	dsn, err := isolatedDatabaseURL(v, suffix)
+	if err != nil {
+		panic(err)
 	}
-	u.Path = "/" + strings.TrimPrefix(u.Path, "/") + "_" + suffix
-	if err := os.Setenv("ARTEX_PG_DSN", u.String()); err != nil {
+	if err := os.Setenv("ARTEX_PG_DSN", dsn); err != nil {
 		panic("could not configure isolated test database")
 	}
+}
+
+func isolatedDatabaseURL(dsn, suffix string) (string, error) {
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Opaque != "" {
+		return "", errors.New("ARTEX_PG_DSN for tests must be a PostgreSQL URL")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", errors.New("invalid ARTEX_PG_DSN query for tests")
+	}
+	// pgx lets query parameters override the URL path. Canonicalize the
+	// database into the path so maintenance connections can replace it too.
+	name := strings.TrimLeft(u.Path, "/")
+	for _, key := range []string{"database", "dbname"} {
+		if q.Has(key) {
+			name = q.Get(key)
+			q.Del(key)
+		}
+	}
+	if name == "" || suffix == "" || len(name+"_"+suffix) > 63 {
+		return "", errors.New("test database requires a name and suffix fitting the PostgreSQL identifier limit")
+	}
+	u.Path = "/" + name + "_" + suffix
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency

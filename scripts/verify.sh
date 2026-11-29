@@ -170,13 +170,14 @@ if [ "$GO_ONLY" -eq 0 ] && [ "$WEB_ONLY" -eq 0 ]; then
       install.sh update.sh start.sh scripts/backup.sh scripts/verify.sh \
       reset-password.sh scripts/extract-changelog-section.sh \
       scripts/test-extract-changelog-section.sh .github/scripts/bot.sh \
-      scripts/test-bot-context.sh
+      scripts/test-bot-context.sh scripts/test-docker-playwright.sh
   else
     printf 'note: shellcheck is not installed; skipping the shellcheck step\n'
   fi
   run_step "posture check" python3 scripts/posture_check_test.py
   run_step "benchmark tests" python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -v
   run_step "changelog section tests" bash scripts/test-extract-changelog-section.sh
+  run_step "Docker browser install retries" sh scripts/test-docker-playwright.sh
   run_step "bot context tests" bash scripts/test-bot-context.sh
 fi
 

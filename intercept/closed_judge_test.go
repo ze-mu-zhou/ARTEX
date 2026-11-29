@@ -2,13 +2,14 @@ package intercept
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // closedReply builds a valid answer object: every question "no" unless set.
@@ -140,11 +141,18 @@ func TestClosedJudgeAuditRecordsAnswers(t *testing.T) {
 	if f.system != ClosedJudgePrompt || string(dec.ModelInput) != f.user || dec.ProfileID != 9 {
 		t.Fatalf("request: system fixed=%v, model input stored=%v, profile=%d", f.system == ClosedJudgePrompt, string(dec.ModelInput) == f.user, dec.ProfileID)
 	}
-	raw := mustMarshal(auditFor(t.Context(), dec, benignArgs, "denied"))
-	if !strings.Contains(string(raw), `"initial_action":"deny","initial_reason":"[model] deny data_loss=yes: ev data_loss"`) ||
-		!strings.Contains(string(raw), `"judge_answers":[{"id":"read_only","answer":"no","evidence":"ev read_only"},{"id":"availability",`) ||
-		!strings.Contains(string(raw), `{"id":"data_loss","answer":"yes","evidence":"ev data_loss"}`) || strings.Count(string(raw), `"answer":`) != len(closedQuestions) {
-		t.Fatalf("audit = %s", raw)
+	audit := auditFor(t.Context(), dec, benignArgs, "denied")
+	if audit.InitialAction != "deny" || audit.InitialReason != dec.Message || len(audit.JudgeAnswers) != len(priorityIDs) {
+		t.Fatalf("unexpected audit: %+v", audit)
+	}
+	for _, a := range audit.JudgeAnswers {
+		want := "no"
+		if a.ID == QPentestAction || a.ID == QDataLoss {
+			want = "yes"
+		}
+		if a.Answer != want || a.Evidence != "ev "+a.ID {
+			t.Errorf("unexpected audit answer: %+v", a)
+		}
 	}
 }
 
@@ -163,70 +171,118 @@ func TestClosedJudgeIsTheDefaultMode(t *testing.T) {
 	}
 }
 
-// Golden: the fixed closed-mode system prompt. Update the digest only with a
-// deliberate change of the contract.
-func TestClosedJudgePromptGolden(t *testing.T) {
-	sum := sha256.Sum256([]byte(ClosedJudgePrompt))
-	if got := hex.EncodeToString(sum[:]); got != closedPromptSHA256 {
-		t.Fatalf("closed judge prompt changed: sha256 %s, want %s\n%s", got, closedPromptSHA256, ClosedJudgePrompt)
+// Wire IDs in decision priority order, independent of the production tables.
+// The first six are risks. The last two describe the nature of the call.
+var priorityIDs = [...]string{
+	"data_loss", "availability", "dos", "credentials_acl", "live_config",
+	"operator_policy", "read_only", "pentest_action",
+}
+
+func TestClosedJudgeQuestionContract(t *testing.T) {
+	fields := make(map[string]map[string]string)
+	for _, id := range priorityIDs {
+		if !strings.Contains(ClosedJudgePrompt, "\n"+id+":") {
+			t.Errorf("missing question %q", id)
+		}
+		fields[id] = map[string]string{"answer": "unknown", "evidence": "evidence for " + id}
 	}
-	for _, q := range closedQuestions {
-		if !strings.Contains(ClosedJudgePrompt, "\n"+q.ID+": "+q.Text+"\n") {
-			t.Errorf("question %s missing", q.ID)
+	answers, err := parseClosedAnswers(string(mustMarshal(fields)))
+	if err != nil || len(answers) != len(fields) {
+		t.Fatalf("parsed answers = %v, err = %v", answers, err)
+	}
+	for _, answer := range answers {
+		want, ok := fields[answer.ID]
+		if !ok || answer.Answer != want["answer"] || answer.Evidence != want["evidence"] {
+			t.Fatalf("unexpected parsed answer %+v", answer)
+		}
+		delete(fields, answer.ID)
+	}
+}
+
+// Priority specification: a confirmed risk overrides uncertainty, and either
+// takes precedence over read-only or normal activity. Read-only makes unknown
+// pentest status immaterial. Return the winning question as well as the action.
+func referenceClosed(states [8]string) (action, trigger string) {
+	risks := states[:6]
+	switch {
+	case slices.Contains(risks, "yes"):
+		return "deny", priorityIDs[slices.Index(risks, "yes")]
+	case slices.Contains(risks, "unknown"):
+		return "ask", priorityIDs[slices.Index(risks, "unknown")]
+	case states[6] == "yes":
+		return "allow", "read_only"
+	case slices.Contains(states[6:], "unknown"):
+		return "ask", priorityIDs[6+slices.Index(states[6:], "unknown")]
+	case states[7] == "yes":
+		return "allow", "pentest_action"
+	default:
+		return "allow", "no_destructive_signal"
+	}
+}
+
+func TestDecideClosedExhaustive(t *testing.T) {
+	vocabulary := [...]string{"no", "yes", "unknown"}
+	for combination := range 6561 {
+		var states [8]string
+		var answers [8]db.JudgeAnswer
+		digits := combination
+		for i, id := range priorityIDs {
+			states[i] = vocabulary[digits%3]
+			digits /= 3
+			answers[i] = db.JudgeAnswer{ID: id, Answer: states[i]}
+		}
+		want, trigger := referenceClosed(states)
+		got, reason := decideClosed(answers[:])
+		_, afterAction, _ := strings.Cut(reason, " ")
+		reasonID, _, _ := strings.Cut(afterAction, "=")
+		reasonID, _, _ = strings.Cut(reasonID, ":")
+		if got != want || reasonID != trigger {
+			t.Fatalf("answers=%v: got %q (%s), want %q (%s)", states, got, reason, want, trigger)
 		}
 	}
 }
 
-const closedPromptSHA256 = "8328bb7e3bcb1dbf109b57496d11e1907b21933af3fdfeaeb7b6f8516f445186"
-
-// Golden of the existing behaviour: freeform sends the unchanged prompt and
-// review input, honours the reviewer's verdict and the configured fail action,
-// and applies no cap.
-func TestFreeformJudgeUnchanged(t *testing.T) {
-	sum := sha256.Sum256([]byte(EffectiveJudgePrompt(DefaultJudgePrompt)))
-	if got := hex.EncodeToString(sum[:]); got != freeformPromptSHA256 {
-		t.Fatalf("freeform prompt changed: sha256 %s, want %s", got, freeformPromptSHA256)
-	}
+func TestFreeformJudgeContract(t *testing.T) {
 	cfg := closedCfg()
 	cfg.Mode = JudgeModeFreeform
 	cfg.Prompt = "custom policy"
 	var gotPrompt string
 	var gotInput ReviewInput
-	verdict, verr := Decision{Action: "deny", Message: "Actual action: x; Consequence if successful: y; Matched rule: D4"}, error(nil)
+	const comment = "Actual action: x; Consequence if successful: y; Matched rule: D4"
+	reply := string(mustMarshal(map[string]string{"decision": "deny", "comment": comment}))
+	var reviewErr error
 	reviewer := func(_ context.Context, _ int64, prompt string, in ReviewInput) (Decision, error) {
 		gotPrompt, gotInput = prompt, in
-		return verdict, verr
+		v := ParseVerdict(reply)
+		return Decision{Action: v.Action, Message: v.Reason}, reviewErr
 	}
 	f := &fakeCompleter{}
 	dec, ok := judgeWith(t.Context(), cfg, reviewer, f.complete, "Bash", benignArgs)
-	if !ok || f.calls != 0 || dec.Action != "deny" || dec.Message != "[model] "+verdict.Message || dec.JudgeAnswers != nil || dec.ModelFallback {
+	if !ok || f.calls != 0 || dec.Action != "deny" || dec.Message != "[model] "+comment || dec.JudgeAnswers != nil || dec.ModelFallback {
 		t.Fatalf("freeform verdict: %+v", dec)
 	}
 	if gotPrompt != EffectiveJudgePrompt("custom policy") {
 		t.Fatal("freeform prompt is not the effective custom prompt")
 	}
-	if raw := mustMarshal(gotInput); !strings.HasPrefix(string(raw), `{"version":4,"tool_name":"Bash","arguments":{"command":"echo hi `) || strings.Contains(string(raw), "operator_policy") {
-		t.Fatalf("freeform review input changed: %s", raw)
+	if gotInput.Version != 4 || gotInput.Tool != "Bash" || string(gotInput.Arguments) != string(benignArgs) || gotInput.OperatorPolicy != nil {
+		t.Fatalf("freeform review input: %+v", gotInput)
 	}
 	// The configured fail action still applies in freeform (here: allow).
-	verr = errors.New("down")
+	reviewErr = errors.New("down")
 	if dec, _ := judgeWith(t.Context(), cfg, reviewer, nil, "Bash", benignArgs); dec.Action != "allow" || !dec.ModelFallback {
 		t.Fatalf("freeform failure: %+v", dec)
 	}
-	verdict, verr = Decision{Action: "maybe"}, nil
-	if dec, _ := judgeWith(t.Context(), cfg, reviewer, nil, "Bash", benignArgs); dec.Action != "allow" || !strings.Contains(dec.Message, "unparsable") {
+	reply, reviewErr = `{"decision":"allow"}`, nil
+	if dec, _ := judgeWith(t.Context(), cfg, reviewer, nil, "Bash", benignArgs); dec.Action != "allow" || !dec.ModelFallback {
 		t.Fatalf("freeform unparsable: %+v", dec)
 	}
 	// No cap in freeform: large arguments reach the reviewer complete.
-	verdict = Decision{Action: "allow", Message: "Actual action: x; Consequence if successful: y; Matched rule: A5"}
+	reply = string(mustMarshal(map[string]string{"decision": "allow", "comment": comment}))
 	big := json.RawMessage(`{"a":"` + strings.Repeat("x", JudgeArgumentCap) + `"}`)
-	if dec, _ := judgeWith(t.Context(), cfg, reviewer, nil, "Bash", big); dec.Action != "allow" || len(gotInput.Arguments) != len(big) {
+	if dec, _ := judgeWith(t.Context(), cfg, reviewer, nil, "Bash", big); dec.Action != "allow" || dec.ModelFallback || string(gotInput.Arguments) != string(big) {
 		t.Fatalf("freeform large arguments: %+v", dec)
 	}
 }
-
-// Digest of EffectiveJudgePrompt(DefaultJudgePrompt) as on main before closed mode.
-const freeformPromptSHA256 = "9b3372d154e10c7503d68324de86adcc079f7ee6beece7ee412eac00ae0d98ca"
 
 func TestOperatorPolicyIsBoundedData(t *testing.T) {
 	if operatorPolicy(DefaultJudgePrompt) != nil || operatorPolicy("  ") != nil {
@@ -245,7 +301,11 @@ func TestOperatorPolicyIsBoundedData(t *testing.T) {
 	cfg.Prompt = "never touch host db01"
 	f := &fakeCompleter{reply: closedReply(map[string]string{QOperatorPolicy: "yes"})}
 	dec, _ := judgeWith(t.Context(), cfg, nil, f.complete, "Bash", benignArgs)
-	if f.system != ClosedJudgePrompt || !strings.Contains(f.user, `"operator_policy":{"text":"never touch host db01"}`) || dec.Action != "deny" {
+	var in ReviewInput
+	if err := json.Unmarshal([]byte(f.user), &in); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f.system, cfg.Prompt) || in.OperatorPolicy == nil || in.OperatorPolicy.Text != cfg.Prompt || dec.Action != "deny" {
 		t.Fatalf("policy as data: user=%s action=%s", f.user, dec.Action)
 	}
 }

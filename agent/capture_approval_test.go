@@ -18,30 +18,13 @@ import (
 // Exercise the actual SDK event -> hook -> execution -> result path. No real
 // model or command is used; the probe tool only returns a fixed string.
 func TestCaptureApprovalLifecycle(t *testing.T) {
-	// Known failure with a freshly seeded database (BaaRai/ARTEX#9). Repro:
-	//   ARTEX_PG_DSN=postgres://artex:testpass@localhost:5432/artextest_agent \
-	//     go test ./agent -run TestCaptureApprovalLifecycle -count=1 -v
-	// The checks after ListTaskIntercepts / GetInterceptDetail and the
-	// "unexpected review" t.Fatalf below fail before any other test has seeded
-	// intercept state. Keep this skipped until the fresh-DB setup is fixed;
-	// do not simply delete the skip.
-	t.Skip("known failure with a fresh database; repro and failing assertion documented above; BaaRai/ARTEX#9")
-	dsn, _, err := db.DSN()
-	if err != nil {
-		db.SkipPGUnavailable(t, err)
-	}
-	d, err := db.Open(dsn)
-	if err != nil {
+	d := isolatedAgentDB(t)
+	// A matching rule would bypass the reviewer. Start with only the judge
+	// active in this fixture, independent of the current built-in rules.
+	if _, err := d.Exec(`UPDATE intercept_rules SET enabled=false`); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
 	ic := intercept.New(d)
-	priorTools, err := ic.GetEnabledTools()
-	if err != nil {
-		t.Fatal(err)
-	}
-	priorConfig := ic.GetJudgeConfig()
-	t.Cleanup(func() { _ = ic.SetEnabledTools(priorTools); _ = ic.SetJudgeConfig(priorConfig) })
 	if err := ic.SetEnabledTools([]string{"ApprovalAuditProbe"}); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +49,6 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 			})
 			g := guard.NewWithInterceptor(ic)
 			taskID := "approval-lifecycle-" + tc.name
-			t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, taskID) })
 			ctx := intercept.WithTaskContext(t.Context(), taskID, "test-agent", func(a db.Activity) {
 				if a.Kind != "intercept_request" || !tc.manual {
 					return

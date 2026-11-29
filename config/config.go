@@ -311,12 +311,22 @@ func Redact(dsn string) string {
 		if u.Opaque != "" {
 			return u.Scheme + ":[redacted]"
 		}
+		// A raw delimiter in a password can make a malformed DSN parse as a
+		// valid host:port plus a path, query or fragment (e.g. u:12#pw@db).
+		// The parsed userinfo alone cannot safely redact that ambiguity.
+		_, rest, _ := strings.Cut(dsn, "://")
+		if end := strings.IndexAny(rest, "/?#"); end >= 0 && strings.Contains(rest[:end], ":") && strings.Contains(rest[end:], "@") {
+			return u.Scheme + "://[redacted]"
+		}
 		if u.User != nil {
 			if _, hasPw := u.User.Password(); hasPw {
 				u.User = url.UserPassword(u.User.Username(), "****")
 			}
 		}
-		q := u.Query()
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return u.Scheme + "://[redacted]"
+		}
 		if q.Has("password") {
 			q.Set("password", "****")
 			u.RawQuery = q.Encode()

@@ -235,9 +235,8 @@ RUN set -eux; \
 # (same license as ARTEX; standalone CLI dependency, not linked code). Own venv to
 # isolate it from the image python, installed from a fully hashed lock
 # (requirements-bbot.lock, 68 packages, generated for CPython 3.12). Module
-# dependencies are preinstalled (--install-all-deps) so scans never need pip at
-# runtime, which would fail under a program's egress allowlist. The lock pins the
-# base install; bbot's module extras are still resolved by --install-all-deps.
+# extras are outside the base lock. The offline version check is required;
+# the module dry run only warms caches when dependencies are available.
 ARG BBOT_VERSION=3.0.2
 COPY requirements-bbot.lock /tmp/requirements-bbot.lock
 # arm64: bbot's Chrome and retirejs's Node are x86-64; use native builds.
@@ -265,7 +264,7 @@ RUN set -eux; \
       mkdir -p /root/.config/bbot; \
       printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
     fi; \
-    bbot -y --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,retirejs >/dev/null 2>&1 || true
+    bbot -y --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,retirejs >/dev/null 2>&1 || echo "bbot optional module dry run failed" >&2
 
 
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
@@ -288,10 +287,16 @@ ARG PLAYWRIGHT_VERSION=1.64.1
 RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
     && playwright-cli --help
 RUN set -eux; \
-    for i in 1 2 3; do playwright install --with-deps chromium && break || sleep 5; done; \
+    retry_install() { \
+      for attempt in 1 2 3; do \
+        "$@" && return 0; \
+        [ "$attempt" -lt 3 ] || return 1; \
+        sleep 5; \
+      done; \
+    }; \
+    retry_install playwright install --with-deps chromium; \
+    retry_install "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install chromium; \
     rm -rf /var/lib/apt/lists/*
-RUN set -eux; \
-    for i in 1 2 3; do "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install chromium && break || sleep 5; done
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.

@@ -119,14 +119,12 @@ func terminalSummary(ctx context.Context, term *harness.Terminal, tr *runTrace, 
 		if !ok {
 			short = "cancellation reason unavailable"
 		}
-		var stage string
-		switch reason { //nolint:exhaustive // Only the abort reasons identify a more specific stage.
-		case harness.ReasonAbortedStreaming:
+		stage := "mid-execution"
+		if reason == harness.ReasonAbortedStreaming {
 			stage = "the model output stage"
-		case harness.ReasonAbortedTools:
+		}
+		if reason == harness.ReasonAbortedTools {
 			stage = "the tool execution stage"
-		default:
-			stage = "mid-execution"
 		}
 		if code == "operator_handoff" {
 			return "(paused for operator input: " + short + "; waiting for operator reply)"

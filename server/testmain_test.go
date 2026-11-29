@@ -65,9 +65,7 @@ func runTests(m *testing.M) int {
 	return m.Run()
 }
 
-// skipWithoutDSN skips the test when neither ARTEX_PG_DSN nor a config file
-// supplies a database, so fixtures that t.Fatal on a NewManager error skip
-// instead of failing. A configured database that cannot be reached still fails.
+// skipWithoutDSN skips DB fixtures when no explicit test DSN is configured.
 func skipWithoutDSN(t *testing.T) {
 	t.Helper()
 	if _, _, err := db.DSN(); err != nil {

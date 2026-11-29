@@ -301,3 +301,88 @@ func TestTaskArchiveExtractionRefusesSymlinkOutsideDestination(t *testing.T) {
 		t.Fatalf("unexpected file outside extraction directory: %v", err)
 	}
 }
+
+func TestTaskArchiveLimitBoundaries(t *testing.T) {
+	const body = "hot data"
+	snapshot := &pgdb.TaskArchiveSnapshot{TaskID: 42}
+	manifest, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// files/, files/tasks/, files/tasks/42/, the hot file, and manifest.json.
+	maxBytes := int64(len(manifest) + 1 + len(body)) // Encoder adds a newline.
+	for _, tc := range []struct {
+		name    string
+		limits  archiveLimits
+		wantErr bool
+	}{
+		{"at both limits", archiveLimits{5, maxBytes}, false},
+		{"one extra entry", archiveLimits{4, maxBytes}, true},
+		{"one extra byte", archiveLimits{5, maxBytes - 1}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			hot := filepath.Join(dir, "tasks", "42", "data")
+			if err := os.MkdirAll(filepath.Dir(hot), archiveDirMode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(hot, []byte(body), archiveFileMode); err != nil {
+				t.Fatal(err)
+			}
+			stage, err := stageTaskArchiveFiles(dir, 1, "42", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := taskArchivePath(dir, 1, "42")
+			_, _, sum, err := tc.limits.writePackage(path, stage.payload, snapshot)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("oversized package was accepted")
+				}
+				for _, name := range []string{path, path + ".partial"} {
+					if _, err := os.Stat(name); !os.IsNotExist(err) {
+						t.Fatalf("failed archive left %s: %v", name, err)
+					}
+				}
+				if err := stage.rollback(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				dest := filepath.Join(dir, "extracted")
+				if err := tc.limits.extractPackage(path, sum, dest); err != nil {
+					t.Fatal(err)
+				}
+				hot = filepath.Join(dest, "files", "tasks", "42", "data")
+			}
+			if got, err := os.ReadFile(hot); err != nil || string(got) != body {
+				t.Fatalf("task data = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestArchiveJournalAtomicReplacement(t *testing.T) {
+	dir := t.TempDir()
+	const name = "journal.json"
+	if err := writeArchiveJournal(dir, name, "first"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if err := writeArchiveJournal(dir, name, "second"); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := json.NewDecoder(old).Decode(&got); err != nil || got != "first" {
+		t.Fatalf("old journal changed during replacement: %q, %v", got, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(raw) != `"second"` {
+		t.Fatalf("published journal = %q, %v", raw, err)
+	}
+}

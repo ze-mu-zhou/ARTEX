@@ -1,50 +1,51 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 )
 
 func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
-	// #78: t.TempDir() cleanup raced with background writers that outlive
-	// m.Close (TempDir RemoveAll: directory not empty, under CI load). Use a
-	// manual dir with a tolerated cleanup, and close the manager via t.Cleanup
-	// registered FIRST so it runs LAST (LIFO): the DeleteTask cleanups below
-	// then execute while the database is still open instead of racing a closed
-	// one ("sql: database is closed" teardown noise).
-	dir, err := os.MkdirTemp("", "inherited-activity-*") //nolint:usetesting // Late background writes require best-effort cleanup.
+	dsn, _, err := db.DSN()
 	if err != nil {
-		t.Fatal(err)
-	}
-	m, err := NewManager(dir, "")
-	if err != nil {
-		_ = os.RemoveAll(dir)
 		db.SkipPGUnavailable(t, err)
 	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	// Only the task registry and store are needed. Full manager/server startup
+	// would launch enrichment workers and resume persisted task runtimes.
+	m := &Manager{dir: t.TempDir(), pg: pg, tasks: make(map[string]*Task)}
 	t.Cleanup(func() {
-		_ = m.Close()
-		_ = os.RemoveAll(dir) // tolerated: a late background writer may still hold it
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
 	})
 
 	source, err := m.CreateTaskWithOptions("detail source", "source goal", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if _, err := m.DeleteTask(source.ID, DeleteTaskOptions{}); err != nil {
+			t.Error(err)
+		}
+	})
 	sourceID := mustTaskID(t, source.ID)
 	current, err := m.CreateTaskWithOptions("detail current", "current goal", db.TaskCreateOptions{SourceTaskIDs: []int64{sourceID}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = m.DeleteTask(current.ID, DeleteTaskOptions{})
-		_, _ = m.DeleteTask(source.ID, DeleteTaskOptions{})
+		if _, err := m.DeleteTask(current.ID, DeleteTaskOptions{}); err != nil {
+			t.Error(err)
+		}
 	})
 
 	plannerStep, err := source.Store.AppendActivity(db.Activity{
@@ -67,9 +68,8 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
-	defer stopTestServer(t, s, cancel)
+	s := &Server{m: m, jwtKey: []byte("inheritance-test-signing-key")}
+	handler := s.Handler()
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/exploration/activity/%d?task=%s", stepID, current.ID), http.NoBody)
 		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
+		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("activity detail %d: status=%d body=%s", stepID, rec.Code, rec.Body.String())
 		}

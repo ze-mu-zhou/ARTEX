@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,25 +23,43 @@ func TestRSILessonsMode(t *testing.T) {
 	}
 }
 
+// A private company scopes both lesson visibility and deduplication to this fixture.
+func lessonTestTask(t *testing.T, m *Manager) (*Task, int64) {
+	t.Helper()
+	company, _, err := m.pg.Companies().CreateCompanyWithScope("lessons-"+rand.Text(), "", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := m.pg.Exec("DELETE FROM rsi_lessons WHERE company_id=$1", company); err != nil {
+			t.Error(err)
+		}
+		if err := m.pg.Companies().DeleteCompany(company); err != nil {
+			t.Error(err)
+		}
+	})
+	task, err := m.CreateTaskWithOptions("lessons", "goal", db.TaskCreateOptions{CompanyIDs: []int64{company}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = m.pg.DeleteFindingsByTask(id)
+		_ = m.pg.DeleteTask(id)
+	})
+	return task, id
+}
+
 func TestTaskLessonsExtractionAndIdempotency(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
-	if _, err := m.pg.Exec(`DELETE FROM rsi_lessons`); err != nil {
-		t.Fatal(err)
-	}
-	task, err := m.CreateTask("lessons", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-	defer func() {
-		_, _ = m.pg.DeleteFindingsByTask(taskID)
-		_ = m.pg.DeleteTask(taskID)
-	}()
-	defer func() { _, _ = m.pg.Exec(`DELETE FROM rsi_lessons`) }()
+	t.Cleanup(func() { m.Close() })
+	task, taskID := lessonTestTask(t, m)
 
 	if _, err := m.pg.Exec(`
 INSERT INTO findings(task_id,vulnclass,name,summary,severity,status) VALUES
@@ -131,20 +150,8 @@ func TestTerminalStatusExtractsLessons(t *testing.T) {
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer m.Close()
-	if _, err := m.pg.Exec(`DELETE FROM rsi_lessons`); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _, _ = m.pg.Exec(`DELETE FROM rsi_lessons`) }()
-	task, err := m.CreateTask("auto lessons", "goal", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-	defer func() {
-		_, _ = m.pg.DeleteFindingsByTask(taskID)
-		_ = m.pg.DeleteTask(taskID)
-	}()
+	t.Cleanup(func() { m.Close() })
+	task, taskID := lessonTestTask(t, m)
 	if _, err := m.pg.Exec(`
 INSERT INTO findings(task_id,vulnclass,name,summary,severity,status)
 VALUES ($1,'xss','Reflected XSS','reflected in search','high','confirmed')`, taskID); err != nil {

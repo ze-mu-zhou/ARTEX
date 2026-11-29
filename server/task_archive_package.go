@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/tar"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +29,24 @@ const (
 	maxArchiveFiles = 1_000_000
 	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
+
+// Each write or restore consumes its own copy of the budget, one tar header
+// at a time. Directories count as entries and the manifest is a regular file.
+type archiveLimits struct {
+	entries int
+	bytes   int64
+}
+
+var taskArchiveLimits = archiveLimits{entries: maxArchiveFiles, bytes: maxArchiveBytes}
+
+func consumeArchiveEntry(limits *archiveLimits, size int64) error {
+	if limits.entries <= 0 || size < 0 || size > limits.bytes {
+		return errors.New("task archive exceeds safety limits")
+	}
+	limits.entries--
+	limits.bytes -= size
+	return nil
+}
 
 type archiveFileMove struct {
 	Source   string `json:"source"`
@@ -74,17 +93,19 @@ func writeArchiveJournal(dir, name string, value any) error {
 		return err
 	}
 	defer closeQuietly(root, "archive directory")
-	file, err := root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, archiveFileMode)
+	tmp := ".journal-" + rand.Text()
+	file, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(raw); err != nil {
-		return errors.Join(err, file.Close())
+	_, writeErr := file.Write(raw)
+	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
+		return errors.Join(err, root.Remove(tmp))
 	}
-	if err := file.Sync(); err != nil {
-		return errors.Join(err, file.Close())
+	if err := root.Rename(tmp, name); err != nil {
+		return errors.Join(err, root.Remove(tmp))
 	}
-	return file.Close()
+	return syncDir(dir)
 }
 
 func taskArchiveRoot(dataDir string) string {
@@ -577,6 +598,10 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 }
 
 func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
+	return taskArchiveLimits.writePackage(path, payloadDir, snapshot)
+}
+
+func (limits archiveLimits) writePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
 	}
@@ -667,6 +692,9 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		if err != nil {
 			return err
 		}
+		if err := consumeArchiveEntry(&limits, header.Size); err != nil {
+			return err
+		}
 		header.Name = filepath.ToSlash(relative)
 		if err := tarWriter.WriteHeader(header); err != nil {
 			return err
@@ -716,6 +744,10 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 }
 
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {
+	return taskArchiveLimits.extractPackage(path, expectedSHA, destination)
+}
+
+func (limits archiveLimits) extractPackage(path, expectedSHA, destination string) error {
 	file, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return err
@@ -747,8 +779,6 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 		return err
 	}
 	defer closeQuietly(root, "archive directory")
-	var entries int
-	var total int64
 	for {
 		header, err := tarReader.Next()
 		if errors.Is(err, io.EOF) {
@@ -757,11 +787,9 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 		if err != nil {
 			return err
 		}
-		entries++
-		if entries > maxArchiveFiles || header.Size < 0 || header.Size > maxArchiveBytes-total {
-			return errors.New("task archive exceeds extraction safety limits")
+		if err := consumeArchiveEntry(&limits, header.Size); err != nil {
+			return err
 		}
-		total += header.Size
 		clean := filepath.Clean(filepath.FromSlash(header.Name))
 		if clean == "." || !filepath.IsLocal(clean) {
 			return fmt.Errorf("unsafe task archive path %q", header.Name)

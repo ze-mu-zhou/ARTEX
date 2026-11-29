@@ -1,12 +1,11 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 
@@ -15,36 +14,30 @@ import (
 
 func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
 	t.Helper()
-	result, err := tool.Call(context.Background(), json.RawMessage(input), nil)
-	if err != nil {
-		t.Fatalf("tool call: %v", err)
-	}
 	var out any
-	if err := json.Unmarshal([]byte(result.Flatten()), &out); err != nil {
-		t.Fatalf("decode tool result: %v; raw=%s", err, result.Flatten())
-	}
+	decodeReadResult(t, tool, input, &out)
 	return out
 }
 
+func decodeReadResult(t *testing.T, tool actool.CoreTool, input string, out any) {
+	t.Helper()
+	result, err := tool.Call(t.Context(), json.RawMessage(input), nil)
+	if err != nil {
+		t.Fatalf("tool call: %v", err)
+	}
+	if err := json.Unmarshal([]byte(result.Flatten()), out); err != nil {
+		t.Fatalf("decode tool result: %v; raw=%s", err, result.Flatten())
+	}
+}
+
 func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
-	// Known failure with a freshly seeded database (BaaRai/ARTEX#9). Repro:
-	//   ARTEX_PG_DSN=postgres://artex:testpass@localhost:5432/artextest_agent \
-	//     go test ./agent -run TestGraphOverviewExpandsAssociatedCompanyScope -count=1 -v
-	// On a fresh DB the company-scope expansion in graphOverviewData is not
-	// visible to the task: the t.Fatalf checks after QueryByTask and
-	// graphOverviewData (company asset linkage, company_scope rows and
-	// company_keywords) fail. Keep the skip until seeding is ordered correctly;
-	// do not delete it.
-	t.Skip("known failure with a fresh database; repro and failing assertions documented above; BaaRai/ARTEX#9")
-	d := testDB(t)
-	defer d.Close()
+	d := isolatedAgentDB(t)
 
 	companies := d.Companies()
-	companyID, _, err := companies.UpsertCompany(fmt.Sprintf("overview-scope-%d", time.Now().UnixNano()), "")
+	companyID, _, err := companies.UpsertCompany("overview-scope", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = companies.DeleteCompany(companyID) })
 
 	domain := fmt.Sprintf("overview-scope-%d.invalid", companyID)
 	ip := fmt.Sprintf("2001:db8:%x::42", companyID%0xffff)
@@ -63,11 +56,13 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 		t.Fatalf("add company scope: added=%d skipped=%d invalid=%d errors=%v", added, skipped, invalid, scopeErrors)
 	}
 	assets := d.Assets()
+	if _, err := assets.UpsertRootDomain(db.UpsertRootDomainReq{Domain: "unrelated.invalid"}); err != nil {
+		t.Fatal(err)
+	}
 	assetID, err := assets.UpsertRootDomain(db.UpsertRootDomainReq{Domain: domain})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{assetID}) })
 
 	task, err := d.CreateTaskWithOptions("company context", "read configured scope", db.TaskCreateOptions{
 		CompanyIDs: []int64{companyID},
@@ -75,7 +70,6 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
 
 	tools := NewToolSet(d.Exploration(task.ExplorationID), "planner")
 	tools.SetTaskID(task.ID)
@@ -87,50 +81,55 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if linkedAssets[0].TaskSource != "company" || !strings.Contains(linkedAssets[0].TaskSourceSummary, companiesName(t, companies, companyID)) {
 		t.Fatalf("company asset provenance missing: %+v", linkedAssets[0])
 	}
+	// Created after the task, with no task ID: it can enter the overview
+	// only through the associated company's declared scope.
+	if _, err := assets.UpsertIP(db.UpsertIPReq{IP: ip}); err != nil {
+		t.Fatal(err)
+	}
 	overview := tools.graphOverviewData()
 	coverage, ok := overview["coverage"].(map[string]any)
 	if !ok {
 		t.Fatalf("coverage missing: %#v", overview["coverage"])
 	}
-	scopeRows, ok := coverage["scope"].([]map[string]any)
-	if !ok || len(scopeRows) != 1 {
-		t.Fatalf("task scope missing: %#v", coverage["scope"])
+	// The overview summarizes the expanded scope. The actual rules, including
+	// non-host rules such as keywords, are available on demand.
+	if coverage["denominator"] != 2 || coverage["host_count"] != 2 {
+		t.Fatalf("expected only the associated company's two assets in coverage: %#v", coverage)
 	}
-	companyScope, ok := scopeRows[0]["company_scope"].([]map[string]any)
-	if !ok || len(companyScope) != len(inputs) {
-		t.Fatalf("company scope not expanded: %#v", scopeRows[0])
+	var result struct {
+		Companies []struct {
+			ID    int64    `json:"id"`
+			Scope []string `json:"scope"`
+		} `json:"companies"`
 	}
-	kinds := make(map[string]string, len(companyScope))
-	for _, rule := range companyScope {
-		kinds[fmt.Sprint(rule["kind"])] = fmt.Sprint(rule["value"])
+	decodeReadResult(t, tools.listCompanies(), `{"search":"overview-scope"}`, &result)
+	if len(result.Companies) != 1 || result.Companies[0].ID != companyID {
+		t.Fatalf("companies = %+v", result.Companies)
+	}
+	rules := result.Companies[0].Scope
+	if len(rules) != len(inputs) {
+		t.Fatalf("company scope = %v", rules)
 	}
 	for _, input := range inputs {
-		if kinds[input.Kind] != input.Value {
-			t.Errorf("scope %s=%q want %q", input.Kind, kinds[input.Kind], input.Value)
+		if !slices.Contains(rules, input.Value) {
+			t.Errorf("missing %s rule %q in %v", input.Kind, input.Value, rules)
 		}
 	}
-	keywords, ok := scopeRows[0]["company_keywords"].([]string)
-	if !ok || len(keywords) != 1 || keywords[0] != keyword {
-		t.Fatalf("company keywords missing: %#v", scopeRows[0]["company_keywords"])
+	var backlog struct {
+		Assets []db.CoverageAsset `json:"assets"`
 	}
-	if hc, _ := coverage["host_count"].(int); hc < 1 {
-		t.Fatalf("company asset host not counted in agent context: %#v", coverage["host_count"])
+	decodeReadResult(t, tools.listUntestedAssets(), `{"type":"root_domain"}`, &backlog)
+	if len(backlog.Assets) != 1 || backlog.Assets[0].ID != assetID {
+		t.Fatalf("untested root domains = %+v", backlog.Assets)
 	}
-	untested := callReadJSON(t, tools.listUntestedAssets(), `{"type":"root_domain","page":1,"page_size":10}`)
-	if !strings.Contains(fmt.Sprint(untested), domain) {
-		t.Fatalf("company asset missing from untested backlog: %#v", untested)
-	}
-	byTask := callReadJSON(t, tools.listAssets(), fmt.Sprintf(
-		`{"dsl":"task_id==%d","type":"root_domain","limit":10}`, task.ID,
-	))
-	if !strings.Contains(fmt.Sprint(byTask), domain) {
-		t.Fatalf("company asset missing from task-scoped agent query: %#v", byTask)
-	}
-	byCompany := callReadJSON(t, tools.listAssets(), fmt.Sprintf(
-		`{"dsl":"company_id==%d","type":"root_domain","limit":10}`, companyID,
-	))
-	if !strings.Contains(fmt.Sprint(byCompany), domain) {
-		t.Fatalf("company asset missing from company-scoped agent query: %#v", byCompany)
+	for _, dsl := range []string{fmt.Sprintf("task_id==%d", task.ID), fmt.Sprintf("company_id==%d", companyID)} {
+		var matches struct {
+			Assets []db.Asset `json:"assets"`
+		}
+		decodeReadResult(t, tools.listAssets(), fmt.Sprintf(`{"dsl":%q,"type":"root_domain"}`, dsl), &matches)
+		if len(matches.Assets) != 1 || matches.Assets[0].ID != assetID {
+			t.Fatalf("%s root domains = %+v", dsl, matches.Assets)
+		}
 	}
 	assetJSON := marshalTestJSON(t, assetID)
 	intentID, err := tools.addOneIntent(intentItem{
@@ -152,7 +151,6 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(disabledTask.ID) })
 	disabledTools := NewToolSet(d.Exploration(disabledTask.ExplorationID), "planner")
 	disabledTools.SetTaskID(disabledTask.ID)
 	disabledTools.SetCoverageEnabled(false)
