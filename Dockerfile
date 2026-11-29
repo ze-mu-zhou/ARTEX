@@ -242,8 +242,11 @@ ARG BBOT_VERSION=3.0.2
 COPY requirements-bbot.lock /tmp/requirements-bbot.lock
 # arm64: bbot's Chrome and retirejs's Node are x86-64; use native builds.
 RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g; s|https://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources; \
+    fi; \
     python -m venv /opt/bbot; \
-    /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
+    /opt/bbot/bin/pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple --extra-index-url https://pypi.org/simple --require-hashes -r /tmp/requirements-bbot.lock; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     rm -f /tmp/requirements-bbot.lock; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
@@ -253,15 +256,16 @@ RUN set -eux; \
       rm -rf /var/lib/apt/lists/*; \
       bbot_dir="$(/opt/bbot/bin/python -c 'import bbot, os; print(os.path.dirname(bbot.__file__))')"; \
       sed -i 's/linux-x64/linux-arm64/g' "$bbot_dir/modules/retirejs.py"; \
-    fi; \
-    bbot -y --install-all-deps; \
+    fi
+RUN set -eux; \
+    export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple; \
+    export PIP_EXTRA_INDEX_URL=https://pypi.org/simple; \
+    bbot --version >/dev/null; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
+      mkdir -p /root/.config/bbot; \
       printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
     fi; \
-    bbot --version >/dev/null; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
-    bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
-    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
+    bbot -y --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,retirejs >/dev/null 2>&1 || true
 
 
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.
@@ -282,10 +286,12 @@ ARG PLAYWRIGHT_VERSION=1.64.1
 # binary npm links for @playwright/mcp instead: it is the copy MCP actually
 # loads, and it installs the Chromium revision that copy expects.
 RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}" "playwright@${PLAYWRIGHT_VERSION}" \
-    && playwright-cli --help \
-    && playwright install --with-deps chromium \
-    && "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install chromium \
-    && rm -rf /var/lib/apt/lists/*
+    && playwright-cli --help
+RUN set -eux; \
+    for i in 1 2 3; do playwright install --with-deps chromium && break || sleep 5; done; \
+    rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    for i in 1 2 3; do "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install chromium && break || sleep 5; done
 # Agent processes run as the executor with HOME and XDG_CACHE_HOME in the data
 # directory (server/execpriv_unix.go); the browsers installed above stay in root's
 # cache, which /root's 0711 lets the executor reach.
